@@ -1,0 +1,17 @@
+[package]
+name = "speed-files"
+description = "Speed Files: see everything on your PC, and find any of it."
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "speed-files"
+path = "src/main.rs"
+
+[dependencies]
+speed-base = { path = "../base" }
+speed-change = { path = "../change" }
+speed-window = { path = "../window" }
+
+[lints]
+workspace = true

@@ -1,0 +1,12 @@
+[package]
+name = "look"
+description = "Our own testing tool: times the base and checks it against a second way of reading. Not for people to use"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+speed-base = { path = "../base" }
+
+[lints]
+workspace = true

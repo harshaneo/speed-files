@@ -1,0 +1,1712 @@
+//! Speed Files: see everything on your PC, and find any of it.
+//!
+//! Moving, copying, renaming and deleting are asked for in `hands.rs`, and done by the part called `change`, by its rules.
+#![windows_subsystem = "windows"]
+
+mod crash;
+mod dial;
+mod draw;
+mod elsewhere;
+mod field;
+mod glance;
+mod hands;
+mod inside;
+mod kept;
+mod kinds;
+mod page;
+mod read;
+mod say;
+mod stick;
+mod tabs;
+
+use field::Field;
+use hands::{Do, Hands};
+use page::{Filter, Page, Place, Sort, View};
+use speed_change::{Job, Progress, Rules, Step, is_in, join, name_of, parent};
+use speed_base::index::{FOLDER, Id, Index, LINK, TOP};
+use speed_base::shelf::{Keeping, Shelf};
+use speed_base::windows::leads_to;
+use speed_window::wide;
+use speed_window::{App, Bell, Button, Contrast, Event, Fate, Heard, Held, Load, Paint, Part, Pictures, Pointer, Rect, Thing, Touch, Window, Words, contrast_wanted, copy_text, dark_wanted, key, motion_wanted, open_window, paste_text, run_file};
+use std::cell::Cell;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+use dial::GAP;
+use page::Row;
+use tabs::Keeper;
+
+/// Everything that can be pressed. The first number is the pane it is in.
+#[derive(Clone, Copy, Debug, PartialEq, Hash)]
+enum Act {
+    Field(usize),
+    Way(usize, usize),
+    Sort(usize, Sort),
+    /// The kind, the time, or where to look, for found things. Opens a menu.
+    Sift(usize, usize),
+    Row(usize, usize),
+    /// The word in the hand that opens what it holds.
+    Open(usize),
+    /// A place on the dial.
+    Place(usize, usize),
+    /// The name of a group on the dial, to jump to another one.
+    Day(usize, usize),
+    /// The dial itself. Dragging it moves the list.
+    Dial(usize),
+    /// The scroll bar.
+    Bar(usize),
+    /// What is read of the thing in the hand, and the scroll bar of that.
+    Look(usize),
+    Slide(usize),
+    /// The joystick, and its four ways: back, forward, and the hand up and down.
+    Knob(usize),
+    Stick(usize, usize),
+    /// The empty part of a pane.
+    Pane(usize),
+    NewTab,
+    Tab(usize),
+    Shut(usize),
+    Sides,
+    Other,
+    JustUsed,
+    Looks,
+    /// Ends the search.
+    EndFind,
+    Quiet,
+    /// What is said at the bottom.
+    Said,
+    Do(Do),
+    /// The same, for the pane the button is in.
+    For(usize, Do),
+    /// The same, for what is in the hand there.
+    To(usize, Do),
+    /// A line of the menu, and everything around the menu.
+    Item(usize),
+    Menu,
+    /// The name that is being changed.
+    Name,
+    Minimise,
+    Maximise,
+    Close,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Look {
+    Windows,
+    Light,
+    Dark,
+}
+
+/// A place you were at, as you left it.
+struct Stay {
+    place: Place,
+    sort: Sort,
+    scroll: f32,
+    /// What was in the hand.
+    held: Option<Vec<u16>>,
+    /// What was being looked for here.
+    search: (Field, Filter, Sort),
+}
+
+struct Pane {
+    place: Place,
+    sort: Sort,
+    /// How found things are sorted. Starts at the best ones for every new search.
+    found_sort: Sort,
+    filter: Filter,
+    field: Field,
+    page: Page,
+    back: Vec<Stay>,
+    ahead: Vec<Stay>,
+    scroll: f32,
+    /// Where the scrolling is going.
+    goal: f32,
+    /// How tall everything is, and how much of it fits.
+    tall: f32,
+    view: f32,
+    /// Where the list is on the screen. Set by drawing.
+    area: Rect,
+    /// The row the hand is on. There always is one, if there is any row.
+    held: usize,
+    /// What the hand should hold as soon as the page has it.
+    wish: Option<Vec<u16>>,
+    /// The person chose what is in the hand. Until then it is only a guess.
+    touched: bool,
+    /// Bring the held row into view with the next drawing.
+    show: bool,
+    /// Where the hand is from the top of the list, and how fast it moves.
+    hand: (f32, f32),
+    /// Every press on a row picks it.
+    picking: bool,
+    /// Whether the dial has no room for all places, and whether the page was made for that.
+    short: bool,
+    made_short: bool,
+    /// Goes up whenever the page was worked out again.
+    stamp: u32,
+    /// What is said about the thing in the hand.
+    card: dial::Card,
+    /// How far that was read.
+    read: read::Reader,
+    /// When this page came up. It rolls in once.
+    came: Instant,
+    /// What is typed as it was drawn, to know which letter was clicked.
+    title: Cell<Option<(Words, f32, f32)>>,
+    /// By path, so they stay picked when the page is sorted another way.
+    picked: BTreeSet<Vec<u16>>,
+    picked_size: u64,
+    /// Where a range of picked rows starts.
+    anchor: Option<usize>,
+    /// How far each row was from its new place when the page changed. They glide there.
+    glide: HashMap<Id, f32>,
+    glide_since: Instant,
+}
+
+impl Pane {
+    fn new(place: Place) -> Pane {
+        Pane {
+            place,
+            sort: Sort::Newest,
+            found_sort: Sort::Best,
+            filter: Filter::default(),
+            field: Field::default(),
+            page: Page::default(),
+            back: Vec::new(),
+            ahead: Vec::new(),
+            scroll: 0.0,
+            goal: 0.0,
+            tall: 0.0,
+            view: 0.0,
+            area: Rect::default(),
+            held: 0,
+            wish: None,
+            touched: false,
+            show: true,
+            hand: (f32::NAN, 0.0),
+            picking: false,
+            short: false,
+            made_short: false,
+            stamp: 0,
+            card: dial::Card::default(),
+            read: read::Reader::default(),
+            came: Instant::now(),
+            title: Cell::new(None),
+            picked: BTreeSet::new(),
+            picked_size: 0,
+            anchor: None,
+            glide: HashMap::new(),
+            glide_since: Instant::now(),
+        }
+    }
+
+    fn finding(&self) -> bool {
+        !self.field.is_blank()
+    }
+
+    fn sorted_by(&self) -> Sort {
+        if self.finding() { self.found_sort } else { self.sort }
+    }
+
+    /// Works the page out again. With `settle`, rows glide from where they were.
+    fn refresh(&mut self, shelf: &Arc<Shelf>, index: &Index, view: &View, settle: bool) {
+        let by = self.sorted_by();
+        let typed = (!self.field.is_blank()).then(|| self.field.text());
+        let known = self.page.age == shelf.age();
+        let own = self.page.own.clone();
+        let now = |row: &Row| if row.extra.is_some() { None } else if own.is_some() { Some(row.id) } else { index.now(row.id) };
+        let mut anchor = self.anchor.filter(|_| known).and_then(|n| now(self.page.rows.get(n)?));
+        // The hand stays on its thing, wherever that is now. Until the person chose one, it stays on the first.
+        let keep = self.wish.clone().or_else(|| self.held_path(index).filter(|_| known && self.touched)).or_else(|| self.card.path.clone().filter(|_| self.touched));
+        let mut before = HashMap::new();
+        if settle && known {
+            for (n, row) in self.page.rows.iter().enumerate() {
+                let top = self.row_top(n);
+                if top + GAP > self.scroll
+                    && top < self.scroll + self.view
+                    && let Some(id) = now(row)
+                {
+                    before.insert(id, top);
+                }
+            }
+        }
+        self.page = page::make(shelf, index, view, &mut self.place, typed, by, self.filter, self.short);
+        (self.made_short, self.stamp) = (self.short, self.stamp.wrapping_add(1));
+        // The numbers only mean the same in the same list.
+        let same = match (&own, &self.page.own) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        };
+        if !same {
+            anchor = None;
+            before.clear();
+        }
+        self.anchor = anchor.and_then(|id| self.page.rows.iter().position(|r| r.id == id));
+        self.recount(index);
+        self.hold_again(index, keep);
+        if settle {
+            let way: HashMap<Id, f32> = self.page.rows.iter().enumerate().filter_map(|(n, r)| Some((r.id, before.get(&r.id)? - self.row_top(n)))).collect();
+            (self.glide, self.glide_since) = (way, Instant::now());
+        }
+    }
+
+    /// Puts the hand on what it should hold, if that is on the page.
+    fn hold_again(&mut self, index: &Index, keep: Option<Vec<u16>>) {
+        if let Some(file) = self.page.hold.take() {
+            self.wish = Some(file);
+            self.touched = true;
+        }
+        let rows = &self.page.rows;
+        let find = |path: &Vec<u16>| {
+            let id = self.page.index(index).lookup(path)?;
+            rows.iter().position(|r| r.id == id && r.extra.is_none())
+        };
+        if let Some(row) = self.wish.as_ref().and_then(find) {
+            (self.held, self.wish, self.touched, self.show) = (row, None, true, true);
+        } else if let Some(row) = keep.as_ref().and_then(find) {
+            self.held = row;
+        } else if !self.touched {
+            self.held = 0;
+        }
+        self.held = self.held.min(rows.len().saturating_sub(1));
+    }
+
+    fn held_path(&self, index: &Index) -> Option<Vec<u16>> {
+        if self.page.rows.get(self.held)?.id == TOP && self.page.extra(self.held).is_none() {
+            return None;
+        }
+        self.row_path(index, self.held)
+    }
+
+    /// The thing in the hand as it was last drawn.
+    fn card_path(&self) -> Option<Vec<u16>> {
+        self.card.path.clone()
+    }
+
+    /// Where back leads to. First a search ends. Where nothing was before, it is the folder around this one.
+    fn before(&mut self) -> Option<Stay> {
+        let nothing = (Field::default(), Filter::default(), Sort::Best);
+        if self.finding() {
+            return Some(Stay { place: self.place.clone(), sort: self.sort, scroll: 0.0, held: None, search: nothing });
+        }
+        if let Some(stay) = self.back.pop() {
+            return Some(stay);
+        }
+        let place = self.page.way.last()?.1.clone();
+        let held = came_from(&self.place, &place);
+        (place != self.place).then_some(Stay { place, sort: self.sort, scroll: 0.0, held, search: nothing })
+    }
+
+    /// What is being looked for, to find it again after coming back. An address that was typed is not a search.
+    fn search(&self) -> (Field, Filter, Sort) {
+        if self.finding() && page::address(self.field.text()).is_none() { (self.field.clone(), self.filter, self.found_sort) } else { (Field::default(), Filter::default(), Sort::Best) }
+    }
+
+    /// A page that was not here before starts at its top, with its first thing in the hand.
+    fn start(&mut self) {
+        (self.scroll, self.goal, self.held, self.wish) = (0.0, 0.0, 0, None);
+        (self.touched, self.show, self.hand, self.came) = (false, true, (f32::NAN, 0.0), Instant::now());
+    }
+
+    /// Top of a row, from the top of the list.
+    fn row_top(&self, row: usize) -> f32 {
+        dial::PAD + row as f32 * GAP
+    }
+
+    /// Top and height of the scroll bar's handle, on the screen.
+    fn handle(&self) -> (f32, f32) {
+        let tall = (self.view * self.view / self.tall.max(1.0)).max(52.0).min(self.view);
+        let way = (self.tall - self.view).max(1.0);
+        (self.area.y + (self.view - tall) * (self.scroll / way).clamp(0.0, 1.0), tall)
+    }
+
+    fn scroll_to(&mut self, goal: f32) {
+        self.goal = goal.clamp(0.0, (self.tall - self.view).max(0.0));
+    }
+
+    /// Scrolls just far enough to see the row, and nothing at all if it is in sight.
+    fn show_row(&mut self, row: usize) {
+        let top = self.row_top(row);
+        let air = dial::PAD.min((self.view - GAP).max(0.0) / 2.0);
+        if top - air < self.goal {
+            self.scroll_to(top - air);
+        } else if top + GAP + air > self.goal + self.view {
+            self.scroll_to(top + GAP + air - self.view);
+        }
+    }
+
+    /// The same for the keys: the next row is in sight as well, so nobody walks in the dark.
+    fn show_more(&mut self, row: usize) {
+        let ahead = GAP.min((self.view / GAP - 2.0).max(0.0) * GAP / 2.0);
+        let top = self.row_top(row);
+        if top - ahead < self.goal {
+            self.scroll_to(top - ahead);
+        } else if top + GAP + ahead > self.goal + self.view {
+            self.scroll_to(top + GAP + ahead - self.view);
+        }
+    }
+}
+
+struct Tab {
+    panes: Vec<Pane>,
+    active: usize,
+    /// The other side, remembered while only one is shown.
+    spare: Option<Pane>,
+}
+
+impl Tab {
+    fn new(place: Place) -> Tab {
+        Tab { panes: vec![Pane::new(place)], active: 0, spare: None }
+    }
+}
+
+struct Files {
+    window: Window,
+    shelf: Arc<Shelf>,
+    view: View,
+    pictures: Pictures,
+    /// The first words of files.
+    glance: glance::Glance,
+    tabs: Vec<Tab>,
+    tab: usize,
+    keeper: Arc<Keeper>,
+    /// The other tabs are from last time, and it is not known yet whether their folders are still there.
+    unsure: bool,
+    look: Look,
+    dark: bool,
+    /// The colours of a contrast theme. They go before any look.
+    contrast: Option<Contrast>,
+    motion: bool,
+    /// The drives or the pages changed, so the pages have to be worked out again.
+    stale: bool,
+    /// What can be pressed, as it was drawn last. Later ones lie on top.
+    spots: Vec<(Rect, Act)>,
+    /// What there is to hear, and what each of it stands for.
+    aloud: Heard,
+    aloud_acts: Vec<Option<Act>>,
+    header: f32,
+    /// What the mouse is on.
+    over: Option<Act>,
+    mouse: (f32, f32),
+    pressed: Option<Act>,
+    /// How far down in the scroll bar's handle the mouse holds it.
+    grip: f32,
+    /// Where the keys go.
+    focus: Act,
+    /// The keyboard was used last, so show where it is.
+    by_keys: bool,
+    active: bool,
+    caret_since: Instant,
+    /// The row the last click took, in case it turns out to be a double click.
+    opened: Option<(usize, usize)>,
+    /// The page was made for a dial with more or less room, and is being made again.
+    drawn_wrong: bool,
+    /// A message at the bottom.
+    said: String,
+    /// The same, from another thread.
+    heard: Arc<Mutex<Option<String>>>,
+    last_frame: Instant,
+    title: Vec<u16>,
+    hands: Hands,
+}
+
+impl Files {
+    /// Starts with the tabs from last time, and with `place` in front if there is one.
+    fn new(window: Window, place: Option<Place>) -> Files {
+        let bell: Bell = window.bell();
+        let (tabs, tab) = first_tabs(tabs::load(), place);
+        let look = kept_look();
+        let wishes = kept::Wishes::load();
+        let mut files = Files {
+            window,
+            view: View { hidden: wishes.hidden, pins: wishes.pins, elsewhere: elsewhere::Elsewhere::new(move || bell.ring()), inside: inside::Inside::new(move || bell.ring()) },
+            shelf: Shelf::open(None, Some(Keeping { load: kept::load, save: kept::save }), move || bell.ring()),
+            glance: glance::Glance::new(move || bell.ring()),
+            pictures: Pictures::new(bell),
+            tabs,
+            tab,
+            keeper: Arc::new(Keeper::start()),
+            unsure: true,
+            look,
+            dark: is_dark(look),
+            contrast: contrast_wanted(),
+            motion: motion_wanted(),
+            stale: true,
+            spots: Vec::new(),
+            aloud: Heard::default(),
+            aloud_acts: Vec::new(),
+            header: 50.0,
+            over: None,
+            mouse: (-1.0, -1.0),
+            pressed: None,
+            grip: 0.0,
+            focus: Act::Field(0),
+            by_keys: false,
+            active: true,
+            caret_since: Instant::now(),
+            opened: None,
+            drawn_wrong: false,
+            said: String::new(),
+            heard: Arc::default(),
+            last_frame: Instant::now(),
+            title: Vec::new(),
+            hands: Hands::default(),
+        };
+        files.arrived();
+        files
+    }
+
+    fn me(&mut self) -> &mut Pane {
+        let tab = &mut self.tabs[self.tab];
+        &mut tab.panes[tab.active]
+    }
+
+    fn at(&self) -> usize {
+        self.tabs[self.tab].active
+    }
+
+    // ---------- Going places ----------
+
+    /// After any change of place: tell the shelf what is on the screen, so it keeps that right first.
+    fn arrived(&mut self) {
+        self.stale = true;
+        self.opened = None;
+        self.said.clear();
+        (self.hands.menu, self.hands.naming) = (None, None);
+        self.focus = Act::Field(self.at());
+        self.caret_since = Instant::now();
+        self.look_again();
+        self.window.redraw();
+    }
+
+    fn look_again(&mut self) {
+        let index = self.shelf.index.read().unwrap();
+        let mut folders = Vec::new();
+        for pane in &self.tabs[self.tab].panes {
+            let Place::At(at) = &pane.place else { continue };
+            if elsewhere::is_far(at) {
+                continue;
+            }
+            let folder = match index.lookup(at) {
+                Some(id) if index.get(id).is(FOLDER) => at.clone(),
+                Some(id) => page::path(&index, index.get(id).parent),
+                None => at.clone(),
+            };
+            if self.shelf.is_counting() || self.shelf.is_checking() {
+                let bell = self.window.bell();
+                self.shelf.hurry(folder.clone(), move || bell.ring());
+            }
+            folders.push(folder);
+        }
+        drop(index);
+        self.view.elsewhere.refresh();
+        // Zips, phones and places far away are only read again when their page is made.
+        self.stale |= self.tabs[self.tab].panes.iter().any(|p| p.place == Place::Home || elsewhere::key(&p.place).is_some());
+        self.shelf.look_at(folders);
+        if self.tabs[self.tab].panes.iter().any(|p| p.place == Place::Home) {
+            self.shelf.look_at_drives(); // how much is free
+        }
+    }
+
+    /// Remembers the tabs for the next start.
+    fn keep_tabs(&self, anyway: bool) {
+        let drives = self.shelf.drives();
+        let stays = |path: &[u16]| drives.iter().any(|d| !d.can_leave && path.starts_with(&[d.letter as u16, 58]));
+        self.keeper.keep(tabs::pack(&self.tabs, self.tab, stays), anyway);
+    }
+
+    fn go(&mut self, place: Place) {
+        let held = self.path_in_hand();
+        let pane = self.me();
+        if place == pane.place && !pane.finding() {
+            pane.field = Field::default();
+            return;
+        }
+        let mut wish = None;
+        if place != pane.place {
+            // On the way up, the hand holds where you came from.
+            wish = came_from(&pane.place, &place);
+            let search = pane.search();
+            let stay = Stay { place: std::mem::replace(&mut pane.place, place), sort: pane.sort, scroll: pane.goal, held, search };
+            pane.back.push(stay);
+            pane.ahead.clear();
+            pane.filter = Filter::default();
+        }
+        pane.let_go();
+        if pane.place == Place::JustUsed {
+            pane.sort = Sort::Newest;
+        }
+        pane.field = Field::default();
+        pane.start();
+        pane.wish = wish;
+        self.arrived();
+    }
+
+    /// Back to where you were, or forward again.
+    fn step(&mut self, back: bool) {
+        let held = self.path_in_hand();
+        let pane = self.me();
+        let Some(stay) = (if back { pane.before() } else { pane.ahead.pop() }) else { return };
+        let search = pane.search();
+        let left = Stay { place: std::mem::replace(&mut pane.place, stay.place), sort: std::mem::replace(&mut pane.sort, stay.sort), scroll: pane.goal, held, search };
+        if back { pane.ahead.push(left) } else { pane.back.push(left) }
+        pane.let_go();
+        (pane.field, pane.filter, pane.found_sort) = stay.search;
+        pane.start();
+        (pane.scroll, pane.goal, pane.wish) = (stay.scroll, stay.scroll, stay.held);
+        self.stick_kick(if back { stick::BACK } else { stick::FORWARD });
+        self.arrived();
+    }
+
+    /// What the person chose here, to have it in the hand again after coming back.
+    fn path_in_hand(&self) -> Option<Vec<u16>> {
+        let pane = &self.tabs[self.tab].panes[self.at()];
+        self.path_of_row(self.at(), pane.held).map(|p| p.0).filter(|_| pane.touched)
+    }
+
+    fn up(&mut self) {
+        let way = &self.me().page.way;
+        if let Some((_, place)) = way.last().cloned() {
+            self.go(place);
+        }
+    }
+
+    /// Takes a row in the hand. Nothing else changes.
+    fn hold(&mut self, pane: usize, row: usize) {
+        self.turn_to(pane);
+        let me = &mut self.tabs[self.tab].panes[pane];
+        if row < me.page.rows.len() {
+            (me.held, me.touched, me.wish) = (row, true, None);
+            me.show_row(row);
+            self.focus = Act::Row(pane, row);
+        }
+        self.window.redraw();
+    }
+
+    /// The number a row stands for, if the page is still right about it.
+    fn row_id(&self, index: &Index, pane: usize, row: usize) -> Option<Id> {
+        let page = &self.tabs[self.tab].panes.get(pane)?.page;
+        let row = page.rows.get(row).filter(|row| row.extra.is_none())?;
+        if page.own.is_some() {
+            return Some(row.id); // a list of its own never changes, there only comes a new one
+        }
+        (page.age == self.shelf.age()).then(|| index.now(row.id)).flatten()
+    }
+
+    fn open_row(&mut self, pane: usize, row: usize, new_tab: bool) {
+        let page = &self.tabs[self.tab].panes[pane].page;
+        if let Some(extra) = page.extra(row) {
+            let place = extra.place.clone();
+            return if new_tab { self.open_tab(place) } else { self.go(place) };
+        }
+        let path = self.path_of_row(pane, row).map(|p| p.0);
+        self.open_path(path.unwrap_or_default(), new_tab);
+    }
+
+    /// Goes into a folder or a zip, and opens a file in its app.
+    fn open_path(&mut self, path: Vec<u16>, new_tab: bool) {
+        // In a zip, on another PC or on a phone, the page knows what it is.
+        if let Some(own) = self.me().page.own.clone()
+            && let Some(id) = own.index.lookup(&path)
+        {
+            let folder = own.index.get(id).is(FOLDER);
+            let zip = !folder && own.from == elsewhere::From::Net && elsewhere::is_zip(name_of(&path));
+            let place = match &self.me().place {
+                Place::Zip(zip, _) => Place::Zip(zip.clone(), path[(zip.len() + 1).min(path.len())..].to_vec()),
+                _ if zip => Place::Zip(path.clone(), Vec::new()),
+                _ => Place::At(path.clone()),
+            };
+            return match new_tab {
+                true if folder || zip => self.open_tab(place),
+                false if folder || zip => self.go(place),
+                true => {}
+                false => self.run(path),
+            };
+        }
+        if elsewhere::is_far(&path) {
+            return if new_tab { self.open_tab(Place::At(path)) } else { self.go(Place::At(path)) };
+        }
+        let shelf = self.shelf.clone();
+        let (path, folder) = {
+            let index = shelf.index.read().unwrap();
+            let Some(id) = index.lookup(&path).filter(|_| !path.is_empty()) else {
+                // It went away a moment ago. Show how it is now.
+                self.stale = true;
+                self.window.redraw();
+                return;
+            };
+            let e = index.get(id);
+            let mut path = page::path(&index, id);
+            if e.is(FOLDER) && e.is(LINK) {
+                // Go to the real place it leads to.
+                match leads_to(&index.path(id)).filter(|to| index.lookup(to).is_some()) {
+                    Some(to) => path = to,
+                    None => {
+                        return self.tell("This leads to a place that is not on your drives.");
+                    }
+                }
+            }
+            (path, e.is(FOLDER))
+        };
+        let place = if folder {
+            Place::At(path)
+        } else if elsewhere::is_zip(name_of(&path)) {
+            Place::Zip(path, Vec::new())
+        } else {
+            return if new_tab { self.show_folder(path, true) } else { self.run(path) };
+        };
+        if new_tab { self.open_tab(place) } else { self.go(place) }
+    }
+
+    /// Goes to the folder something is in, with that thing in the hand.
+    fn show_folder(&mut self, path: Vec<u16>, new_tab: bool) {
+        let Some(up) = parent(&path) else { return };
+        let place = Place::At(up.to_vec());
+        if new_tab { self.open_tab(place) } else { self.go(place) }
+        self.me().wish = Some(path);
+        self.stale = true;
+    }
+
+    /// Opens a file in the app that belongs to it.
+    fn run(&mut self, mut path: Vec<u16>) {
+        if self.run_copy(&path) {
+            return;
+        }
+        if path.last() == Some(&58) {
+            path.push(92);
+        }
+        let (heard, bell) = (self.heard.clone(), self.window.bell());
+        let name = String::from_utf16_lossy(path.rsplit(|&c| c == 92).next().unwrap_or_default());
+        run_file(&path, move |worked| {
+            if !worked {
+                *heard.lock().unwrap() = Some(format!("Windows could not open {name}. There may be no app for it yet."));
+                bell.ring();
+            }
+        });
+    }
+
+    /// Other apps cannot look into a zip or a phone, so they get a copy of the file. True if it is such a file.
+    fn run_copy(&mut self, path: &[u16]) -> bool {
+        let own = matches!(&self.me().place, Place::Zip(zip, _) if is_in(path, zip));
+        let into = std::env::temp_dir().join("Speed Files opened").join(format!("{:x}", speed_base::windows::now()));
+        let to = wide(&into.to_string_lossy());
+        let job = if elsewhere::is_phone(path) {
+            let Some(real) = self.view.elsewhere.real(path) else { return false };
+            Job::Fetch { what: vec![(real, name_of(path).to_vec())], into: to }
+        } else if let Place::Zip(zip, _) = &self.me().place
+            && own
+            && path.len() > zip.len() + 1
+        {
+            Job::Unpack { zip: zip.clone(), what: vec![path[zip.len() + 1..].to_vec()], into: to }
+        } else {
+            return false;
+        };
+        let name = String::from_utf16_lossy(name_of(path));
+        self.tell(format!("Opening a copy of {name}. What you change in it stays in the copy."));
+        let (heard, bell) = (self.heard.clone(), self.window.bell());
+        std::thread::spawn(move || {
+            let _ = std::fs::create_dir_all(&into);
+            let done = speed_change::run(&job, &Rules::of_this_pc(), &Progress::default());
+            let sorry = move |words: String| {
+                *heard.lock().unwrap() = Some(words);
+                bell.ring();
+            };
+            match done.steps.first() {
+                Some(Step::Copied { to }) => run_file(to, move |worked| {
+                    if !worked {
+                        sorry(format!("Windows could not open {name}. There may be no app for it yet."));
+                    }
+                }),
+                _ => sorry(hands::trouble_with(&job, &done)),
+            }
+        });
+        true
+    }
+
+    fn open_tab(&mut self, place: Place) {
+        self.tab += 1;
+        self.tabs.insert(self.tab, Tab::new(place));
+        self.arrived();
+    }
+
+    fn show_tab(&mut self, tab: usize) {
+        self.tab = tab.min(self.tabs.len() - 1);
+        self.arrived();
+    }
+
+    fn shut_tab(&mut self, tab: usize) {
+        if self.tabs.len() > 1 {
+            self.tabs.remove(tab);
+            self.show_tab(if tab < self.tab { self.tab - 1 } else { self.tab });
+        }
+    }
+
+    /// One side or two. The side you work in stays, the other one is remembered.
+    fn sides(&mut self) {
+        let tab = &mut self.tabs[self.tab];
+        if tab.panes.len() == 2 {
+            tab.spare = Some(tab.panes.remove(1 - tab.active));
+            tab.active = 0;
+        } else {
+            tab.panes.push(tab.spare.take().unwrap_or_else(|| Pane::new(Place::Home)));
+        }
+        self.arrived();
+    }
+
+    fn turn_to(&mut self, pane: usize) {
+        let tab = &mut self.tabs[self.tab];
+        if pane < tab.panes.len() && pane != tab.active {
+            tab.panes[tab.active].let_go();
+            tab.active = pane;
+            self.focus = Act::Field(pane);
+            self.keep_tabs(false);
+            self.window.redraw();
+        }
+    }
+
+    // ---------- Pressing ----------
+
+    fn spot(&self, x: f32, y: f32) -> Option<Act> {
+        // Of a menu that was just closed nothing is left to press.
+        let there = |act: &Act| self.hands.menu.is_some() || !matches!(act, Act::Menu | Act::Item(_));
+        self.spots.iter().rev().find(|(r, act)| r.has(x, y) && there(act)).map(|s| s.1)
+    }
+
+    /// Which pane something belongs to.
+    fn pane_of(act: Act) -> Option<usize> {
+        match act {
+            Act::Field(p) | Act::Way(p, _) | Act::Sort(p, _) | Act::Sift(p, _) | Act::Row(p, _) | Act::Open(p) | Act::Place(p, _) | Act::Day(p, _) | Act::Dial(p) | Act::For(p, _) | Act::To(p, _) | Act::Bar(p) | Act::Look(p) | Act::Slide(p) | Act::Pane(p) | Act::Knob(p) | Act::Stick(p, _) => Some(p),
+            _ => None,
+        }
+    }
+
+    fn act(&mut self, act: Act, held: Held) {
+        if let Some(pane) = Files::pane_of(act) {
+            self.turn_to(pane);
+        }
+        match act {
+            Act::Field(_) | Act::Bar(_) | Act::Look(_) | Act::Slide(_) | Act::Pane(_) | Act::Dial(_) | Act::Knob(_) | Act::Said | Act::Name => {}
+            Act::Stick(_, to) => match to {
+                stick::BACK => self.step(true),
+                stick::FORWARD => self.step(false),
+                _ => {
+                    self.stick_kick(to);
+                    self.move_light(if to == stick::UP { -1 } else { 1 }, Held::default());
+                }
+            },
+            Act::Sift(pane, which) => {
+                if let Some(at) = self.under(act) {
+                    self.open_choice(pane, which, at);
+                }
+            }
+            Act::Day(pane, _) => {
+                if let Some(at) = self.under(act) {
+                    self.open_days(pane, at);
+                }
+            }
+            Act::Looks => {
+                if let Some(at) = self.under(act) {
+                    self.open_looks(at);
+                }
+            }
+            Act::Open(pane) => self.open_row(pane, self.tabs[self.tab].panes[pane].held, held.ctrl),
+            Act::Place(_, n) => {
+                if let Some(spot) = self.me().page.spots.get(n).cloned() {
+                    if held.ctrl { self.open_tab(spot.place) } else { self.go(spot.place) }
+                }
+            }
+            Act::To(pane, Do::More) => {
+                let row = self.tabs[self.tab].panes[pane].held;
+                if let Some(at) = self.under(act) {
+                    self.open_menu(pane, Some(row), at);
+                }
+            }
+            Act::To(pane, what) => {
+                self.focus = Act::Row(pane, self.tabs[self.tab].panes[pane].held);
+                self.do_in_hand(what);
+            }
+            Act::EndFind => {
+                self.me().field = Field::default();
+                self.typed_over();
+            }
+            Act::Do(what) | Act::For(_, what) => self.do_it(what),
+            Act::Item(i) => self.menu_item(i),
+            Act::Menu => self.hands.menu = None,
+            Act::Way(_, step) => {
+                if let Some((_, place)) = self.me().page.way.get(step).cloned() {
+                    self.go(place);
+                }
+            }
+            Act::Sort(_, by) => {
+                let pane = self.me();
+                if pane.finding() { pane.found_sort = by } else { pane.sort = by }
+                pane.start();
+                pane.anchor = None;
+                self.stale = true;
+            }
+            Act::Row(pane, row) => self.open_row(pane, row, held.ctrl),
+            Act::NewTab => self.open_tab(Place::Home),
+            Act::Tab(tab) => self.show_tab(tab),
+            Act::Shut(tab) => self.shut_tab(tab),
+            Act::Sides => self.sides(),
+            Act::Other => self.turn_to(1 - self.at()),
+            Act::JustUsed => self.go(Place::JustUsed),
+            Act::Quiet => self.said.clear(),
+            Act::Minimise => self.window.minimise(),
+            Act::Maximise => self.window.maximise(),
+            Act::Close => self.window.close(),
+        }
+        self.window.redraw();
+    }
+
+    /// Where a menu opens that belongs to this button.
+    fn under(&self, act: Act) -> Option<(f32, f32)> {
+        self.spots.iter().find(|s| s.1 == act).map(|(r, _)| (r.x - 12.0, r.bottom() - 6.0))
+    }
+
+    fn set_look(&mut self, look: Look) {
+        (self.look, self.dark) = (look, is_dark(look));
+        keep_look(look);
+        self.window.redraw();
+    }
+
+    /// What is under the mouse now. Also asked after scrolling, when the page moved and the mouse did not.
+    fn hover(&mut self) {
+        let over = self.spot(self.mouse.0, self.mouse.1);
+        if over != self.over {
+            self.over = over;
+            self.window.redraw();
+        }
+        if let (Some(menu), Some(Act::Item(i))) = (&mut self.hands.menu, over) {
+            menu.on = Some(i);
+        }
+        self.window.point(match over {
+            _ if self.hands.drag.is_some() => Pointer::Arrow,
+            Some(Act::Field(_) | Act::Name) => Pointer::Text,
+            Some(Act::Pane(_) | Act::Dial(_) | Act::Said | Act::Menu | Act::Bar(_) | Act::Look(_) | Act::Slide(_) | Act::Minimise | Act::Maximise | Act::Close) | None => Pointer::Arrow,
+            _ => Pointer::Hand,
+        });
+    }
+
+    fn down(&mut self, x: f32, y: f32, button: Button, twice: bool, held: Held) {
+        self.by_keys = false;
+        let mut spot = self.spot(x, y);
+        if self.hands.menu.is_some() {
+            if button == Button::Left && matches!(spot, Some(Act::Item(_))) {
+                self.window.hold_mouse();
+                self.pressed = spot;
+                return;
+            }
+            // A click next to the menu only closes it.
+            self.hands.menu = None;
+            self.window.redraw();
+            if button != Button::Right {
+                return;
+            }
+            spot = self.spot(x, y);
+        }
+        if let Some(naming) = &mut self.hands.naming {
+            if button == Button::Left
+                && spot == Some(Act::Name)
+                && let Some((words, left, top)) = &naming.words
+            {
+                naming.field.go_to(words.nearest(x - left, y - top), held.shift);
+                if twice {
+                    naming.field.mark_all();
+                }
+                self.caret_since = Instant::now();
+                self.window.redraw();
+                return;
+            }
+            self.keep_name();
+            if self.hands.naming.is_some() {
+                return; // it cannot be called that, and the bar at the bottom says why
+            }
+        }
+        match button {
+            Button::Right => {
+                match spot {
+                    Some(Act::Row(pane, row)) => self.open_menu(pane, Some(row), (x, y)),
+                    Some(Act::Open(pane) | Act::Look(pane)) => self.open_menu(pane, Some(self.tabs[self.tab].panes[pane].held), (x, y)),
+                    Some(Act::Place(pane, n)) => self.open_place_menu(pane, n, (x, y)),
+                    Some(Act::Pane(pane) | Act::Dial(pane) | Act::Day(pane, _) | Act::Field(pane)) => self.open_menu(pane, None, (x, y)),
+                    _ => {}
+                }
+                return;
+            }
+            Button::Back => return self.step(true),
+            Button::Forward => return self.step(false),
+            Button::Middle => {
+                match spot {
+                    Some(Act::Row(pane, row)) => {
+                        self.turn_to(pane);
+                        self.open_row(pane, row, true);
+                    }
+                    Some(act @ Act::Place(..)) => self.act(act, Held { ctrl: true, ..held }),
+                    Some(Act::Tab(tab)) => self.shut_tab(tab),
+                    _ => {}
+                }
+                return;
+            }
+            Button::Left => {}
+        }
+        if let Some(act @ (Act::Knob(_) | Act::Stick(..))) = spot {
+            self.window.hold_mouse();
+            (self.pressed, self.opened) = (spot, None);
+            return self.stick_down(act, x, y, twice);
+        }
+        if twice {
+            // The first click took a row in the hand, the second one means: open it. The list may have moved a little
+            // since then, so it is the row of the first click, not the one that is under the mouse now.
+            if let Some((pane, row)) = self.opened.take() {
+                self.open_row(pane, row, held.ctrl);
+                return;
+            }
+            // After any other first click, the second must not press what came up under the mouse.
+            if matches!(spot, Some(Act::Open(_))) || (!matches!(spot, Some(Act::Field(_))) && self.me().came.elapsed().as_millis() < 700) {
+                return;
+            }
+        }
+        self.window.hold_mouse();
+        self.pressed = spot;
+        self.window.redraw();
+        match spot {
+            Some(Act::Row(..)) => self.may_drag((x, y)),
+            Some(Act::Dial(pane)) => {
+                self.turn_to(pane);
+                self.grip = y + self.me().goal;
+            }
+            Some(Act::Bar(pane)) => {
+                self.turn_to(pane);
+                let (top, tall) = self.me().handle();
+                self.grip = if y >= top && y < top + tall { y - top } else { tall / 2.0 };
+                self.drag_bar(pane, y);
+            }
+            Some(Act::Slide(pane)) => self.slide_down(pane, y),
+            Some(Act::Field(pane)) => {
+                self.turn_to(pane);
+                self.focus = Act::Field(pane);
+                self.caret_since = Instant::now();
+                let me = self.me();
+                if let Some((words, left, top)) = me.title.take() {
+                    let at = if me.field.is_empty() { 0 } else { words.nearest(x - left, y - top) };
+                    me.field.go_to(at, held.shift);
+                    if twice {
+                        me.field.mark_all();
+                    }
+                }
+                self.window.redraw();
+            }
+            _ => {}
+        }
+    }
+
+    fn drag_bar(&mut self, pane: usize, y: f32) {
+        let grip = self.grip;
+        let pane = &mut self.tabs[self.tab].panes[pane];
+        let (_, tall) = pane.handle();
+        let part = (y - grip - pane.area.y) / (pane.view - tall).max(1.0);
+        pane.scroll_to(part * (pane.tall - pane.view));
+        pane.scroll = pane.goal; // it stays under the hand
+        self.window.redraw();
+    }
+
+    /// The dial turns with the mouse, and the list with the dial.
+    fn drag_dial(&mut self, pane: usize, y: f32) {
+        let to = self.grip - y;
+        let pane = &mut self.tabs[self.tab].panes[pane];
+        pane.scroll_to(to);
+        pane.scroll = pane.goal;
+        self.window.redraw();
+    }
+
+    // ---------- Keys ----------
+
+    fn typed_over(&mut self) {
+        let pane = self.me();
+        let came = pane.came;
+        pane.start();
+        // Every letter gives a new page. It only has to be right, it does not have to roll in.
+        (pane.found_sort, pane.came) = (Sort::Best, came);
+        self.focus = Act::Field(self.at());
+        self.caret_since = Instant::now();
+        self.said.clear();
+        self.stale = true;
+        self.window.redraw();
+    }
+
+    /// Moves the hand up and down the rows. Above the first one is the place to type.
+    fn row_step(&mut self, by: isize) {
+        let at = self.at();
+        let me = self.me();
+        let rows = me.page.rows.len();
+        if rows == 0 {
+            return;
+        }
+        let on = me.held.min(rows - 1) as isize;
+        if on == 0 && by < 0 {
+            me.scroll_to(0.0);
+            self.focus = Act::Field(at);
+            return self.window.redraw();
+        }
+        let to = (on + by).clamp(0, rows as isize - 1) as usize;
+        (me.held, me.touched, me.wish) = (to, true, None);
+        me.show_more(to);
+        self.focus = Act::Row(at, to);
+        self.window.redraw();
+    }
+
+    fn tab_step(&mut self, back: bool) {
+        // Every button on the screen, in the order it is drawn. Rows belong to the arrow keys, and count as one.
+        let mut stops: Vec<Act> = Vec::new();
+        for &(_, act) in &self.spots {
+            // Enter opens what is in the hand, so its own button is no stop.
+            let skip = matches!(act, Act::Open(_) | Act::Dial(_) | Act::Knob(_) | Act::Said | Act::Bar(_) | Act::Slide(_) | Act::Pane(_) | Act::Minimise | Act::Maximise | Act::Close) || (matches!(act, Act::Row(..)) && stops.last().is_some_and(|a| matches!(a, Act::Row(..))));
+            if !skip && !stops.contains(&act) {
+                stops.push(act);
+            }
+        }
+        if stops.is_empty() {
+            return;
+        }
+        let same = |a: &Act| *a == self.focus || matches!((a, self.focus), (Act::Row(p, _), Act::Row(q, _)) if *p == q);
+        let to = match stops.iter().position(same) {
+            Some(i) => (i + if back { stops.len() - 1 } else { 1 }) % stops.len(),
+            None => 0,
+        };
+        self.focus = stops[to];
+        if let Some(pane) = Files::pane_of(self.focus) {
+            self.tabs[self.tab].active = pane;
+            if matches!(self.focus, Act::Row(..)) {
+                let me = &mut self.tabs[self.tab].panes[pane];
+                me.show_row(me.held);
+                self.focus = Act::Row(pane, me.held);
+            }
+        }
+        self.window.redraw();
+    }
+
+    /// A click takes a row in the hand, and a double click opens it. With Ctrl or Shift, or while picking, it picks.
+    fn click_row(&mut self, pane: usize, row: usize, held: Held) {
+        let me = &mut self.tabs[self.tab].panes[pane];
+        if me.can_pick(row) && (held.shift || held.ctrl || me.picking) {
+            // What was in the hand counts as the first one, as people are used to.
+            if me.picked.is_empty() && me.touched && !me.picking && me.can_pick(me.held) && me.held != row {
+                if held.shift {
+                    me.anchor = Some(me.held);
+                } else {
+                    let first = me.held;
+                    self.pick(pane, first, false);
+                }
+            }
+            self.pick(pane, row, held.shift);
+            self.hold(pane, row);
+        } else {
+            me.let_go();
+            self.hold(pane, row);
+            self.opened = Some((pane, row));
+        }
+    }
+
+    /// While a name is being changed, all keys belong to it.
+    fn name_key(&mut self, k: u16, held: Held) {
+        let window = self.window;
+        self.caret_since = Instant::now();
+        self.window.redraw();
+        let Some(naming) = &mut self.hands.naming else { return };
+        match (k, held.ctrl) {
+            (key::ENTER | key::TAB, _) => self.keep_name(),
+            (key::ESCAPE, _) => {
+                self.hands.naming = None;
+                self.said.clear();
+            }
+            (key::F2, _) => {
+                // Between the name without its ending, and all of it.
+                let end = naming.stem();
+                if naming.field.marked() == (0..end) {
+                    naming.field.mark_all();
+                } else {
+                    naming.field.go_to(0, false);
+                    naming.field.go_to(end, true);
+                }
+            }
+            (0x56, true) => {
+                let text = paste_text(window);
+                let end = text.iter().position(|&c| c == 13 || c == 10).unwrap_or(text.len());
+                self.name_typed(&text[..end]);
+            }
+            _ => {
+                if edit_words(window, &mut naming.field, k, held) {
+                    self.said.clear();
+                }
+            }
+        }
+    }
+
+    /// Moves the hand, and with Shift picks everything on the way.
+    fn move_light(&mut self, by: isize, held: Held) {
+        let from = self.me().held;
+        if !held.shift {
+            self.me().anchor = None;
+        }
+        self.row_step(by);
+        if held.shift {
+            self.stretch(Some(from));
+        }
+    }
+
+    fn key(&mut self, k: u16, held: Held) {
+        if self.hands.menu.is_some() {
+            self.by_keys = true;
+            return self.menu_key(k);
+        }
+        if self.hands.naming.is_some() {
+            return self.name_key(k, held);
+        }
+        let typing = matches!(self.focus, Act::Field(_));
+        let empty = self.me().field.is_empty();
+        let page = {
+            let pane = self.me();
+            ((pane.view / GAP) as isize - 1).max(1)
+        };
+        if !matches!(k, 0x10..=0x12) {
+            self.by_keys = true;
+        }
+        self.caret_since = Instant::now();
+        self.window.redraw();
+        if let Act::Look(pane) = self.focus && self.read_key(pane, k, held) {
+            return;
+        }
+        match (k, held.ctrl) {
+            (key::PAGE_UP | key::PAGE_DOWN, _) if held.alt => {
+                self.read_page(self.at(), k == key::PAGE_UP);
+            }
+            (key::ESCAPE, _) => {
+                if self.let_go_of_one() {
+                } else if !empty {
+                    self.me().field = Field::default();
+                    self.typed_over();
+                } else if !self.said.is_empty() {
+                    self.said.clear();
+                } else if self.hands.carry.take().is_none() && !self.me().back.is_empty() {
+                    self.step(true);
+                }
+            }
+            (key::LEFT, _) if held.alt => self.step(true),
+            (key::RIGHT, _) if held.alt => self.step(false),
+            (key::UP, _) if held.alt => self.up(),
+            (key::TAB, false) => self.tab_step(held.shift),
+            (key::TAB, true) => {
+                let n = self.tabs.len();
+                self.show_tab((self.tab + if held.shift { n - 1 } else { 1 }) % n);
+            }
+            (key::ENTER, _) => match self.focus {
+                Act::Field(pane) => {
+                    if !empty {
+                        // What was typed last may not have been drawn yet.
+                        let shelf = self.shelf.clone();
+                        let tab = &mut self.tabs[self.tab];
+                        let me = &mut tab.panes[tab.active];
+                        me.refresh(&shelf, &shelf.index.read().unwrap(), &self.view, false);
+                        match me.page.address.clone() {
+                            Some(place) => return self.go(place),
+                            None => self.stale = true,
+                        }
+                    }
+                    let me = self.me();
+                    if !me.page.rows.is_empty() {
+                        let row = me.held;
+                        self.act(Act::Row(pane, row), held);
+                    }
+                }
+                focus => self.act(focus, held),
+            },
+            (key::UP, _) => self.move_light(-1, held),
+            (key::DOWN, _) => self.move_light(1, held),
+            (key::PAGE_UP, _) => self.move_light(-page, held),
+            (key::PAGE_DOWN, _) => self.move_light(page, held),
+            (key::HOME, _) if !typing || empty => self.move_light(-1_000_000_000, held),
+            (key::END, _) if !typing || empty => self.move_light(1_000_000_000, held),
+            (key::MENU, _) => self.menu_by_key(),
+            (key::F10, _) if held.shift => self.menu_by_key(),
+            (key::F2, _) => self.do_it(Do::Rename),
+            (key::DELETE, _) if !typing || !self.me().picked.is_empty() => self.do_it(Do::Delete),
+            (0x41, true) if !typing || empty => self.do_it(Do::PickAll), // A
+            (0x43, true) if held.shift => self.do_it(Do::CopyPath), // C
+            (0x43 | 0x58, true) if self.me().field.marked().is_empty() => self.take(k == 0x43), // C and X
+            (0x48, true) => self.do_it(Do::Hidden(!self.view.hidden)), // H
+            (0x56, true) if (!typing || empty) && self.has_something_to_put() => self.put(), // V
+            (0x5A, true) => self.do_it(if held.shift { Do::Redo } else { Do::Undo }), // Z
+            (0x59, true) => self.do_it(Do::Redo), // Y
+            (0x4E, true) if held.shift => self.do_it(Do::NewFolder), // N
+            (key::BACKSPACE, _) if empty => self.step(true),
+            (key::F6, _) if self.tabs[self.tab].panes.len() == 2 => self.turn_to(1 - self.at()),
+            (key::F5, _) => {
+                self.view.elsewhere.refresh();
+                self.look_again();
+                self.stale = true;
+            }
+            (0x54, true) => self.open_tab(Place::Home), // T
+            (0x57, true) => {
+                // W
+                if self.tabs.len() > 1 { self.shut_tab(self.tab) } else { self.window.close() }
+            }
+            _ => self.edit(k, held),
+        }
+    }
+
+    /// Keys that belong to the words being typed.
+    fn edit(&mut self, k: u16, held: Held) {
+        let window = self.window;
+        if edit_words(window, &mut self.me().field, k, held) {
+            self.typed_over();
+        }
+    }
+
+    fn typed(&mut self, c: u16) {
+        if c < 32 || c == 127 || self.hands.menu.is_some() {
+            return;
+        }
+        if self.hands.naming.is_some() {
+            return self.name_typed(&[c]);
+        }
+        // On a row, the space bar picks it. On a button, it presses it.
+        if c == 32 && !matches!(self.focus, Act::Field(_)) {
+            if let Act::Row(pane, row) = self.focus && self.tabs[self.tab].panes[pane].can_pick(row) {
+                return self.pick(pane, row, false);
+            }
+            if let Act::Look(pane) = self.focus {
+                self.read_page(pane, false);
+                return;
+            }
+            return self.act(self.focus, Held::default());
+        }
+        if c == 32 && self.me().field.is_empty() {
+            return;
+        }
+        self.me().field.put(&[c]);
+        self.typed_over();
+    }
+}
+
+// ---------- For people who hear the screen ----------
+
+impl Files {
+    /// Keeps what was just drawn, for as long as nothing else is.
+    fn keep_heard(&mut self, drawn: Vec<(Option<Act>, Thing)>) {
+        let things: Vec<Thing>;
+        (self.aloud_acts, things) = drawn.into_iter().unzip();
+        let of = |act: Act| self.aloud_acts.iter().position(|a| *a == Some(act)).map(|n| things[n].id);
+        let focus = match (&self.hands.menu, &self.hands.naming) {
+            _ if !self.active => None,
+            (Some(menu), _) => of(menu.on.map_or(Act::Menu, Act::Item)),
+            (_, Some(_)) => of(Act::Name),
+            _ => of(self.focus),
+        };
+        // How far a job is changes all the time, and only its start is news.
+        let news = match self.strip_says() {
+            Some(says) if says.part.is_some() => self.hands.busy.as_ref().map(|b| b.words.clone()).unwrap_or_default(),
+            Some(says) => says.words,
+            None if self.tabs[self.tab].panes[self.at()].finding() => self.tabs[self.tab].panes[self.at()].page.about.clone(),
+            None => String::new(),
+        };
+        self.aloud = Heard { things, focus, news };
+    }
+
+    /// What was pressed or filled in through a program that reads the screen. It does the same as the mouse and the keys.
+    fn touched(&mut self, act: Act, how: Touch) {
+        if !matches!(act, Act::Item(_) | Act::Menu) {
+            self.hands.menu = None;
+        }
+        if self.hands.naming.is_some() && act != Act::Name {
+            self.keep_name();
+            if self.hands.naming.is_some() {
+                return; // it cannot be called that
+            }
+        }
+        self.by_keys = true;
+        self.window.redraw();
+        match (act, how) {
+            (Act::Field(pane), Touch::Fill(words)) => {
+                self.turn_to(pane);
+                let me = self.me();
+                me.field = Field::default();
+                me.field.put(&words);
+                self.typed_over();
+            }
+            (Act::Name, Touch::Fill(words)) => {
+                if let Some(naming) = &mut self.hands.naming {
+                    naming.field.mark_all();
+                }
+                self.name_typed(&words);
+            }
+            (Act::Row(pane, row), Touch::Pick { on, only }) => {
+                let Some((path, _)) = self.path_of_row(pane, row) else { return };
+                if only && on {
+                    self.tabs[self.tab].panes[pane].let_go();
+                    return self.hold(pane, row);
+                }
+                if self.tabs[self.tab].panes[pane].picked.contains(&path) != on {
+                    self.pick(pane, row, false);
+                }
+            }
+            (Act::Field(_) | Act::Row(..), Touch::Focus) | (Act::Field(_), _) => {
+                if let Some(pane) = Files::pane_of(act) {
+                    self.turn_to(pane);
+                }
+                self.focus = act;
+                self.caret_since = Instant::now();
+                if let Act::Row(pane, row) = act {
+                    self.hold(pane, row);
+                }
+            }
+            (Act::Item(i), Touch::Focus) => {
+                if let Some(menu) = &mut self.hands.menu {
+                    menu.on = Some(i);
+                }
+            }
+            (Act::Name | Act::Menu, _) => {}
+            (_, Touch::Focus) => self.focus = act,
+            (_, Touch::Pick { on: false, .. } | Touch::Fill(_)) => {}
+            _ => self.act(act, Held::default()),
+        }
+    }
+}
+
+/// On the way up from `from` to `to`: the thing there that you came out of.
+fn came_from(from: &Place, to: &Place) -> Option<Vec<u16>> {
+    match (from, to) {
+        (Place::At(from) | Place::Zip(from, _), Place::At(to)) if from.len() > to.len() && is_in(from, to) => {
+            let end = from[to.len() + 1..].iter().position(|&c| c == 92).map_or(from.len(), |n| to.len() + 1 + n);
+            Some(from[..end].to_vec())
+        }
+        (Place::Zip(zip, inside), Place::Zip(to, up)) if zip == to && inside.len() > up.len() => {
+            let skip = if up.is_empty() { 0 } else { up.len() + 1 };
+            let end = inside[skip..].iter().position(|&c| c == 92).map_or(inside.len(), |n| skip + n);
+            Some(join(zip, &inside[..end]))
+        }
+        _ => None,
+    }
+}
+
+/// The keys that work wherever words are typed. True if the words changed.
+fn edit_words(window: Window, field: &mut Field, k: u16, held: Held) -> bool {
+    match (k, held.ctrl) {
+        (key::LEFT, _) => field.go(false, held.ctrl, held.shift),
+        (key::RIGHT, _) => field.go(true, held.ctrl, held.shift),
+        (key::HOME, _) => field.go_to(0, held.shift),
+        (key::END, _) => field.go_to(usize::MAX, held.shift),
+        (key::BACKSPACE, _) => {
+            field.delete(false, held.ctrl);
+            return true;
+        }
+        (key::DELETE, _) if !field.is_empty() => {
+            field.delete(true, held.ctrl);
+            return true;
+        }
+        (0x41, true) => field.mark_all(),
+        (0x43 | 0x58, true) if !field.marked().is_empty() => {
+            copy_text(window, &field.text()[field.marked()]);
+            if k == 0x58 {
+                field.delete(true, false);
+                return true;
+            }
+        }
+        (0x56, true) => {
+            field.put(&paste_text(window));
+            return true;
+        }
+        _ => {}
+    }
+    false
+}
+
+impl App for Files {
+    fn draw(&mut self, paint: &mut Paint) -> bool {
+        let more = self.paint(paint);
+        // The page may have moved under a mouse that is resting.
+        if !self.by_keys && self.pressed.is_none() && self.hands.drag.is_none() && self.mouse.0 >= 0.0 {
+            self.hover();
+        }
+        more
+    }
+
+    fn may_close(&mut self) -> bool {
+        let may = self.may_close_now();
+        if may {
+            self.keep_tabs(true);
+        }
+        may
+    }
+
+    fn load_over(&mut self, load: &Load, x: f32, y: f32, held: Held) -> Fate {
+        self.load_over(load, x, y, held)
+    }
+
+    fn load_gone(&mut self) {
+        self.load_gone();
+    }
+
+    fn load_dropped(&mut self, load: &Load, x: f32, y: f32, held: Held) -> Fate {
+        self.load_dropped(load, x, y, held)
+    }
+
+    fn taken_out(&mut self, dropped: bool) {
+        self.taken_out(dropped);
+    }
+
+    fn is_busy(&self) -> bool {
+        self.hands.busy.is_some()
+    }
+
+    fn heard(&self) -> Option<&Heard> {
+        Some(&self.aloud)
+    }
+
+    fn touch(&mut self, thing: u64, how: Touch) -> bool {
+        let act = self.aloud.things.iter().position(|t| t.id == thing).and_then(|n| self.aloud_acts[n]);
+        if let Some(act) = act {
+            self.touched(act, how);
+        }
+        act.is_some()
+    }
+
+    fn event(&mut self, event: Event) {
+        self.drag_key(event);
+        match event {
+            Event::Move { x, y, held } => {
+                if (x, y) == self.mouse {
+                    return; // a mouse that rests on the page never takes the light from the keys
+                }
+                self.mouse = (x, y);
+                if let Some(Act::Bar(pane)) = self.pressed {
+                    self.drag_bar(pane, y);
+                } else if let Some(Act::Slide(pane)) = self.pressed {
+                    self.slide(pane, y);
+                } else if let Some(Act::Dial(pane)) = self.pressed {
+                    self.drag_dial(pane, y);
+                } else if self.hands.stick.held {
+                    self.stick_move(x, y);
+                } else if !self.drag(x, y, held) {
+                    self.by_keys = false;
+                    self.hover();
+                }
+            }
+            Event::Leave => {
+                self.mouse = (-1.0, -1.0);
+                if !self.by_keys {
+                    self.over = None;
+                }
+                self.window.redraw();
+            }
+            Event::Down { x, y, button, twice, held } => self.down(x, y, button, twice, held),
+            Event::Up { x, y, held } => {
+                let pressed = self.pressed.take();
+                self.window.redraw();
+                if self.hands.stick.held {
+                    return self.stick_up(true);
+                }
+                if self.drop_it() {
+                    return;
+                }
+                if let Some(act) = pressed
+                    && self.spot(x, y) == pressed
+                {
+                    self.opened = None;
+                    match act {
+                        Act::Row(pane, row) => self.click_row(pane, row, held),
+                        Act::Place(..) | Act::Open(_) => self.act(act, held),
+                        act => self.act(act, Held::default()),
+                    }
+                }
+            }
+            Event::Lost => {
+                self.pressed = None;
+                self.stick_up(false);
+                self.drag_lost();
+            }
+            Event::Wheel { x, y, by } => {
+                self.by_keys = false;
+                if self.hands.menu.is_none() && self.wheel_reads(x, y, by) {
+                    return;
+                }
+                let pane = self.spots.iter().find(|(r, act)| matches!(act, Act::Pane(_)) && r.has(x, y)).and_then(|s| Files::pane_of(s.1)).unwrap_or(self.at());
+                let motion = self.motion;
+                if let Some(pane) = self.tabs[self.tab].panes.get_mut(pane) {
+                    pane.scroll_to(pane.goal + by * GAP * 3.0);
+                    if !motion {
+                        pane.scroll = pane.goal;
+                    }
+                }
+                self.hands.menu = None;
+                self.window.redraw();
+            }
+            Event::KeyUp { .. } => {}
+            Event::Key { key, held } => self.key(key, held),
+            Event::Typed(c) => self.typed(c),
+            Event::Active(on) => {
+                self.active = on;
+                self.caret_since = Instant::now();
+                if on {
+                    self.look_again();
+                }
+                self.window.redraw();
+            }
+            Event::Rang => {
+                let heard = self.heard.lock().unwrap().take();
+                if let Some(words) = heard {
+                    self.tell(words);
+                }
+                self.hear();
+                self.stale = true;
+                self.window.redraw();
+            }
+            Event::Woke => self.window.redraw(),
+            Event::Drives => {
+                self.shelf.look_at_drives();
+                // It may have been a phone.
+                self.view.elsewhere.refresh();
+                self.stale = true;
+                self.window.redraw();
+            }
+            Event::Settings => {
+                (self.dark, self.contrast, self.motion) = (is_dark(self.look), contrast_wanted(), motion_wanted());
+                self.window.redraw();
+            }
+        }
+    }
+
+    fn part(&self, x: f32, y: f32) -> Part {
+        match self.spot(x, y) {
+            Some(Act::Maximise) => Part::Maximise,
+            None | Some(Act::Menu | Act::Dial(_)) if y < self.header => Part::Bar,
+            _ => Part::Inside,
+        }
+    }
+}
+
+// ---------- The look, kept between starts ----------
+
+fn is_dark(look: Look) -> bool {
+    match look {
+        Look::Windows => dark_wanted(),
+        look => look == Look::Dark,
+    }
+}
+
+fn look_file() -> Option<std::path::PathBuf> {
+    Some(std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("speed.exe").join("Speed Files look.txt"))
+}
+
+fn kept_look() -> Look {
+    match look_file().and_then(|f| std::fs::read_to_string(f).ok()).as_deref() {
+        Some("light") => Look::Light,
+        Some("dark") => Look::Dark,
+        _ => Look::Windows,
+    }
+}
+
+fn keep_look(look: Look) {
+    let Some(file) = look_file() else { return };
+    let word = match look {
+        Look::Windows => "windows",
+        Look::Light => "light",
+        Look::Dark => "dark",
+    };
+    // If it cannot be kept, the look still changes now.
+    let _ = file.parent().map(std::fs::create_dir_all);
+    let _ = std::fs::write(file, word);
+}
+
+/// The tabs from last time, if there are any. A folder that was asked for goes in front, in the tab it is in already
+/// or in one of its own.
+fn first_tabs(last: Option<(Vec<Tab>, usize)>, place: Option<Place>) -> (Vec<Tab>, usize) {
+    let Some((mut tabs, now)) = last else { return (vec![Tab::new(place.unwrap_or(Place::Home))], 0) };
+    let Some(place) = place else { return (tabs, now) };
+    let here = |pane: &Pane| match (&pane.place, &place) {
+        (Place::At(a), Place::At(b)) => is_in(a, b) && is_in(b, a),
+        // Nobody asks for these from outside, and they are never kept.
+        (Place::Zip(..), _) => false,
+        (a, b) => a == b,
+    };
+    for (n, tab) in tabs.iter_mut().enumerate() {
+        if let Some(pane) = tab.panes.iter().position(here) {
+            tab.active = pane;
+            return (tabs, n);
+        }
+    }
+    if let [Tab { panes, spare: None, .. }] = &tabs[..]
+        && let [Pane { place: Place::Home, .. }] = &panes[..]
+    {
+        tabs.clear(); // an empty start, nothing worth a tab
+    }
+    tabs.push(Tab::new(place));
+    let last = tabs.len() - 1;
+    (tabs, last)
+}
+
+fn main() {
+    crash::watch();
+    // `speed-files C:\Some folder` starts there.
+    let place = std::env::args_os().nth(1).map(|at| {
+        use std::os::windows::ffi::OsStrExt;
+        let mut at: Vec<u16> = at.encode_wide().collect();
+        while at.last().is_some_and(|c| [92, 47, 34].contains(c)) {
+            at.pop();
+        }
+        Place::At(at)
+    });
+    let mut ours = None;
+    open_window("Speed Files", [1240.0, 860.0], [480.0, 420.0], |window| {
+        let files = Files::new(window, place);
+        ours = Some((files.shelf.clone(), files.keeper.clone()));
+        Box::new(files)
+    });
+    // The window is gone by now, so nobody waits for this.
+    if let Some((shelf, keeper)) = ours {
+        keeper.finish();
+        shelf.put_away();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn back_leads_somewhere() {
+        let at = |path: &str| Place::At(wide(path));
+        assert_eq!(came_from(&at(r"C:\a\b\c"), &at(r"C:\a")), Some(wide(r"C:\a\b")));
+        assert_eq!(came_from(&at(r"C:\a"), &at(r"C:\b")), None);
+        assert_eq!(came_from(&Place::Zip(wide(r"C:\z.zip"), wide(r"x\y")), &Place::Zip(wide(r"C:\z.zip"), Vec::new())), Some(wide(r"C:\z.zip\x")));
+
+        // Nothing was before: the folder around this one, with this one in the hand.
+        let mut pane = Pane::new(at(r"C:\a\b"));
+        pane.page.way = vec![(wide("This PC"), Place::Home), (wide("a"), at(r"C:\a"))];
+        let stay = pane.before().unwrap();
+        assert!(stay.place == at(r"C:\a") && stay.held == Some(wide(r"C:\a\b")));
+        // Where you were goes before that, and a search ends before anything else.
+        pane.back.push(Stay { place: Place::JustUsed, sort: Sort::Newest, scroll: 0.0, held: None, search: pane.search() });
+        pane.field.put(&wide("plan"));
+        let stay = pane.before().unwrap();
+        assert!(stay.place == pane.place && stay.search.0.is_blank() && pane.back.len() == 1);
+        pane.field = Field::default();
+        assert!(pane.before().unwrap().place == Place::JustUsed);
+        assert!(Pane::new(Place::Home).before().is_none());
+    }
+
+    #[test]
+    fn the_first_tabs() {
+        let at = |path: &str| Place::At(wide(path));
+        let last = || Some((vec![Tab::new(at(r"C:\a")), Tab::new(Place::Home), Tab::new(at(r"C:\b"))], 1));
+        let open = |last, place| {
+            let (tabs, now) = first_tabs(last, place);
+            (tabs.len(), now, tabs[now].panes[tabs[now].active].place.clone())
+        };
+        assert_eq!(open(None, None), (1, 0, Place::Home));
+        assert_eq!(open(None, Some(at(r"C:\x"))), (1, 0, at(r"C:\x")));
+        assert_eq!(open(last(), None), (3, 1, Place::Home));
+        assert_eq!(open(last(), Some(at(r"C:\x"))), (4, 3, at(r"C:\x")));
+        assert_eq!(open(last(), Some(at(r"c:\B"))), (3, 2, at(r"C:\b")));
+        assert_eq!(open(Some((vec![Tab::new(Place::Home)], 0)), Some(at(r"C:\x"))), (1, 0, at(r"C:\x")));
+    }
+}

@@ -1,0 +1,263 @@
+//! A window, its drawing and its text, shared by every Speed app.
+//!
+//! An app says what to draw and gets told what the person does. Everything that talks to Windows is in
+//! `windows.rs`, so our own system can take its place later.
+
+mod shape;
+mod windows;
+
+pub use windows::{Bell, Contrast, Paint, Picture, Pictures, Pointer, Want, Window, Words, contrast_wanted, copy_files, copy_text, dark_wanted, fonts_from, forget_files, has_files, motion_wanted, open_window, open_with, paste_files, paste_text, run_file, when_it_breaks};
+
+/// A place on the screen. Sizes are the same on every screen; sharper screens just use more dots for them.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Rect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+pub const fn rect(x: f32, y: f32, w: f32, h: f32) -> Rect {
+    Rect { x, y, w, h }
+}
+
+impl Rect {
+    pub fn right(&self) -> f32 {
+        self.x + self.w
+    }
+    pub fn bottom(&self) -> f32 {
+        self.y + self.h
+    }
+    pub fn has(&self, x: f32, y: f32) -> bool {
+        x >= self.x && x < self.right() && y >= self.y && y < self.bottom()
+    }
+    /// The part that both cover.
+    pub fn within(&self, other: Rect) -> Rect {
+        let (x, y) = (self.x.max(other.x), self.y.max(other.y));
+        rect(x, y, (self.right().min(other.right()) - x).max(0.0), (self.bottom().min(other.bottom()) - y).max(0.0))
+    }
+}
+
+/// Red, green and blue, as in 0xRRGGBB.
+pub type Colour = u32;
+
+/// How words look.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Font {
+    pub size: f32,
+    /// Space between letters, and height of a line, both as a part of the size.
+    pub spacing: f32,
+    pub line: f32,
+}
+
+/// Which part of the window a point is on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Part {
+    Inside,
+    /// Drags the window, as a title bar does.
+    Bar,
+    /// The button that makes the window fill the screen. Windows shows its layouts there.
+    Maximise,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Held {
+    pub ctrl: bool,
+    pub shift: bool,
+    pub alt: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Button {
+    Left,
+    Right,
+    Middle,
+    Back,
+    Forward,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Event {
+    Move { x: f32, y: f32, held: Held },
+    Leave,
+    Down { x: f32, y: f32, button: Button, twice: bool, held: Held },
+    /// The left button was let go.
+    Up { x: f32, y: f32, held: Held },
+    /// Windows took the mouse away while the button was down.
+    Lost,
+    /// Turned towards the person is positive. One click of a wheel is 1.
+    Wheel { x: f32, y: f32, by: f32 },
+    /// A key, by its Windows number.
+    Key { key: u16, held: Held },
+    KeyUp { key: u16, held: Held },
+    /// One piece of typed text.
+    Typed(u16),
+    /// The person came to this window, or left it.
+    Active(bool),
+    /// Something rang the bell from another thread.
+    Rang,
+    /// The time asked for with `Window::wake_in` has passed.
+    Woke,
+    /// A drive came or went.
+    Drives,
+    /// Light, dark or another setting changed.
+    Settings,
+}
+
+/// What something on the screen is, for people who hear the screen instead of seeing it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Role {
+    /// Only words.
+    #[default]
+    Words,
+    Button,
+    /// One of a few, of which one is on.
+    Choice,
+    Tab,
+    Row,
+    /// A line of a menu.
+    Line,
+    /// Where words are typed.
+    Field,
+    /// These three only hold others.
+    Tabs,
+    List,
+    Menu,
+}
+
+/// Something on the screen, for people who hear the screen instead of seeing it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Thing {
+    /// Stays the same for as long as it is the same thing, wherever it is drawn. Never 0.
+    pub id: u64,
+    /// The thing that holds it, or 0 for the window itself.
+    pub inside: u64,
+    pub role: Role,
+    pub name: String,
+    /// What was typed in it.
+    pub value: String,
+    /// Heard after the name, if the person wants to know more.
+    pub more: String,
+    /// The keys that do the same.
+    pub keys: String,
+    pub place: Rect,
+    /// Picked or chosen, if it can be.
+    pub on: Option<bool>,
+    /// "3 of 12".
+    pub count: Option<(usize, usize)>,
+}
+
+/// Everything there is to hear in a window, in the order it is heard.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Heard {
+    pub things: Vec<Thing>,
+    /// Where the keys go.
+    pub focus: Option<u64>,
+    /// Said aloud as soon as it changes.
+    pub news: String,
+}
+
+/// What a person does through a program that reads the screen to them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Touch {
+    Press,
+    /// Bring the keys there.
+    Focus,
+    Pick { on: bool, only: bool },
+    Fill(Vec<u16>),
+}
+
+pub trait App {
+    /// Draws the whole window. True if something is still moving and it should be called again right away.
+    fn draw(&mut self, paint: &mut Paint) -> bool;
+    fn event(&mut self, event: Event);
+    fn part(&self, x: f32, y: f32) -> Part;
+    /// The person wants to close the window. False keeps it open, for example to ask something first.
+    fn may_close(&mut self) -> bool {
+        true
+    }
+    /// Files are held over this point. The answer is shown at the mouse, by whichever app they come from.
+    fn load_over(&mut self, _load: &Load, _x: f32, _y: f32, _held: Held) -> Fate {
+        Fate::Nothing
+    }
+    /// They were taken away again, or the person changed their mind.
+    fn load_gone(&mut self) {}
+    /// They were let go here.
+    fn load_dropped(&mut self, _load: &Load, _x: f32, _y: f32, _held: Held) -> Fate {
+        Fate::Nothing
+    }
+    /// What went out with `Window::take_out` was let go somewhere, also in this window, or nowhere.
+    fn taken_out(&mut self, _dropped: bool) {}
+    /// What there is to hear, as it was drawn last.
+    fn heard(&self) -> Option<&Heard> {
+        None
+    }
+    /// False if it is not there any more.
+    fn touch(&mut self, _thing: u64, _how: Touch) -> bool {
+        false
+    }
+    /// Whether files are still being worked on. Until then the app they came from keeps them as they are.
+    fn is_busy(&self) -> bool {
+        false
+    }
+}
+
+/// Files that are dragged over the window, by this app itself or by another one.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Load {
+    pub files: Vec<Vec<u16>>,
+    /// They came from this window, went out of it, and are back now.
+    pub ours: bool,
+    /// What the app they come from agrees to.
+    pub may_copy: bool,
+    pub may_move: bool,
+    /// The other app would rather have them copied.
+    pub rather_copy: bool,
+}
+
+impl Load {
+    /// Whether they are copied, with these keys held down. Otherwise they move.
+    pub fn is_copy(&self, held: Held) -> bool {
+        match (self.may_copy, self.may_move) {
+            (true, true) => held.ctrl || (self.rather_copy && !held.shift),
+            (copy, _) => copy,
+        }
+    }
+}
+
+/// What happens to dragged files if they are let go right now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fate {
+    Nothing,
+    Copy,
+    Move,
+}
+
+/// The key numbers apps use.
+pub mod key {
+    pub const BACKSPACE: u16 = 0x08;
+    pub const TAB: u16 = 0x09;
+    pub const ENTER: u16 = 0x0D;
+    pub const ESCAPE: u16 = 0x1B;
+    pub const PAGE_UP: u16 = 0x21;
+    pub const PAGE_DOWN: u16 = 0x22;
+    pub const END: u16 = 0x23;
+    pub const HOME: u16 = 0x24;
+    pub const LEFT: u16 = 0x25;
+    pub const UP: u16 = 0x26;
+    pub const RIGHT: u16 = 0x27;
+    pub const DOWN: u16 = 0x28;
+    pub const DELETE: u16 = 0x2E;
+    pub const CTRL: u16 = 0x11;
+    /// The one with a small list on it.
+    pub const MENU: u16 = 0x5D;
+    pub const F2: u16 = 0x71;
+    pub const F10: u16 = 0x79;
+    pub const F5: u16 = 0x74;
+    pub const F6: u16 = 0x75;
+}
+
+/// Text the way Windows keeps it.
+pub fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().collect()
+}

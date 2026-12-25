@@ -1,0 +1,11 @@
+[package]
+name = "speed-change"
+description = "Moves, copies, renames and deletes for every Speed app, so that no file can get lost"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+speed-base = { path = "../base" }
+
+[lints]
+workspace = true

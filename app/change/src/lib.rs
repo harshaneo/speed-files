@@ -1,0 +1,1053 @@
+//! Moves, copies, renames and deletes. The only part of our apps that changes a person's files.
+//!
+//! The rules, in order:
+//! 1. Nothing is ever replaced. A name that is taken gets a number. Only if the person then asks for it does the new
+//!    one take the name, and the old one goes to the recycle bin first.
+//! 2. On the same drive a move is one step of Windows: fully done or not at all.
+//! 3. To another drive a thing is copied first, under a name that says it is not finished. Only when all of it is
+//!    there, written down and checked does it get its real name. Only then the old one goes, file by file, and only
+//!    if it did not change in the meantime.
+//! 4. Deleting means the recycle bin. Where there is none, nothing happens until the person says "for good".
+//! 5. Links are taken as links. Nobody ever goes through one to what is on the other side.
+//! 6. Whatever was done can be undone, and done again, by the same rules.
+//! 7. If something does not work, what was there stays there, and the answer says why.
+
+mod deflate;
+mod history;
+mod names;
+mod windows;
+mod zips;
+
+pub use history::History;
+pub use windows::take_out_drive;
+pub use names::{MARK, NameTrouble, ending_at, numbered, trouble_with_name};
+
+use speed_base::windows::{Known, known_folder, leads_to};
+use std::collections::VecDeque;
+use std::ffi::OsString;
+use std::fs;
+use std::os::windows::ffi::OsStringExt;
+use std::os::windows::fs::{FileTimesExt, FileTypeExt, MetadataExt, OpenOptionsExt};
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::time::Duration;
+use windows as win;
+
+/// A path as people know it, such as `C:\Users\Me\plan.txt`.
+pub type Path = Vec<u16>;
+
+/// Something to do.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Job {
+    Move { what: Vec<Path>, into: Path },
+    Copy { what: Vec<Path>, into: Path },
+    /// To the recycle bin.
+    Delete { what: Vec<Path> },
+    /// Only after the person was asked, and only for drives without a recycle bin.
+    DeleteForGood { what: Vec<Path> },
+    Rename { what: Path, name: Vec<u16> },
+    /// One name for all of them, with a number behind it. Endings stay.
+    RenameMany { what: Vec<Path>, name: Vec<u16> },
+    NewFolder { into: Path, name: Vec<u16> },
+    /// An empty one.
+    NewFile { into: Path, name: Vec<u16> },
+    /// Things that got a number take the name they wanted. What has that name goes to the recycle bin.
+    Replace { what: Vec<Taken> },
+    /// Into a new zip.
+    Pack { what: Vec<Path>, into: Path, name: Vec<u16> },
+    /// Out of a zip. `what` are the ways to them in it, and none means all of it.
+    Unpack { zip: Path, what: Vec<Path>, into: Path },
+    /// From a phone: how Windows knows each, and its name.
+    Fetch { what: Vec<(Path, Vec<u16>)>, into: Path },
+    /// To a phone, or a folder in one. Phones have no recycle bin, so this cannot be undone.
+    Send { what: Vec<Path>, into: Path },
+    Undo { steps: Vec<Step> },
+    /// The same for the steps that an `Undo` left, so everything is done again.
+    Redo { steps: Vec<Step> },
+}
+
+/// Something that got a number because its name was taken.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Taken {
+    pub now: Path,
+    pub wanted: Path,
+}
+
+/// Something that was done, with all that is needed to undo it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Step {
+    Moved { from: Path, to: Path },
+    Copied { to: Path },
+    Binned { from: Path, bin: Path },
+    Made { at: Path },
+    /// An empty folder that was made and taken away again.
+    Removed { at: Path },
+}
+
+/// Why something was not done.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Why {
+    /// It is gone.
+    NotHere,
+    /// The place it should go to is gone.
+    NoPlace,
+    AlreadyThere,
+    InsideItself,
+    /// Windows or the apps on this PC need it where it is.
+    Needed,
+    Taken,
+    BadName,
+    InUse,
+    NotAllowed,
+    ReadOnlyDrive,
+    /// So many bytes are needed, so many are free.
+    NoRoom(u64, u64),
+    /// Some older kinds of drive take no file over 4 GB.
+    TooBigForDrive,
+    NoBin,
+    TooBigForBin,
+    /// The way to it is too long, or its name too odd, for the recycle bin.
+    BinCannot,
+    /// It changed while it was being copied.
+    Changed,
+    /// It is safe in the new place, but the old one could not be taken away, or not all of it.
+    OldOneStays,
+    NotEmpty,
+    Drive,
+    Stopped,
+    /// A zip that is not whole, or no zip at all.
+    Damaged,
+    /// Needs a password.
+    Locked,
+    /// Packed in a way we do not know.
+    OtherZip,
+    /// Windows' own number for it.
+    Other(u32),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Trouble {
+    pub path: Path,
+    pub why: Why,
+}
+
+/// What came of a job.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Done {
+    /// In the order they were done. Undoing goes backwards.
+    pub steps: Vec<Step>,
+    pub troubles: Vec<Trouble>,
+    /// How many got a number because their name was taken.
+    pub numbered: usize,
+    /// Those of them that could take the old one's place.
+    pub taken: Vec<Taken>,
+    /// For `DeleteForGood`, `Undo` and `Redo`: how many things it worked for.
+    pub count: usize,
+    pub stopped: bool,
+    /// For `Undo` and `Redo`: the steps that did not work now, but may the next time.
+    pub left: Vec<Step>,
+    /// For `Undo` and `Redo`: where something should have gone, and where it is because that name was taken.
+    pub elsewhere: Vec<(Path, Path)>,
+}
+
+impl Done {
+    fn note(&mut self, numbered: bool, now: &Path, wanted: Path) {
+        if numbered {
+            self.numbered += 1;
+            self.taken.push(Taken { now: now.clone(), wanted });
+        }
+    }
+}
+
+/// How far a job is. Shared with whoever shows it, who may also stop it.
+#[derive(Default)]
+pub struct Progress {
+    pub stop: AtomicBool,
+    /// In bytes, for what has to be copied. Zero if nothing has.
+    pub done: AtomicU64,
+    pub total: AtomicU64,
+}
+
+/// Places that must stay where they are, or Windows and the apps on it stop working.
+pub struct Rules {
+    keep: Vec<Path>,
+    windows: Option<Path>,
+    /// For testing: every move is done as if it went to another drive.
+    pub far: bool,
+}
+
+impl Rules {
+    pub fn of_this_pc() -> Rules {
+        let value = |name: &str| std::env::var_os(name).map(|v| wide_of(&v));
+        let profile = value("USERPROFILE");
+        let under = |parent: &Option<Path>, name: &str| parent.as_ref().map(|p| join(p, &name.encode_utf16().collect::<Vec<_>>()));
+        let drive = value("SystemDrive");
+        let mut keep: Vec<Path> = [value("SystemRoot"), value("ProgramFiles"), value("ProgramFiles(x86)"), value("ProgramData"), under(&drive, "Users"), value("PUBLIC"), value("APPDATA"), value("LOCALAPPDATA"), under(&profile, "AppData")].into_iter().flatten().collect();
+        keep.extend(profile);
+        keep.extend([Known::Desktop, Known::Documents, Known::Downloads, Known::Pictures, Known::Music, Known::Videos].into_iter().filter_map(known_folder));
+        Rules { keep, windows: value("SystemRoot"), far: false }
+    }
+
+    /// Whether a thing may be moved, renamed or deleted.
+    pub fn allow(&self, path: &[u16]) -> Result<(), Why> {
+        // A shared folder on another PC is like a drive: the name of the PC, then the name of the folder.
+        let shared = path.starts_with(&[SLASH, SLASH]) && path[2..].iter().filter(|&&c| c == SLASH).count() < 2;
+        if parent(path).is_none() || shared {
+            return Err(Why::Drive);
+        }
+        let needed = self.keep.iter().any(|k| is_in(k, path)) || self.windows.as_ref().is_some_and(|w| is_in(path, w));
+        if needed { Err(Why::Needed) } else { Ok(()) }
+    }
+}
+
+// ---------- Paths ----------
+
+const SLASH: u16 = 92;
+
+fn wide_of(text: &std::ffi::OsStr) -> Path {
+    use std::os::windows::ffi::OsStrExt;
+    text.encode_wide().collect()
+}
+
+pub fn join(folder: &[u16], name: &[u16]) -> Path {
+    let mut path = folder.to_vec();
+    if path.last() != Some(&SLASH) {
+        path.push(SLASH);
+    }
+    path.extend_from_slice(name);
+    path
+}
+
+/// The folder a thing is in. None for a drive.
+pub fn parent(path: &[u16]) -> Option<&[u16]> {
+    path.iter().rposition(|&c| c == SLASH).filter(|&i| i + 1 < path.len()).map(|i| &path[..i])
+}
+
+pub fn name_of(path: &[u16]) -> &[u16] {
+    path.iter().rposition(|&c| c == SLASH).map_or(path, |i| &path[i + 1..])
+}
+
+/// Whether `path` is `folder` or somewhere in it.
+pub fn is_in(path: &[u16], folder: &[u16]) -> bool {
+    let folder = folder.strip_suffix(&[SLASH]).unwrap_or(folder);
+    path.len() >= folder.len() && matches!(path.get(folder.len()), None | Some(&SLASH)) && win::same(&path[..folder.len()], folder)
+}
+
+/// Leaves out what is inside another one of them already.
+pub fn tops(mut paths: Vec<Path>) -> Vec<Path> {
+    let all: std::collections::HashSet<Path> = paths.iter().cloned().collect();
+    let mut seen = std::collections::HashSet::new();
+    paths.retain(|path| {
+        let mut up = parent(path);
+        while let Some(at) = up {
+            if all.contains(at) {
+                return false;
+            }
+            up = parent(at);
+        }
+        seen.insert(path.clone())
+    });
+    paths
+}
+
+/// The form Windows takes for names of any length, and takes exactly as they are.
+fn long(path: &[u16]) -> Path {
+    // Files on another PC have paths that start with \\ and the name of that PC.
+    let (start, rest) = match path.strip_prefix(&[SLASH, SLASH]) {
+        Some(far) if far.first() != Some(&63) => (r"\\?\UNC\", far),
+        _ => (r"\\?\", path),
+    };
+    let mut long: Path = start.encode_utf16().collect();
+    long.extend_from_slice(rest);
+    if path.last() == Some(&58) {
+        long.push(SLASH); // C: alone would mean something else
+    }
+    long
+}
+
+fn file(path: &[u16]) -> PathBuf {
+    PathBuf::from(OsString::from_wide(&long(path)))
+}
+
+fn number(error: &std::io::Error) -> u32 {
+    error.raw_os_error().unwrap_or(0) as u32
+}
+
+fn why(error: u32) -> Why {
+    // The shell packs Windows' numbers into its own.
+    let error = if error & 0xFFFF_0000 == 0x8007_0000 { error & 0xFFFF } else { error };
+    match error {
+        2 | 3 | 67 => Why::NotHere,
+        5 | 1314 | 0x8027_0008 | 0x8027_0021 | 0x8027_0022 => Why::NotAllowed,
+        19 => Why::ReadOnlyDrive,
+        32 | 33 | 1224 | 0x8027_0024 | 0x8027_0025 => Why::InUse,
+        80 | 183 => Why::Taken,
+        112 | 39 => Why::NoRoom(0, 0),
+        123 | 161 | 267 => Why::BadName,
+        145 => Why::NotEmpty,
+        223 => Why::TooBigForDrive,
+        1235 | win::HELD_BACK => Why::Stopped,
+        error => Why::Other(error),
+    }
+}
+
+// ---------- Doing it ----------
+
+/// Does a job from start to end, on the thread that calls it.
+pub fn run(job: &Job, rules: &Rules, progress: &Progress) -> Done {
+    let mut done = Done::default();
+    match job {
+        Job::Move { what, into } => place_all(what, into, true, rules, progress, &mut done),
+        Job::Copy { what, into } => place_all(what, into, false, rules, progress, &mut done),
+        Job::Delete { what } => delete(what, rules, progress, &mut done),
+        Job::DeleteForGood { what } => {
+            for path in what {
+                if progress.stop.load(Relaxed) {
+                    done.stopped = true;
+                    break;
+                }
+                match rules.allow(path).and_then(|()| delete_for_good(path)) {
+                    Ok(()) => done.count += 1,
+                    Err(why) => done.troubles.push(Trouble { path: path.clone(), why }),
+                }
+            }
+        }
+        Job::Rename { what, name } => {
+            if let Err(why) = give_name(what, name, rules, &mut done) {
+                done.troubles.push(Trouble { path: what.clone(), why });
+            }
+        }
+        Job::NewFolder { into, name } => match new_folder(into, name) {
+            Ok((at, numbered)) => {
+                done.numbered = numbered as usize;
+                done.steps.push(Step::Made { at });
+            }
+            Err(why) => done.troubles.push(Trouble { path: into.clone(), why }),
+        },
+        Job::NewFile { into, name } => {
+            let make = |to: &Path| fs::File::options().write(true).create_new(true).open(file(to)).map(drop).map_err(|e| number(&e));
+            let made = if names::trouble_with_name(name).is_some() { Err(Why::BadName) } else { with_free_name(into, name, false, make) };
+            match made {
+                Ok((to, numbered)) => {
+                    done.numbered = numbered as usize;
+                    done.steps.push(Step::Copied { to });
+                }
+                Err(why) => done.troubles.push(Trouble { path: into.clone(), why: if why == Why::NotHere { Why::NoPlace } else { why } }),
+            }
+        }
+        Job::RenameMany { what, name } => rename_many(what, name, rules, &mut done),
+        Job::Replace { what } => what.iter().for_each(|t| {
+            if let Err(why) = replace(t, rules, progress, &mut done) {
+                done.troubles.push(Trouble { path: t.wanted.clone(), why });
+            }
+        }),
+        Job::Pack { what, into, name } => match zips::pack(what, into, name, progress, &mut done) {
+            Ok(()) => {}
+            Err(Why::Stopped) => done.stopped = true,
+            Err(why) => done.troubles.push(Trouble { path: join(into, name), why }),
+        },
+        Job::Unpack { zip, what, into } => zips::unpack(zip, what, into, progress, &mut done),
+        Job::Fetch { what, into } => fetch(what, into, progress, &mut done),
+        Job::Send { what, into } => {
+            for (path, result) in what.iter().zip(win::shell_copy(what, into, &progress.stop)) {
+                match result {
+                    Ok(()) => done.count += 1,
+                    Err(_) if progress.stop.load(Relaxed) => done.stopped = true,
+                    Err(error) => done.troubles.push(Trouble { path: path.clone(), why: why(error) }),
+                }
+            }
+        }
+        Job::Undo { steps } | Job::Redo { steps } => undo(steps, rules, progress, &mut done),
+    }
+    done
+}
+
+/// "Trip" for three photos makes Trip 1.jpg, Trip 2.jpg and Trip 3.jpg.
+fn rename_many(what: &[Path], name: &[u16], rules: &Rules, done: &mut Done) {
+    let mut left: Vec<(Path, Path, bool)> = Vec::new();
+    for (n, path) in what.iter().enumerate() {
+        let checked = rules.allow(path).and_then(|()| {
+            let folder = fs::symlink_metadata(file(path)).map_err(|e| why(number(&e)))?.is_dir();
+            let old = name_of(path);
+            let new = [name, &format!(" {}", n + 1).encode_utf16().collect::<Vec<_>>(), &old[names::ending_at(old, folder)..]].concat();
+            if names::trouble_with_name(&new).is_some() { Err(Why::BadName) } else { Ok((new, folder)) }
+        });
+        match checked {
+            Ok((new, folder)) => left.push((path.clone(), join(parent(path).unwrap_or_default(), &new), folder)),
+            Err(why) => done.troubles.push(Trouble { path: path.clone(), why }),
+        }
+    }
+    left.retain(|l| l.0 != l.1);
+    while !left.is_empty() {
+        let before = left.len();
+        let mut waiting = Vec::new();
+        for i in 0..left.len() {
+            let (from, to, folder) = &left[i];
+            // One that is still to be renamed may have the name now. Then that one goes first.
+            let blocked = |other: &(Path, Path, bool)| win::same(&other.0, to);
+            if waiting.iter().any(blocked) || left[i + 1..].iter().any(blocked) {
+                waiting.push(left[i].clone());
+                continue;
+            }
+            match with_free_name(parent(to).unwrap_or_default(), name_of(to), *folder, |to| win::rename(&long(from), &long(to))) {
+                Ok((to, numbered)) => {
+                    done.numbered += numbered as usize;
+                    done.steps.push(Step::Moved { from: from.clone(), to });
+                }
+                Err(why) => done.troubles.push(Trouble { path: from.clone(), why }),
+            }
+        }
+        // They wait for each other in a ring, so one of them steps aside.
+        if waiting.len() == before {
+            let (from, _, folder) = &waiting[0];
+            match with_free_name(parent(from).unwrap_or_default(), &names::unfinished(name_of(from), 1), *folder, |to| win::rename(&long(from), &long(to))) {
+                Ok((to, _)) => {
+                    done.steps.push(Step::Moved { from: from.clone(), to: to.clone() });
+                    waiting[0].0 = to;
+                }
+                Err(why) => {
+                    done.troubles.push(Trouble { path: from.clone(), why });
+                    waiting.remove(0);
+                }
+            }
+        }
+        left = waiting;
+    }
+}
+
+fn replace(t: &Taken, rules: &Rules, progress: &Progress, done: &mut Done) -> Result<(), Why> {
+    fs::symlink_metadata(file(&t.now)).map_err(|e| why(number(&e)))?;
+    let mut old = Done::default();
+    delete(std::slice::from_ref(&t.wanted), rules, progress, &mut old);
+    if let Some(trouble) = old.troubles.first().filter(|t| t.why != Why::NotHere) {
+        return Err(trouble.why);
+    }
+    if old.stopped {
+        return Err(Why::Stopped);
+    }
+    match patiently(|| win::rename(&long(&t.now), &long(&t.wanted))) {
+        Ok(()) => {
+            done.steps.append(&mut old.steps);
+            done.steps.push(Step::Moved { from: t.now.clone(), to: t.wanted.clone() });
+            Ok(())
+        }
+        Err(error) => {
+            // Then the old one comes back, and all is as it was.
+            let mut back = Done::default();
+            undo(&old.steps, rules, &Progress::default(), &mut back);
+            if !back.left.is_empty() || !back.troubles.is_empty() {
+                done.steps.append(&mut old.steps);
+            }
+            Err(why(error))
+        }
+    }
+}
+
+/// Phones can only be read through the shell, which asks nobody and replaces what it likes. So it copies into a new
+/// folder of ours, and from there the things get their names by our own rules.
+fn fetch(what: &[(Path, Vec<u16>)], into: &Path, progress: &Progress, done: &mut Done) {
+    let own = match with_free_name(into, &names::unfinished(&"From phone".encode_utf16().collect::<Vec<_>>(), 1), true, |to| fs::create_dir(file(to)).map_err(|e| number(&e))) {
+        Ok((own, _)) => own,
+        Err(why) => return done.troubles.push(Trouble { path: into.clone(), why }),
+    };
+    for (real, name) in what {
+        if progress.stop.load(Relaxed) {
+            done.stopped = true;
+            break;
+        }
+        // One folder for each, so what comes in it is that thing, whatever the phone calls it.
+        let result = with_free_name(&own, &[49], true, |to| fs::create_dir(file(to)).map_err(|e| number(&e))).and_then(|(place, _)| {
+            win::shell_copy(std::slice::from_ref(real), &place, &progress.stop).pop().unwrap_or(Err(0)).map_err(why)?;
+            let come = fs::read_dir(file(&place)).ok().and_then(|mut all| all.next()?.ok()).ok_or(Why::NotHere)?;
+            let folder = come.file_type().is_ok_and(|t| t.is_dir());
+            let at = join(&place, &wide_of(&come.file_name()));
+            let name = if names::trouble_with_name(name).is_some() { name_of(&at).to_vec() } else { name.clone() };
+            let (to, numbered) = with_free_name(into, &name, folder, |to| patiently(|| win::rename(&long(&at), &long(to))))?;
+            Ok((to, numbered, name))
+        });
+        match result {
+            Ok((to, numbered, name)) => {
+                done.note(numbered, &to, join(into, &name));
+                done.steps.push(Step::Copied { to });
+            }
+            Err(Why::Stopped) if progress.stop.load(Relaxed) => done.stopped = true,
+            Err(why) => done.troubles.push(Trouble { path: join(into, name), why }),
+        }
+    }
+    let _ = remove_tree(&own);
+}
+
+fn give_name(what: &Path, name: &[u16], rules: &Rules, done: &mut Done) -> Result<(), Why> {
+    rules.allow(what)?;
+    if names::trouble_with_name(name).is_some() {
+        return Err(Why::BadName);
+    }
+    let to = join(parent(what).ok_or(Why::Drive)?, name);
+    if to != *what {
+        win::rename(&long(what), &long(&to)).map_err(why)?;
+        done.steps.push(Step::Moved { from: what.clone(), to });
+    }
+    Ok(())
+}
+
+fn new_folder(into: &[u16], name: &[u16]) -> Result<(Path, bool), Why> {
+    if names::trouble_with_name(name).is_some() {
+        return Err(Why::BadName);
+    }
+    with_free_name(into, name, true, |to| fs::create_dir(file(to)).map_err(|e| number(&e))).map_err(|w| if w == Why::NotHere { Why::NoPlace } else { w })
+}
+
+/// Tries the name, then the name with 2, 3 and so on behind it, until one is free.
+/// It never asks first whether a name is free: between asking and doing, someone else could take it.
+fn with_free_name(into: &[u16], name: &[u16], folder: bool, mut put: impl FnMut(&Path) -> Result<(), u32>) -> Result<(Path, bool), Why> {
+    let mut n = 1;
+    loop {
+        let to = join(into, &numbered(name, folder, n));
+        match put(&to) {
+            Ok(()) => return Ok((to, n > 1)),
+            Err(80 | 183) if n < 100_000 => n += 1,
+            // A folder may not be made or put where one is that we may not look into. Windows then says "not allowed".
+            Err(5) if n < 100_000 && fs::symlink_metadata(file(&to)).is_ok() => n += 1,
+            Err(error) => return Err(why(error)),
+        }
+    }
+}
+
+fn place_all(what: &[Path], into: &Path, moving: bool, rules: &Rules, progress: &Progress, done: &mut Done) {
+    let blame_all = |done: &mut Done, why: Why| done.troubles.extend(what.iter().map(|p| Trouble { path: p.clone(), why }));
+    match fs::metadata(file(into)) {
+        Ok(m) if m.is_dir() => {}
+        _ => return blame_all(done, Why::NoPlace),
+    }
+    // Where it really is, also when the way there goes through a link.
+    let real_into = leads_to(&long(into)).unwrap_or_else(|| into.clone());
+
+    // First everything that is a single step. What has to be copied is measured before the first byte is written.
+    let mut far: Vec<(&Path, Vec<Thing>)> = Vec::new();
+    for path in what {
+        if progress.stop.load(Relaxed) {
+            break;
+        }
+        let checked = check(path, &real_into, moving, rules).and_then(|folder| {
+            if moving && !rules.far {
+                match with_free_name(into, name_of(path), folder, |to| win::rename(&long(path), &long(to))) {
+                    Ok((to, numbered)) => {
+                        done.note(numbered, &to, join(into, name_of(path)));
+                        done.steps.push(Step::Moved { from: path.clone(), to });
+                        return Ok(None);
+                    }
+                    Err(Why::Other(17)) => {} // another drive
+                    Err(why) => return Err(why),
+                }
+            }
+            list(path, progress).map(Some)
+        });
+        match checked {
+            Ok(None) => {}
+            Ok(Some(things)) => far.push((path, things)),
+            Err(Why::Stopped) => {}
+            Err(why) => done.troubles.push(Trouble { path: path.clone(), why }),
+        }
+    }
+    let total: u64 = far.iter().flat_map(|f| &f.1).map(|t| t.size).sum();
+    progress.total.store(total, Relaxed);
+    if let Some(free) = win::room(&long(into)).filter(|&free| free < total) {
+        done.troubles.extend(far.iter().map(|f| Trouble { path: f.0.clone(), why: Why::NoRoom(total, free) }));
+        return;
+    }
+    for (path, things) in far {
+        if progress.stop.load(Relaxed) {
+            break;
+        }
+        match carry_over(path, &things, into, moving, progress, done) {
+            Ok(()) | Err(Why::Stopped) => {}
+            Err(why) => done.troubles.push(Trouble { path: path.clone(), why }),
+        }
+    }
+    done.stopped = progress.stop.load(Relaxed) && done.steps.len() + done.troubles.len() < what.len();
+}
+
+/// Whether a thing may go there at all. Says whether it is a folder.
+fn check(path: &Path, real_into: &Path, moving: bool, rules: &Rules) -> Result<bool, Why> {
+    let about = fs::symlink_metadata(file(path)).map_err(|e| why(number(&e)))?;
+    let up = parent(path).ok_or(Why::Drive)?;
+    if moving {
+        rules.allow(path)?;
+    }
+    let real_up = leads_to(&long(up)).unwrap_or_else(|| up.to_vec());
+    if moving && win::same(&real_up, real_into) {
+        return Err(Why::AlreadyThere);
+    }
+    // A link may go into what it leads to: only the link moves.
+    if about.is_dir() && is_in(real_into, &join(&real_up, name_of(path))) {
+        return Err(Why::InsideItself);
+    }
+    Ok(about.is_dir())
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Folder,
+    File,
+    FolderLink,
+    FileLink,
+}
+
+/// One thing in what is to be copied. A folder always comes before what is in it.
+struct Thing {
+    /// From the thing that was picked. Empty for that thing itself.
+    way: Path,
+    kind: Kind,
+    size: u64,
+    attributes: u32,
+}
+
+fn kind(of: fs::FileType) -> Kind {
+    match () {
+        _ if of.is_symlink_dir() => Kind::FolderLink,
+        _ if of.is_symlink() => Kind::FileLink,
+        _ if of.is_dir() => Kind::Folder,
+        _ => Kind::File,
+    }
+}
+
+/// Everything in a folder, written down before anything is made, so that a copy never finds itself.
+fn list(path: &Path, progress: &Progress) -> Result<Vec<Thing>, Why> {
+    let thing = |way: Path, about: &fs::Metadata| {
+        let kind = kind(about.file_type());
+        Thing { way, kind, size: if kind == Kind::File { about.file_size() } else { 0 }, attributes: about.file_attributes() }
+    };
+    let about = fs::symlink_metadata(file(path)).map_err(|e| why(number(&e)))?;
+    let mut things = vec![thing(Path::new(), &about)];
+    let mut at = 0;
+    while at < things.len() {
+        if progress.stop.load(Relaxed) {
+            return Err(Why::Stopped);
+        }
+        if things[at].kind == Kind::Folder {
+            let way = things[at].way.clone();
+            // If one folder in it cannot be read, the copy would not be whole. Then there is none.
+            for found in fs::read_dir(file(&beside(path, &way))).map_err(|e| why(number(&e)))? {
+                let found = found.map_err(|e| why(number(&e)))?;
+                let about = found.metadata().map_err(|e| why(number(&e)))?;
+                let name = wide_of(&found.file_name());
+                things.push(thing(if way.is_empty() { name } else { join(&way, &name) }, &about));
+            }
+        }
+        at += 1;
+    }
+    Ok(things)
+}
+
+fn beside(path: &[u16], way: &[u16]) -> Path {
+    if way.is_empty() { path.to_vec() } else { join(path, way) }
+}
+
+/// What a file was like when it was copied. If it is still like that, the copy is right.
+type Seen = (u64, u64);
+
+fn seen(path: &[u16]) -> Result<(Seen, u64), Why> {
+    let about = fs::symlink_metadata(file(path)).map_err(|e| why(number(&e)))?;
+    Ok(((about.file_size(), about.last_write_time()), about.creation_time()))
+}
+
+/// Copies one picked thing, gives it its name, and takes the old one away if it is a move.
+fn carry_over(path: &Path, things: &[Thing], into: &Path, moving: bool, progress: &Progress, done: &mut Done) -> Result<(), Why> {
+    let folder = matches!(things[0].kind, Kind::Folder | Kind::FolderLink);
+    let name = name_of(path);
+    // Until it is whole, its name says that it is not. If the power fails now, nobody takes it for the real thing.
+    let mut n = 0;
+    let half = loop {
+        n += 1;
+        let half = join(into, &names::unfinished(name, n));
+        if fs::symlink_metadata(file(&half)).is_err() {
+            break half;
+        }
+    };
+    let result = copy_all(path, things, &half, moving, progress).and_then(|copied| {
+        let (to, numbered) = with_free_name(into, name, folder, |to| patiently(|| win::rename(&long(&half), &long(to))))?;
+        Ok((copied, to, numbered))
+    });
+    let (copied, to, numbered) = match result {
+        Ok(all) => all,
+        Err(Made { why, ours }) => {
+            // Only what we made ourselves is taken away again. The original was never touched.
+            if ours {
+                let _ = remove_tree(&half);
+            }
+            return Err(why);
+        }
+    };
+    // A second copy next to the first is meant to have a number.
+    if parent(path).is_some_and(|up| win::same(up, into.strip_suffix(&[SLASH]).unwrap_or(into))) {
+        done.numbered += numbered as usize;
+    } else {
+        done.note(numbered, &to, join(into, name));
+    }
+    if !moving {
+        done.steps.push(Step::Copied { to });
+        return Ok(());
+    }
+    done.steps.push(Step::Moved { from: path.clone(), to: to.clone() });
+    // One full wait for the drive, for all the files and their new name. Only then may the old ones go.
+    if let Some(thing) = things.iter().find(|t| t.kind == Kind::File) {
+        put_down(&beside(&to, &thing.way), true).map_err(|_| Why::OldOneStays)?;
+    }
+    remove_copied(path, things, &copied)
+}
+
+/// Why making a copy failed, and whether something of ours is there now.
+struct Made {
+    why: Why,
+    ours: bool,
+}
+impl From<Why> for Made {
+    fn from(why: Why) -> Made {
+        Made { why, ours: true }
+    }
+}
+
+/// Other programs look at new files for a moment, and Windows then refuses to rename them.
+fn patiently(mut once: impl FnMut() -> Result<(), u32>) -> Result<(), u32> {
+    let mut wait = 10;
+    loop {
+        match once() {
+            Err(5 | 32) if wait < 2000 => {
+                std::thread::sleep(Duration::from_millis(wait));
+                wait = wait * 3 / 2;
+            }
+            result => return result,
+        }
+    }
+}
+
+const READ_ONLY: u32 = 0x1;
+/// Read only, hidden, system, and "do not list for finding".
+const CARRIED: u32 = 0x1 | 0x2 | 0x4 | 0x2000;
+const HELPERS: usize = 4;
+
+fn copy_all(path: &Path, things: &[Thing], half: &Path, moving: bool, progress: &Progress) -> Result<Vec<Option<Seen>>, Made> {
+    let mut any = false;
+    for thing in things.iter().filter(|t| matches!(t.kind, Kind::Folder | Kind::FolderLink)) {
+        let (from, to) = (beside(path, &thing.way), beside(half, &thing.way));
+        let made = if thing.kind == Kind::Folder { fs::create_dir(file(&to)).map_err(|e| number(&e)) } else { win::copy_folder_link(&long(&from), &long(&to)) };
+        made.map_err(|e| Made { why: if why(e) == Why::Taken { Why::Other(e) } else { why(e) }, ours: any || !matches!(e, 80 | 183) })?;
+        any = true;
+    }
+    // Files, several at a time. Small ones mostly wait for the drive, and it can do more than one thing at once.
+    let todo: Mutex<VecDeque<usize>> = Mutex::new((0..things.len()).filter(|&i| matches!(things[i].kind, Kind::File | Kind::FileLink)).collect());
+    let copied: Mutex<Vec<Option<Seen>>> = Mutex::new(vec![None; things.len()]);
+    let trouble: Mutex<Option<Why>> = Mutex::new(None);
+    let begun = AtomicUsize::new(0);
+    let one = |i: usize| -> Result<(), Why> {
+        let thing = &things[i];
+        let (from, to) = (beside(path, &thing.way), beside(half, &thing.way));
+        let (before, made) = seen(&from)?;
+        win::copy_file(&long(&from), &long(&to), &progress.done, &progress.stop).map_err(|e| match why(e) {
+            Why::Taken => Why::Other(e), // our own unfinished folder is ours alone, so something is odd here
+            why => why,
+        })?;
+        begun.fetch_add(1, Relaxed);
+        if thing.kind == Kind::File {
+            // The copy must be as big as the file, and nobody may have written to the file meanwhile.
+            if fs::symlink_metadata(file(&to)).map_err(|e| why(number(&e)))?.file_size() != before.0 || seen(&from)?.0 != before {
+                return Err(Why::Changed);
+            }
+            if moving {
+                put_down(&to, false)?;
+                let _ = set_dates(&to, before.1, Some(made));
+            }
+        }
+        copied.lock().unwrap()[i] = Some(before);
+        Ok(())
+    };
+    let help = || {
+        while trouble.lock().unwrap().is_none() {
+            if progress.stop.load(Relaxed) {
+                trouble.lock().unwrap().get_or_insert(Why::Stopped);
+                break;
+            }
+            let Some(i) = todo.lock().unwrap().pop_front() else { break };
+            if let Err(why) = one(i) {
+                trouble.lock().unwrap().get_or_insert(why);
+            }
+        }
+    };
+    let files = todo.lock().unwrap().len();
+    if files > 1 {
+        std::thread::scope(|s| (0..HELPERS.min(files)).for_each(|_| drop(s.spawn(help))));
+    } else {
+        help();
+    }
+    if let Some(why) = trouble.into_inner().unwrap() {
+        // Only if the very first thing found its name taken is what is there now not ours.
+        let taken = matches!(why, Why::Other(80 | 183)) && !any && begun.load(Relaxed) == 0;
+        return Err(Made { why, ours: !taken });
+    }
+    // Folders last, because everything put into one gives it a new date.
+    for thing in things.iter().rev().filter(|t| t.kind == Kind::Folder) {
+        let (from, to) = (beside(path, &thing.way), beside(half, &thing.way));
+        if let Ok(about) = fs::metadata(file(&from)) {
+            let _ = set_dates(&to, about.last_write_time(), if moving { Some(about.creation_time()) } else { None });
+        }
+        if thing.attributes & CARRIED != 0 {
+            let _ = win::set_attributes(&long(&to), thing.attributes & CARRIED);
+        }
+    }
+    Ok(copied.into_inner().unwrap())
+}
+
+/// Dates are nice to have, so if a drive cannot keep them the copy is still good.
+fn set_dates(path: &[u16], changed: u64, made: Option<u64>) -> std::io::Result<()> {
+    // Rust counts from 1970, Windows from 1601, in tenths of a microsecond.
+    let time = |t: u64| std::time::UNIX_EPOCH + Duration::from_nanos(t.saturating_sub(116_444_736_000_000_000).saturating_mul(100));
+    let mut times = fs::FileTimes::new().set_modified(time(changed));
+    if let Some(made) = made {
+        times = times.set_created(time(made));
+    }
+    const FOLDERS_TOO: u32 = 0x0200_0000;
+    const WRITE_ATTRIBUTES: u32 = 0x100;
+    fs::OpenOptions::new().access_mode(WRITE_ATTRIBUTES).custom_flags(FOLDERS_TOO).open(file(path))?.set_times(times)
+}
+
+/// Sends a file on its way to the drive. With `wait`, comes back only when it is really there, and all those sent before it.
+fn put_down(path: &[u16], wait: bool) -> Result<(), Why> {
+    let name = file(path);
+    let about = fs::symlink_metadata(&name).map_err(|e| why(number(&e)))?.file_attributes();
+    if about & READ_ONLY != 0 {
+        win::set_attributes(&long(path), about & !READ_ONLY & CARRIED).map_err(why)?;
+    }
+    let result = fs::OpenOptions::new().write(true).open(&name).and_then(|f| if !wait && win::hand_over(&f) { Ok(()) } else { f.sync_all() });
+    if about & READ_ONLY != 0 {
+        let _ = win::set_attributes(&long(path), about & CARRIED);
+    }
+    result.map_err(|e| why(number(&e)))
+}
+
+/// Takes away the old ones after a move to another drive: only what was copied, and only if it is still the same.
+fn remove_copied(path: &Path, things: &[Thing], copied: &[Option<Seen>]) -> Result<(), Why> {
+    let mut all = true;
+    for (thing, copied) in things.iter().zip(copied).rev() {
+        let at = beside(path, &thing.way);
+        all &= match (thing.kind, copied) {
+            (Kind::File | Kind::FileLink, Some(before)) => seen(&at).is_ok_and(|now| now.0 == *before) && remove(&at, thing.kind, thing.attributes).is_ok(),
+            (Kind::File | Kind::FileLink, None) => false,
+            // Windows itself refuses if something new came into the folder.
+            _ => remove(&at, thing.kind, thing.attributes).is_ok(),
+        };
+    }
+    if all { Ok(()) } else { Err(Why::OldOneStays) }
+}
+
+/// One single thing. A folder only goes if it is empty, and of a link only the link.
+fn remove(path: &[u16], kind: Kind, attributes: u32) -> Result<(), Why> {
+    if attributes & READ_ONLY != 0 && matches!(kind, Kind::Folder | Kind::File) {
+        win::set_attributes(&long(path), attributes & CARRIED & !READ_ONLY).map_err(why)?;
+    }
+    let at = file(path);
+    let result = patiently(|| if matches!(kind, Kind::Folder | Kind::FolderLink) { fs::remove_dir(&at) } else { fs::remove_file(&at) }.map_err(|e| number(&e)));
+    if result.is_err() && attributes & READ_ONLY != 0 {
+        let _ = win::set_attributes(&long(path), attributes & CARRIED);
+    }
+    result.map_err(why)
+}
+
+/// A thing and everything in it, without going through links. Goes on if one of them does not work.
+fn remove_tree(path: &Path) -> Result<(), Why> {
+    let mut first = Ok(());
+    for thing in list(path, &Progress::default())?.iter().rev() {
+        let gone = remove(&beside(path, &thing.way), thing.kind, thing.attributes);
+        first = first.and(gone);
+    }
+    first
+}
+
+fn delete_for_good(path: &Path) -> Result<(), Why> {
+    remove_tree(path)
+}
+
+/// Puts things in the recycle bin.
+fn delete(what: &[Path], rules: &Rules, progress: &Progress, done: &mut Done) {
+    let mut ready = Vec::new();
+    for path in what {
+        if progress.stop.load(Relaxed) {
+            break;
+        }
+        let checked = rules.allow(path).and_then(|()| {
+            fs::symlink_metadata(file(path)).map_err(|e| why(number(&e)))?;
+            let room = win::bin_room(&long(path)).ok_or(Why::NoBin)?;
+            // The shell does not take long ways, and it changes names that end with a space or a dot.
+            if path.len() >= 259 || path.split(|&c| c == SLASH).any(|part| matches!(part.last(), Some(32 | 46))) {
+                return Err(Why::BinCannot);
+            }
+            let size: u64 = list(path, progress).map_or(0, |things| things.iter().map(|t| t.size).sum());
+            if size > room { Err(Why::TooBigForBin) } else { Ok(()) }
+        });
+        match checked {
+            Ok(()) => ready.push(path.clone()),
+            Err(why) => done.troubles.push(Trouble { path: path.clone(), why }),
+        }
+    }
+    if ready.is_empty() {
+        done.stopped = progress.stop.load(Relaxed);
+        return;
+    }
+    for binned in win::to_bin(&ready, &progress.stop) {
+        match binned.result {
+            Ok(bin) => done.steps.push(Step::Binned { from: binned.from, bin }),
+            Err(_) if progress.stop.load(Relaxed) => done.stopped = true,
+            // Windows was about to delete it for good, and was held back.
+            Err(win::HELD_BACK) => done.troubles.push(Trouble { path: binned.from, why: Why::NoBin }),
+            Err(error) => done.troubles.push(Trouble { path: binned.from, why: why(error) }),
+        }
+    }
+}
+
+/// Goes through the steps backwards. By the same rules: nothing is replaced, and nothing is deleted for good.
+/// It leaves steps of its own. Undoing those does everything again.
+fn undo(steps: &[Step], rules: &Rules, progress: &Progress, done: &mut Done) {
+    let mut copies = Vec::new();
+    for step in steps.iter().rev() {
+        if progress.stop.load(Relaxed) {
+            done.stopped = true;
+            done.left.push(step.clone());
+            continue;
+        }
+        // Each gives the step it was, where the thing should be now, and where it is.
+        let (path, result) = match step {
+            Step::Moved { from, to } => (to, put_back(to, from, rules, progress).map(|at| (Step::Moved { from: to.clone(), to: at.clone() }, from, at))),
+            Step::Binned { from, bin } => {
+                let result = put_back(bin, from, rules, progress);
+                if result.is_ok()
+                    && let Some(note) = note_of(bin)
+                {
+                    let _ = fs::remove_file(file(&note)); // only says where the thing came from
+                }
+                // Undoing a copy puts it in the bin, and that is just what has to happen to this one.
+                (from, result.map(|at| (Step::Copied { to: at.clone() }, from, at)))
+            }
+            // A copy may have been worked on since, so it goes to the bin like anything else.
+            Step::Copied { to } => {
+                copies.push(to.clone());
+                continue;
+            }
+            Step::Made { at } => (at, fs::remove_dir(file(at)).map(|()| (Step::Removed { at: at.clone() }, at, at.clone())).map_err(|e| why(number(&e)))),
+            Step::Removed { at } => (at, parent(at).ok_or(Why::Drive).and_then(|into| new_folder(into, name_of(at))).map(|(new, _)| (Step::Made { at: new.clone() }, at, new))),
+        };
+        match result {
+            Ok((step, wanted, at)) => {
+                done.count += 1;
+                done.steps.push(step);
+                if at != *wanted {
+                    done.numbered += 1;
+                    done.elsewhere.push((wanted.clone(), at));
+                }
+            }
+            Err(Why::Stopped) => {
+                done.stopped = true;
+                done.left.push(step.clone());
+            }
+            Err(why) => {
+                done.troubles.push(Trouble { path: path.clone(), why });
+                if may_work_later(why) {
+                    done.left.push(step.clone());
+                }
+            }
+        }
+    }
+    if !copies.is_empty() {
+        let mut binned = Done::default();
+        delete(&copies, &Rules { keep: Vec::new(), windows: None, far: false }, progress, &mut binned);
+        for to in copies {
+            let gone = binned.steps.iter().any(|s| matches!(s, Step::Binned { from, .. } if *from == to));
+            if !gone && binned.troubles.iter().find(|t| t.path == to).is_none_or(|t| may_work_later(t.why)) {
+                done.left.push(Step::Copied { to });
+            }
+        }
+        done.stopped |= binned.stopped;
+        done.count += binned.steps.len();
+        done.steps.append(&mut binned.steps);
+        done.troubles.append(&mut binned.troubles);
+    }
+    done.left.reverse(); // in the order they were done, as always
+}
+
+/// What is gone cannot be put back however often one asks, and it must not stand in the way of what was done before it.
+fn may_work_later(why: Why) -> bool {
+    !matches!(why, Why::NotHere | Why::OldOneStays)
+}
+
+/// Back to the very name it had, or with a number if someone took that name since. Says where it is now.
+fn put_back(at: &Path, home: &Path, rules: &Rules, progress: &Progress) -> Result<Path, Why> {
+    let about = fs::symlink_metadata(file(at)).map_err(|e| why(number(&e)))?;
+    let into = parent(home).ok_or(Why::Drive)?.to_vec();
+    if !fs::metadata(file(&into)).is_ok_and(|m| m.is_dir()) {
+        return Err(Why::NoPlace);
+    }
+    // A name that only differs in big and small letters is taken by the thing itself, and Windows knows that.
+    let once = |to: &Path| if rules.far { Err(17) } else { win::rename(&long(at), &long(to)) };
+    match with_free_name(&into, name_of(home), about.is_dir(), once) {
+        Ok((to, _)) => Ok(to),
+        Err(Why::Other(17)) => {
+            let things = list(at, progress)?;
+            let total = things.iter().map(|t| t.size).sum();
+            progress.total.fetch_add(total, Relaxed);
+            if let Some(free) = win::room(&long(&into)).filter(|&free| free < total) {
+                return Err(Why::NoRoom(total, free));
+            }
+            let mut moved = Done::default();
+            carry_over(at, &things, &into, true, progress, &mut moved)?;
+            let Some(Step::Moved { to, .. }) = moved.steps.pop() else { return Ok(home.clone()) };
+            // It may have got another name on the way there, so it gets its old one back. If not, it is there all the same.
+            if name_of(&to) != name_of(home)
+                && let Ok((better, _)) = with_free_name(&into, name_of(home), about.is_dir(), |name| win::rename(&long(&to), &long(name)))
+            {
+                return Ok(better);
+            }
+            Ok(to)
+        }
+        Err(why) => Err(why),
+    }
+}
+/// Next to `$RABC123.txt` in the bin, Windows keeps `$IABC123.txt`, which says where it came from.
+fn note_of(bin: &[u16]) -> Option<Path> {
+    let name = name_of(bin);
+    let is_bin = String::from_utf16_lossy(bin).to_lowercase().contains(r"\$recycle.bin\");
+    (is_bin && name.starts_with(&[36, 82])).then(|| {
+        let mut note = bin.to_vec();
+        note[bin.len() - name.len() + 1] = 73;
+        note
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wide(text: &str) -> Path {
+        text.encode_utf16().collect()
+    }
+
+    #[test]
+    fn paths() {
+        assert_eq!((parent(&wide("C:")), parent(&wide(r"C:\")), parent(&wide(r"C:\a"))), (None, None, Some(&wide("C:")[..])));
+        assert!(is_in(&wide(r"C:\Work\a"), &wide(r"c:\work")) && is_in(&wide(r"C:\Work"), &wide(r"C:\Work\")));
+        assert!(!is_in(&wide(r"C:\Workshop"), &wide(r"C:\Work")) && !is_in(&wide(r"C:\"), &wide(r"C:\Work")));
+        let paths = [r"C:\a\b", r"C:\a", r"C:\ab", r"C:\a\b\c", r"C:\ab"].map(wide).to_vec();
+        assert_eq!(tops(paths), [r"C:\a", r"C:\ab"].map(wide));
+        assert_eq!(note_of(&wide(r"C:\$Recycle.Bin\S-1\$RX.txt")), Some(wide(r"C:\$Recycle.Bin\S-1\$IX.txt")));
+        assert_eq!(note_of(&wide(r"C:\Work\$RX.txt")), None);
+    }
+
+    #[test]
+    fn what_windows_needs_stays() {
+        let rules = Rules::of_this_pc();
+        let at = |name: &str| wide(&std::env::var(name).unwrap());
+        for path in [wide("C:"), at("SystemRoot"), join(&at("SystemRoot"), &wide("System32")), at("USERPROFILE"), join(&at("SystemDrive"), &wide("Users")), at("ProgramFiles"), known_folder(Known::Documents).unwrap()] {
+            assert!(rules.allow(&path).is_err(), "{}", String::from_utf16_lossy(&path));
+        }
+        assert_eq!(rules.allow(&join(&known_folder(Known::Documents).unwrap(), &wide("letter.txt"))), Ok(()));
+        assert_eq!(rules.allow(&join(&at("USERPROFILE"), &wide("things"))), Ok(()));
+    }
+}

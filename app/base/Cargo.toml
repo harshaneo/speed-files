@@ -1,0 +1,9 @@
+[package]
+name = "speed-base"
+description = "The shared base of every speed.exe app: reads drives, never changes them"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

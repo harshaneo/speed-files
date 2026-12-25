@@ -1,0 +1,137 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="brand/logo-dark.svg">
+    <img src="brand/logo.svg" alt="speed.exe" height="56">
+  </picture>
+</p>
+
+# Speed Files
+
+**A file explorer for Windows that is a pleasure to look at.** Type to find anything on your PC, look into a file before you open it, and steer through your folders with a joystick.
+
+![Speed Files showing a folder. A large dial on the left shows when each file was changed, a blue hand points at a text file, and the text can be read in a frame on the right.](pictures/light.png)
+
+The big dial tells you *when*: today, yesterday, last week. The blue hand points at the file you are on. What is inside it shows on the right, so you often don't need to open it at all.
+
+It is one small file of under 2 MB. Nothing gets installed, it has no ads and no account, and it does not send anything over the internet.
+
+> **This is an early test version.** It moves, renames and deletes real files. Please try it on files you have a copy of.
+
+## Try it
+
+1. Download the zip from the [**Releases**](../../releases) page and unpack it.
+2. Open `speed-files.exe`.
+
+It needs 64-bit Windows 10 or 11. So far it has only been tried on one PC, with Windows 11, so you would be one of the first.
+
+Windows may warn you that the app comes from an unknown publisher, because it is not signed. If you want to go on, choose **More info**, then **Run anyway**. You can also [build it yourself](#build-it-yourself).
+
+## What it can do
+
+### Find while you type
+
+There is no search box to look for. Start typing, and names from all your drives show up. It can also look for words inside text files and documents.
+
+![Typing the word plan shows four things that were found, with the best match first](pictures/find.png)
+
+### Look before you open
+
+Photos, text, documents, slides and folders show in the frame on the right. You can scroll in it, and it remembers where you stopped.
+
+![A folder with photos, and one of them in the preview](pictures/photos.png)
+
+### Two folders side by side
+
+Move or copy from one to the other without losing your place. There are tabs too.
+
+![Two folders next to each other in one window](pictures/side-by-side.png)
+
+### Dark, when you want it
+
+It follows Windows, or you choose. Contrast themes work as well.
+
+![The same folder in the dark look](pictures/dark.png)
+
+### And the rest
+
+- **The joystick.** Left goes back, right goes forward, up and down move through the files, and a press opens.
+- **Everyday work.** Move, copy, rename, delete, and make or open zips.
+- **Undo.** Moving, copying, renaming and deleting to the recycle bin can be taken back with `Ctrl Z`.
+
+All files in these pictures are made up.
+
+## What happens to your files
+
+- A new file never takes the place of an old one by itself. If a name is taken, the new one gets a number.
+- Deleting puts things in the recycle bin. Some places have none, such as shared folders. There it asks you first, because deleting is then for good.
+- A move to another drive copies and checks first. Only then does the old file go.
+
+## What it keeps on your PC
+
+Speed Files does not send anything over the internet. It keeps a few small files in `%LOCALAPPDATA%\speed.exe`:
+
+- a list of the names on your drives, so that it can find them at once
+- your tabs, your chosen folders and your look
+- `Speed Files crash.txt`, only if something went wrong
+
+You can delete that folder at any time while the app is closed. Things you open out of a zip are put in `Speed Files opened` in your temp folder.
+
+## Keys
+
+| Keys | What they do |
+| --- | --- |
+| Just type | Find |
+| `Up` `Down` `Enter` | Choose and open |
+| `Alt Left` `Alt Right` `Alt Up` | Back, forward, one folder up |
+| `Alt Page Up` `Alt Page Down` | Scroll the preview |
+| `Ctrl C` `Ctrl X` `Ctrl V` | Copy, cut, paste |
+| `F2` `Delete` | Rename, delete |
+| `Ctrl Z` `Ctrl Y` | Undo, do again |
+| `Ctrl T` `Ctrl W` `Ctrl Tab` | New tab, close it, next one |
+| `Ctrl Shift N` `Ctrl H` | New folder, show hidden things |
+
+## Tell us what went wrong
+
+Open an issue and say what you did, what you expected and what happened. If the app closed by itself, add the last lines of the crash file. To find it, paste this into the address bar of a folder:
+
+```
+%LOCALAPPDATA%\speed.exe
+```
+
+The crash file says where in the code it broke. It does not hold the names of your files. Pictures of the app do, so have a look at them before you share them.
+
+## What we have not tried yet
+
+- Windows 10
+- screens bigger than 1280 × 1024
+- phones on a cable, and taking out a USB drive
+- the screen reader, by ear
+
+If you try one of these, we would love to hear how it went.
+
+## Build it yourself
+
+You need [Rust](https://rustup.rs) and nothing else. The app uses no outside packages.
+
+```
+rustup toolchain install 1.101.0-x86_64-pc-windows-gnu
+cd app
+cargo +1.101.0-x86_64-pc-windows-gnu build --release -p speed-files
+```
+
+The app is then in `app/target/release/speed-files.exe`. `cargo test --workspace` runs the tests. They only change files they made themselves, in your temp folder, and a few of those pass through your recycle bin.
+
+| Folder | What is in it |
+| --- | --- |
+| `app/files` | the app |
+| `app/window` | the window, drawing and text |
+| `app/base` | the list of all files, and finding in it. It only reads. |
+| `app/change` | moving, copying, renaming, deleting. The rules are at the top of `lib.rs`. |
+| `app/look` | a small tool that measures speed |
+| `brand` | logo, icon and font |
+
+## Licence
+
+The code is under the [MIT licence](LICENSE).
+
+The font is Faculty Glyphic, under the SIL Open Font License 1.1. Its text is in [`brand/fonts`](brand/fonts/faculty-glyphic-LICENSE.txt).

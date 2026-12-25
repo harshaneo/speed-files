@@ -1,0 +1,813 @@
+//! What a page shows: This PC, a folder, found things, or what was just used.
+
+use crate::elsewhere::{self, Elsewhere, From, Key, Own};
+use crate::inside::{Asked, Inside, Look};
+use crate::kinds::Kind;
+use crate::{kinds, say};
+use speed_base::find::{Sift, find_only, newest_only};
+use speed_base::index::{CLOSED, Entry, FOLDER, HIDDEN, Id, Index, LINK, PARTIAL, READ, TOP};
+use speed_base::order::{By, sort};
+use speed_base::shelf::Shelf;
+use speed_base::windows::{Drive, DriveKind, Known, local, now};
+use speed_base::names;
+use speed_change::{Path, join, name_of, parent};
+use speed_window::wide;
+use std::sync::Arc;
+
+/// Things in a folder up to this many stand together. With more, folders come first.
+const TOGETHER: usize = 24;
+const JUST_USED: usize = 200;
+/// How many just used files This PC shows: when all other places are on the dial, and when they have to share the list.
+const RECENT: [usize; 2] = [16, 6];
+/// As Windows counts time.
+const DAY: u64 = 24 * 3600 * 10_000_000;
+const MOST_FOUND: usize = 1000;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Place {
+    Home,
+    JustUsed,
+    /// A drive or folder, by its path. Paths stay right when everything else moves. A file becomes the folder it is in.
+    /// Those that `elsewhere` calls far are on another PC or on a phone.
+    At(Vec<u16>),
+    /// Inside a zip: where it is, and the way in it.
+    Zip(Vec<u16>, Vec<u16>),
+}
+
+/// The kinds of things people look for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Sought {
+    Folder,
+    Photo,
+    Video,
+    Music,
+    Paper,
+    App,
+    Zip,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Since {
+    Today,
+    Week,
+    Month,
+    Year,
+}
+
+pub const SOUGHT: [(Option<Sought>, &str); 8] = [(None, "Any kind"), (Some(Sought::Folder), "Folders"), (Some(Sought::Photo), "Photos"), (Some(Sought::Video), "Videos"), (Some(Sought::Music), "Music"), (Some(Sought::Paper), "Documents"), (Some(Sought::App), "Apps"), (Some(Sought::Zip), "Zips")];
+pub const SINCE: [(Option<Since>, &str); 5] = [(None, "Any time"), (Some(Since::Today), "Today"), (Some(Since::Week), "Last 7 days"), (Some(Since::Month), "Last 30 days"), (Some(Since::Year), "Last 12 months")];
+pub const WHERE: [(bool, &str); 2] = [(false, "In names"), (true, "Inside files")];
+
+/// What else has to be true for a found thing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Filter {
+    pub kind: Option<Sought>,
+    pub time: Option<Since>,
+    /// Look for the words inside files, not in their names.
+    pub inside: bool,
+}
+
+impl Filter {
+    pub fn fits_kind(&self, name: &str, folder: bool) -> bool {
+        let Some(kind) = self.kind else { return true };
+        if folder || kind == Sought::Folder {
+            return folder && kind == Sought::Folder;
+        }
+        kind == match kinds::kind(name) {
+            Kind::Photo => Sought::Photo,
+            Kind::Video => Sought::Video,
+            Kind::Music => Sought::Music,
+            Kind::Pdf | Kind::Document | Kind::Text | Kind::Sheet | Kind::Slides => Sought::Paper,
+            Kind::App => Sought::App,
+            Kind::Zip => Sought::Zip,
+            Kind::Other => return false,
+        }
+    }
+
+    /// Older things do not count. As Windows counts time, or 0.
+    pub fn since(&self) -> u64 {
+        let days = match self.time {
+            None => return 0,
+            Some(Since::Today) => {
+                // From midnight on, by the clock on the wall.
+                let today = local(now());
+                return speed_base::windows::from_local([today.year, today.month, today.day, 0, 0, 0]);
+            }
+            Some(Since::Week) => 7,
+            Some(Since::Month) => 30,
+            Some(Since::Year) => 365,
+        };
+        now().saturating_sub(days * DAY)
+    }
+}
+
+/// What the person set up, and the places outside of the list.
+pub struct View {
+    pub hidden: bool,
+    /// Folders the person keeps on This PC.
+    pub pins: Vec<Path>,
+    pub elsewhere: Elsewhere,
+    pub inside: Inside,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Sort {
+    /// Only for found things: the best ones first.
+    Best,
+    Name,
+    Newest,
+    Biggest,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Body {
+    Home,
+    List,
+    /// Nothing to show, and the words that say why.
+    Empty(&'static str),
+}
+
+#[derive(Clone, Copy)]
+pub struct Row {
+    pub id: Id,
+    pub drive: Option<usize>,
+    pub known: Option<Known>,
+    /// It is not in any list, so `Page::extras` says everything about it. Then the number is `TOP`.
+    pub extra: Option<usize>,
+    /// A just used file on This PC.
+    pub recent: bool,
+}
+
+/// A row of This PC that leads to a place outside of the list.
+pub struct Extra {
+    pub name: Vec<u16>,
+    pub place: Place,
+    pub what: String,
+    pub size: String,
+    pub icon: kinds::Icon,
+}
+
+/// A place on the dial.
+#[derive(Clone)]
+pub struct Spot {
+    pub name: Vec<u16>,
+    pub place: Place,
+    pub icon: kinds::Icon,
+}
+
+pub struct Group {
+    pub name: String,
+    /// The first row in it.
+    pub from: usize,
+}
+
+pub struct Page {
+    pub body: Body,
+    pub title: Vec<u16>,
+    /// The way back: This PC first.
+    pub way: Vec<(Vec<u16>, Place)>,
+    pub about: String,
+    pub rows: Vec<Row>,
+    pub groups: Vec<Group>,
+    /// Where one press goes from anywhere: This PC, the folders people know, pins, drives and phones.
+    pub spots: Vec<Spot>,
+    /// The place was a file. This is it, to be held in the folder it is in.
+    pub hold: Option<Path>,
+    /// Things from many folders, so each says where it is.
+    pub spread: bool,
+    pub drives: Vec<Drive>,
+    /// See `Shelf::age`.
+    pub age: u64,
+    /// The rows are not from the list of the drives, but from this one.
+    pub own: Option<Arc<Own>>,
+    pub extras: Vec<Extra>,
+    /// Hidden things are on it too.
+    pub hidden: bool,
+    /// How many hidden things were left out.
+    pub unseen: usize,
+    /// It has buttons for the kind, the time, and where to look.
+    pub sifts: bool,
+    /// An address was typed that only Enter goes to.
+    pub address: Option<Place>,
+    /// Keeps the search inside files going for as long as this page is there.
+    _look: Option<Arc<Look>>,
+}
+
+impl Default for Page {
+    fn default() -> Page {
+        Page {
+            body: Body::Empty(""),
+            title: wide("This PC"),
+            way: Vec::new(),
+            about: String::new(),
+            rows: Vec::new(),
+            groups: Vec::new(),
+            spots: Vec::new(),
+            hold: None,
+            spread: false,
+            drives: Vec::new(),
+            age: 0,
+            own: None,
+            extras: Vec::new(),
+            hidden: false,
+            unseen: 0,
+            sifts: false,
+            address: None,
+            _look: None,
+        }
+    }
+}
+
+impl Page {
+    /// The list its rows are from.
+    pub fn index<'a>(&'a self, main: &'a Index) -> &'a Index {
+        self.own.as_ref().map_or(main, |own| &own.index)
+    }
+
+    pub fn from(&self) -> Option<From> {
+        self.own.as_ref().map(|own| own.from)
+    }
+
+    pub fn extra(&self, row: usize) -> Option<&Extra> {
+        self.extras.get(self.rows.get(row)?.extra?)
+    }
+}
+
+pub fn name(index: &Index, id: Id) -> Vec<u16> {
+    let mut name = Vec::new();
+    names::wide(index.name(id), &mut name);
+    name
+}
+
+/// The path people know: `C:\Users`, and `C:` for a drive.
+pub fn path(index: &Index, id: Id) -> Vec<u16> {
+    let mut path = index.path(id);
+    if path.last() == Some(&92) {
+        path.pop();
+    }
+    path.drain(..4.min(path.len()));
+    path
+}
+
+pub fn drive_name(drive: &Drive) -> String {
+    let own = match drive.kind {
+        _ if !drive.label.is_empty() => &drive.label,
+        _ if std::env::var("SystemDrive").is_ok_and(|s| s.starts_with(drive.letter)) => "Windows",
+        DriveKind::Removable => "USB",
+        _ => "Drive",
+    };
+    format!("{}: {own}", drive.letter)
+}
+
+struct Maker<'a> {
+    index: &'a Index,
+    drives: Vec<Drive>,
+    known: Vec<(Known, Id)>,
+}
+
+impl Maker<'_> {
+    fn known_as(&self, id: Id) -> Option<Known> {
+        self.known.iter().find(|k| k.1 == id).map(|k| k.0)
+    }
+
+    fn drive(&self, id: Id) -> Option<usize> {
+        let index = self.index;
+        (index.get(id).parent == TOP).then(|| self.drives.iter().position(|d| index.name(id) == [d.letter as u8, b':'])).flatten()
+    }
+
+    fn title(&self, id: Id) -> Vec<u16> {
+        match (self.known_as(id), self.drive(id)) {
+            (Some(known), _) => wide(kinds::known_name(known)),
+            (_, Some(drive)) => wide(&drive_name(&self.drives[drive])),
+            _ => name(self.index, id),
+        }
+    }
+
+    fn title_of(&self, place: &Place, id: Option<Id>) -> Vec<u16> {
+        match (place, id) {
+            (Place::Home, _) => wide("This PC"),
+            (Place::JustUsed, _) => wide("Just used"),
+            (Place::At(_), Some(id)) => self.title(id),
+            (Place::At(at), None) => name_of(at).to_vec(),
+            (Place::Zip(zip, inside), _) => name_of(if inside.is_empty() { zip } else { inside }).to_vec(),
+        }
+    }
+
+    /// The way to a place outside of the list, without the place itself.
+    fn way_far(&self, place: &Place) -> Vec<(Vec<u16>, Place)> {
+        let home = (wide("This PC"), Place::Home);
+        // Every place on the way ends in front of a `\`.
+        let steps = |path: &[u16], from: usize| (from..path.len()).filter(|&i| path[i] == 92).map(|i| path[..i].to_vec()).collect::<Vec<_>>();
+        match place {
+            Place::At(at) => {
+                let from = if elsewhere::is_phone(at) { elsewhere::all_phones().len() + 1 } else { 2 };
+                [home].into_iter().chain(steps(at, from).into_iter().map(|p| (name_of(&p).to_vec(), Place::At(p)))).collect()
+            }
+            Place::Zip(zip, inside) => {
+                let mut way = match self.index.lookup(zip) {
+                    Some(id) => self.way(id),
+                    None => self.way_far(&Place::At(zip.clone())),
+                };
+                if !inside.is_empty() {
+                    way.push((name_of(zip).to_vec(), Place::Zip(zip.clone(), Vec::new())));
+                    way.extend(steps(inside, 0).into_iter().map(|p| (name_of(&p).to_vec(), Place::Zip(zip.clone(), p))));
+                }
+                way
+            }
+            _ => vec![home],
+        }
+    }
+
+    /// The way to a thing, without the thing itself. Documents and the like stand right under This PC.
+    fn way(&self, id: Id) -> Vec<(Vec<u16>, Place)> {
+        let mut way = Vec::new();
+        let mut at = id;
+        while self.known_as(at).is_none() && self.index.get(at).parent != TOP {
+            at = self.index.get(at).parent;
+            way.push((self.title(at), Place::At(path(self.index, at))));
+        }
+        way.push((wide("This PC"), Place::Home));
+        way.reverse();
+        way
+    }
+
+    fn row(&self, id: Id) -> Row {
+        Row { id, drive: self.drive(id), known: self.known_as(id), extra: None, recent: false }
+    }
+
+    /// The folders the person keeps at hand. One that is not there now, maybe on a drive that was pulled out, comes back
+    /// with it.
+    fn pins<'a>(&'a self, view: &'a View) -> impl Iterator<Item = Id> + 'a {
+        view.pins.iter().filter_map(|pin| self.index.lookup(pin)).filter(|&id| self.index.get(id).is(FOLDER) && self.known_as(id).is_none())
+    }
+
+    /// Every place on the dial.
+    fn spots(&self, view: &View) -> Vec<Spot> {
+        let at = |id: Id, icon: kinds::Icon| Spot { name: self.title(id), place: Place::At(path(self.index, id)), icon };
+        let mut spots = vec![Spot { name: wide("This PC"), place: Place::Home, icon: kinds::this_pc() }];
+        spots.extend(self.known.iter().map(|k| at(k.1, kinds::folder(Some(k.0), false, false))));
+        spots.extend(self.pins(view).map(|id| at(id, kinds::folder(None, false, false))));
+        let (far, phones) = extras(view);
+        let extra = |e: Extra| Spot { name: e.name, place: e.place, icon: e.icon };
+        spots.extend(far.into_iter().map(extra));
+        spots.extend(self.index.inside(TOP).filter_map(|id| {
+            let drive = &self.drives[self.drive(id)?];
+            Some(at(id, kinds::drive(drive.can_leave)))
+        }));
+        spots.extend(phones.into_iter().map(extra));
+        spots
+    }
+
+    /// Everything in a folder, sorted and in groups.
+    fn fill(&self, page: &mut Page, mut ids: Vec<Id>, by: Sort) {
+        page.body = Body::List;
+        let mut first = Vec::new();
+        if ids.len() > TOGETHER {
+            (first, ids) = ids.into_iter().partition(|&id| self.index.get(id).is(FOLDER));
+        }
+        first = self.sorted(first, by);
+        ids = self.sorted(ids, by);
+        if !first.is_empty() {
+            page.groups.push(Group { name: "Folders".into(), from: 0 });
+        }
+        self.groups(&ids, by, first.len(), &mut page.groups);
+        page.rows = first.into_iter().chain(ids).map(|id| self.row(id)).collect();
+    }
+
+    /// Cuts sorted things into groups. The names of the groups follow what it is sorted by.
+    fn groups(&self, ids: &[Id], by: Sort, from: usize, groups: &mut Vec<Group>) {
+        let today = local(now());
+        let index = self.index;
+        if by == Sort::Name {
+            let mut last = usize::MAX;
+            for (i, id) in ids.iter().enumerate() {
+                let first = std::str::from_utf8(index.plain(*id)).ok().and_then(|t| t.chars().next()).unwrap_or('0');
+                let group = match first {
+                    'a'..='f' => 1,
+                    'g'..='l' => 2,
+                    'm'..='r' => 3,
+                    's'..='z' => 4,
+                    '\0'..='\u{7F}' => 0,
+                    // Letters such as ø stand between the others, so they stay in the group they are in.
+                    '\u{80}'..='\u{24F}' if last != usize::MAX => last,
+                    _ => 5,
+                };
+                if group != last {
+                    groups.push(Group { name: ["0 to 9", "A to F", "G to L", "M to R", "S to Z", "More letters"][group].into(), from: from + i });
+                    last = group;
+                }
+            }
+            return;
+        }
+        let of = |id: Id| if by == Sort::Biggest { say::bulk(index.get(id).size).into() } else { say::age(index.get(id).time, today) };
+        let mut i = 0;
+        while i < ids.len() {
+            let name = of(ids[i]);
+            // They are in order, so the end of a group is found without looking at every one.
+            let len = ids[i..].partition_point(|&id| of(id) == name).max(1);
+            groups.push(Group { name, from: from + i });
+            i += len;
+        }
+    }
+
+    fn sorted(&self, ids: Vec<Id>, by: Sort) -> Vec<Id> {
+        match by {
+            Sort::Best => ids,
+            Sort::Name => sort(self.index, ids, By::Name),
+            Sort::Newest => sort(self.index, ids, By::Newest),
+            Sort::Biggest => sort(self.index, ids, By::Biggest),
+        }
+    }
+}
+
+/// Finds a place on the drives. One that is gone becomes the nearest folder that is still there.
+fn find_place(shelf: &Shelf, index: &Index, place: &mut Place) -> Option<Id> {
+    let Place::At(at) = place else { return None };
+    if elsewhere::is_far(at) {
+        return None;
+    }
+    loop {
+        if let Some(id) = index.lookup(at) {
+            *at = path(index, id); // as it is really written
+            return Some(id);
+        }
+        if shelf.is_counting() || shelf.is_checking() {
+            return None; // not read yet
+        }
+        match at.iter().rposition(|&c| c == 92) {
+            Some(cut) => at.truncate(cut),
+            None => {
+                *place = Place::Home;
+                return None;
+            }
+        }
+    }
+}
+
+/// Only the title, for a tab that was not opened yet. Its place is put right as well.
+pub fn title(shelf: &Shelf, index: &Index, place: &mut Place) -> Vec<u16> {
+    let mut id = find_place(shelf, index, place);
+    if let Some(file) = id.filter(|&id| !index.get(id).is(FOLDER)) {
+        id = Some(index.get(file).parent); // it opens as the folder it is in
+    }
+    Maker { index, drives: shelf.drives(), known: shelf.known(index) }.title_of(place, id)
+}
+
+/// What was typed, if it is an address and not a name: the path, and whether it ends with a `\`.
+pub fn address(typed: &[u16]) -> Option<(Path, bool)> {
+    let text = String::from_utf16_lossy(typed);
+    if text.contains('\u{FFFD}') {
+        return None;
+    }
+    let text = text.trim().trim_matches('"').replace('/', "\\");
+    let bytes = text.as_bytes();
+    let drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && matches!(bytes.get(2), None | Some(b'\\'));
+    let far = bytes.len() > 2 && text.starts_with(r"\\") && bytes[2] != b'\\' && bytes[2] != b'?' && bytes[2] != b'.';
+    (drive || far).then(|| (wide(text.trim_end_matches('\\')), text.ends_with('\\')))
+}
+
+/// The page for an address while it is being typed: the thing itself, and what else starts like it.
+fn address_page(maker: &Maker, page: &mut Page, view: &View, at: Path, ends: bool) {
+    let index = maker.index;
+    page.spread = true;
+    if elsewhere::is_far(&at) {
+        page.body = Body::Empty("Press Enter to go to this address.");
+        page.address = Some(Place::At(at));
+        return;
+    }
+    let exact = index.lookup(&at);
+    let folder = if ends { exact } else { parent(&at).and_then(|up| index.lookup(up)) };
+    let mut start = Vec::new();
+    if !ends {
+        names::push_plain(name_of(&at), &mut start);
+    }
+    let more: Vec<Id> = folder.map(|folder| index.inside(folder).filter(|&id| Some(id) != exact && (view.hidden || !index.get(id).is(HIDDEN)) && index.plain(id).starts_with(&start)).collect()).unwrap_or_default();
+    if exact.is_none() && more.is_empty() {
+        page.body = Body::Empty("There is nothing at this address.");
+        return;
+    }
+    page.body = Body::List;
+    page.about = "Enter opens the first one.".into();
+    let first = exact.is_some() as usize;
+    if first == 1 {
+        page.groups.push(Group { name: "This address".into(), from: 0 });
+    }
+    if !more.is_empty() {
+        page.groups.push(Group { name: if ends { "In there" } else { "Starts like it" }.into(), from: first });
+    }
+    page.rows = exact.into_iter().chain(maker.sorted(more, Sort::Name)).map(|id| maker.row(id)).collect();
+}
+
+/// The page of a place outside of the list. None if the place was a file: then it is now the folder that file is in.
+fn far_page(shelf: &Shelf, index: &Index, view: &View, place: &mut Place, key: &Key, by: Sort) -> Result<Page, Path> {
+    let maker = Maker { index, drives: shelf.drives(), known: shelf.known(index) };
+    let mut page = Page { age: shelf.age(), hidden: view.hidden, spots: maker.spots(view), ..Page::default() };
+    let own = view.elsewhere.get(key);
+    let mut at = TOP;
+    if let Some(own) = &own {
+        at = own.at;
+        if let Place::Zip(zip, inside) = &mut *place {
+            // A folder that is not in it any more becomes the zip itself.
+            match own.index.lookup(&join(zip, inside)) {
+                Some(id) if !inside.is_empty() => at = id,
+                _ => inside.clear(),
+            }
+        }
+    }
+    page.title = maker.title_of(place, None);
+    page.way = maker.way_far(place);
+    let Some(own) = own else {
+        page.body = Body::Empty(match key {
+            Key::Zip(_) => "Reading this zip.",
+            Key::Folder(at) if elsewhere::is_phone(at) => "Reading the phone.",
+            Key::Folder(_) => "Asking the other PC. This can take a moment.",
+        });
+        page.drives = maker.drives;
+        return Ok(page);
+    };
+    if let Some(trouble) = own.trouble {
+        page.body = Body::Empty(trouble);
+        page.own = Some(own);
+        page.drives = maker.drives;
+        return Ok(page);
+    }
+    let its = Maker { index: &own.index, drives: Vec::new(), known: Vec::new() };
+    let e = own.index.get(at);
+    if !e.is(FOLDER) {
+        let file = path(&own.index, at);
+        match place {
+            Place::Zip(_, inside) => inside.truncate(inside.iter().rposition(|&c| c == 92).unwrap_or(0)),
+            Place::At(at) => at.truncate(at.iter().rposition(|&c| c == 92).unwrap_or(0)),
+            _ => {}
+        }
+        return Err(file);
+    }
+    let mut ids: Vec<Id> = own.index.inside(at).collect();
+    let all = ids.len();
+    if !view.hidden {
+        ids.retain(|&id| !own.index.get(id).is(HIDDEN));
+    }
+    let hidden = all - ids.len();
+    page.unseen = hidden;
+    let folders = ids.iter().any(|&id| own.index.get(id).is(FOLDER));
+    // Only in a zip did anybody add up what is in the folders.
+    page.about = folder_about(ids.len(), hidden, e.size, folders && own.from != From::Zip, false);
+    if own.odd > 0 {
+        page.about += &format!(". {} left out, because their names lead out of the zip", say::count(own.odd));
+    }
+    if ids.is_empty() {
+        page.body = Body::Empty(match own.from {
+            _ if hidden > 0 => "Everything in here is hidden.",
+            From::Zip if at == own.at => "There is nothing in this zip.",
+            From::Net if matches!(key, Key::Folder(at) if !at[2..].contains(&92)) => "This PC shares no folders.",
+            _ => "Nothing in here yet.",
+        });
+        page.about = if hidden > 0 { page.about } else { String::new() };
+    } else {
+        its.fill(&mut page, ids, by);
+    }
+    page.own = Some(own);
+    page.drives = maker.drives;
+    Ok(page)
+}
+
+/// What This PC shows besides drives: folders on other PCs that the person keeps here, and phones.
+fn extras(view: &View) -> (Vec<Extra>, Vec<Extra>) {
+    let far = view.pins.iter().filter(|p| elsewhere::is_far(p));
+    let pins = far.map(|pin| {
+        let server = pin[2..].split(|&c| c == 92).next().unwrap_or_default();
+        Extra { name: name_of(pin).to_vec(), place: Place::At(pin.clone()), what: format!("on {}", String::from_utf16_lossy(server)), size: String::new(), icon: kinds::folder(None, true, false) }
+    });
+    let phones = view.elsewhere.get(&Key::Folder(elsewhere::all_phones())).map(|own| {
+        own.index.inside(own.at).map(|id| {
+            let name = name(&own.index, id);
+            Extra { place: Place::At(join(&elsewhere::all_phones(), &name)), name, what: "Phone".into(), size: String::new(), icon: kinds::phone() }
+        }).collect()
+    });
+    (pins.collect(), phones.unwrap_or_default())
+}
+
+/// Works out the page for a place. A place that is gone becomes the nearest folder that is still there.
+/// `typed` is what is being looked for, if anything, and `filter` what else has to be true for it. `short` says that the
+/// dial has no room for the places, so This PC lists them.
+#[expect(clippy::too_many_arguments)]
+pub fn make(shelf: &Arc<Shelf>, index: &Index, view: &View, place: &mut Place, typed: Option<&[u16]>, by: Sort, filter: Filter, short: bool) -> Page {
+    let list_by = if by == Sort::Best { Sort::Newest } else { by };
+    let far = elsewhere::key(place);
+    if let (None, Some(key)) = (typed, &far) {
+        return far_page(shelf, index, view, place, key, list_by).unwrap_or_else(|file| {
+            let page = make(shelf, index, view, place, typed, by, filter, short);
+            Page { hold: Some(file), ..page }
+        });
+    }
+    let maker = Maker { index, drives: shelf.drives(), known: shelf.known(index) };
+    let (counting, checking) = (shelf.is_counting(), shelf.is_checking_long());
+    let mut page = Page { age: shelf.age(), hidden: view.hidden, spots: maker.spots(view), ..Page::default() };
+    let since = filter.since();
+    let only = |id: Id, e: &Entry| e.time >= since && filter.fits_kind(std::str::from_utf8(index.name(id)).unwrap_or(""), e.is(FOLDER));
+    let sift = Sift { hidden: view.hidden, only: if filter.kind.is_some() || since > 0 { Some(&only) } else { None } };
+
+    let mut id = find_place(shelf, index, place);
+    if let Some(file) = id.filter(|&id| !index.get(id).is(FOLDER)) {
+        let up = index.get(file).parent;
+        page.hold = Some(path(index, file));
+        *place = Place::At(path(index, up));
+        id = Some(up);
+    }
+    page.title = maker.title_of(place, id);
+    let home = (wide("This PC"), Place::Home);
+    match (&*place, id) {
+        (Place::Home, _) => {}
+        _ if far.is_some() => page.way = maker.way_far(place),
+        (Place::Zip(..), _) => {}
+        (Place::JustUsed, _) => {
+            page.way = vec![home];
+        }
+        (Place::At(_), Some(id)) => {
+            page.way = maker.way(id);
+        }
+        (Place::At(_), None) => {
+            page.way = vec![home];
+            page.body = Body::Empty("Reading this folder.");
+            page.drives = maker.drives;
+            return page;
+        }
+    }
+
+    if let Some(typed) = typed {
+        // The folder you are in joins the way back while you type over its name.
+        page.way.push((page.title.clone(), place.clone()));
+        if let Some((at, ends)) = address(typed) {
+            address_page(&maker, &mut page, view, at, ends);
+            page.drives = maker.drives;
+            return page;
+        }
+        (page.spread, page.sifts) = (true, true);
+        if filter.inside {
+            let look = view.inside.get(shelf, Asked { typed: String::from_utf16_lossy(typed).trim().into(), filter, hidden: view.hidden });
+            let (read, all, over) = look.far();
+            let mut ids: Vec<Id> = look.found().iter().filter_map(|path| index.lookup(path)).collect();
+            page.about = format!("{} found. ", say::many(ids.len(), "file")) + &if over { format!("{} read. PDFs, and files over 20 MB, are left out.", say::many(all, "file")) } else { format!("Read {} of {}.", say::count(read), say::many(all, "file")) };
+            page._look = Some(look);
+            if ids.is_empty() {
+                page.body = Body::Empty(if over { "No file says that." } else { "Reading files. Nothing so far." });
+            } else {
+                page.body = Body::List;
+                ids.truncate(MOST_FOUND);
+                let ids = maker.sorted(ids, by);
+                maker.groups(&ids, list_by, 0, &mut page.groups);
+                page.rows = ids.into_iter().map(|id| maker.row(id)).collect();
+            }
+            page.drives = maker.drives;
+            return page;
+        }
+        let hits = find_only(index, &String::from_utf16_lossy(typed), MOST_FOUND, sift);
+        page.about = format!("{} found", say::many(hits.total, "thing"));
+        if hits.total > hits.best.len() {
+            page.about += &format!(". These are the best {}.", say::count(hits.best.len()));
+        } else if counting {
+            page.about += " so far";
+        } else if checking {
+            page.about += ". Still checking";
+        }
+        if hits.best.is_empty() {
+            page.body = Body::Empty(match () {
+                _ if counting => "Nothing by that name so far. Still reading your drives.",
+                _ if checking => "Nothing by that name so far. Still checking what changed since last time.",
+                _ if sift.only.is_some() => "Nothing like that. Try any kind and any time.",
+                _ => "Nothing by that name. Try fewer letters.",
+            });
+        } else {
+            page.body = Body::List;
+            let ids = maker.sorted(hits.best, by);
+            if by == Sort::Best {
+                page.groups.push(Group { name: "Best first".into(), from: 0 });
+            } else {
+                maker.groups(&ids, by, 0, &mut page.groups);
+            }
+            page.rows = ids.into_iter().map(|id| maker.row(id)).collect();
+        }
+    } else if *place == Place::Home {
+        page.body = Body::Home;
+        let recent = newest_only(index, RECENT[short as usize], now() + DAY, sift);
+        maker.groups(&recent, Sort::Newest, 0, &mut page.groups);
+        page.rows = recent.into_iter().map(|id| Row { recent: true, ..maker.row(id) }).collect();
+        let (far, phones) = extras(view);
+        let put = |page: &mut Page, extra: Extra| {
+            page.rows.push(Row { id: TOP, drive: None, known: None, extra: Some(page.extras.len()), recent: false });
+            page.extras.push(extra);
+        };
+        if short {
+            let from = page.rows.len();
+            page.rows.extend(maker.known.iter().map(|k| maker.row(k.1)));
+            page.rows.extend(maker.pins(view).map(|id| maker.row(id)));
+            far.into_iter().for_each(|extra| put(&mut page, extra));
+            if page.rows.len() > from {
+                page.groups.push(Group { name: "Folders".into(), from });
+            }
+        }
+        page.groups.push(Group { name: "Drives".into(), from: page.rows.len() });
+        page.rows.extend(index.inside(TOP).map(|id| maker.row(id)));
+        phones.into_iter().for_each(|extra| put(&mut page, extra));
+        page.about = if counting { "Reading your drives, so sizes still grow".into() } else { format!("What you used last{}", if checking { ". Still checking what changed since last time" } else { "" }) };
+    } else if *place == Place::JustUsed {
+        (page.spread, page.sifts) = (true, true);
+        let ids = maker.sorted(newest_only(index, JUST_USED, now() + DAY, sift), list_by);
+        if ids.is_empty() {
+            page.body = Body::Empty(if counting { "Reading your drives." } else if sift.only.is_some() { "No files like that." } else { "No files yet." });
+        } else {
+            page.body = Body::List;
+            page.about = format!("The {} that changed last{}", say::many(ids.len(), "file"), if counting { ", as far as we have read" } else { "" });
+            maker.groups(&ids, list_by, 0, &mut page.groups);
+            page.rows = ids.into_iter().map(|id| maker.row(id)).collect();
+        }
+    } else if let Some(id) = id {
+        let e = index.get(id);
+        let ids: Vec<Id> = if view.hidden { index.inside(id).collect() } else { index.shown(id).collect() };
+        let hidden = index.inside(id).len() - ids.len();
+        page.unseen = hidden;
+        page.about = folder_about(ids.len(), hidden, e.size, e.is(PARTIAL | CLOSED), counting);
+        if ids.is_empty() {
+            page.body = Body::Empty(match () {
+                _ if e.is(CLOSED) => "Windows does not let you look in here.",
+                _ if !e.is(READ) && counting => "Reading this folder.",
+                _ if hidden > 0 => "Everything in here is hidden.",
+                _ => "Nothing in here yet.",
+            });
+            page.about = if hidden > 0 { page.about } else { String::new() };
+        } else {
+            maker.fill(&mut page, ids, list_by);
+        }
+    }
+    page.drives = maker.drives;
+    page
+}
+
+fn folder_about(things: usize, hidden: usize, size: u64, at_least: bool, counting: bool) -> String {
+    let more = if hidden > 0 { format!(" and {} hidden", say::count(hidden)) } else { String::new() };
+    let size = match size {
+        0 => String::new(),
+        _ if at_least => format!(", at least {}", say::size(size)),
+        _ => format!(", {}{}", say::size(size), if counting { " so far" } else { "" }),
+    };
+    format!("{}{more}{size}", say::many(things, "thing"))
+}
+
+/// The third column: what it is, or where it is.
+pub fn what(page: &Page, index: &Index, row: Row) -> String {
+    if let Some(extra) = row.extra {
+        return page.extras[extra].what.clone();
+    }
+    let e = index.get(row.id);
+    if page.spread || row.recent {
+        if e.parent == TOP {
+            return "in This PC".into();
+        }
+        let up = page.drives.iter().find(|d| index.get(e.parent).parent == TOP && index.name(e.parent) == [d.letter as u8, b':']);
+        return format!("in {}", up.map_or_else(|| names::text(index.name(e.parent)), drive_name));
+    }
+    if let Some(drive) = row.drive {
+        return format!("{} free", say::size(page.drives[drive].free));
+    }
+    match () {
+        _ if e.is(LINK) => "leads elsewhere".into(),
+        _ if e.is(CLOSED) => "closed to you".into(),
+        _ if !e.is(FOLDER) => kinds::called(&names::text(index.name(row.id))),
+        _ => inside(page, index, row),
+    }
+}
+
+/// How much is in a folder.
+pub fn inside(page: &Page, index: &Index, row: Row) -> String {
+    let e = index.get(row.id);
+    match () {
+        _ if e.is(LINK) => "leads elsewhere".into(),
+        _ if e.is(CLOSED) => "closed to you".into(),
+        _ if !e.is(READ) && page.own.is_some() => "Folder".into(),
+        _ if !e.is(READ) => "not read yet".into(),
+        _ if page.hidden => say::many(index.inside(row.id).len(), "thing"),
+        _ => match (index.shown(row.id).count(), index.inside(row.id).len()) {
+            (0, hidden @ 1..) => format!("{} hidden", say::count(hidden)),
+            (shown, _) => say::many(shown, "thing"),
+        },
+    }
+}
+
+/// How big it is. A plus means there is more in it that we may not see.
+pub fn size(page: &Page, index: &Index, row: Row) -> String {
+    if let Some(extra) = row.extra {
+        return page.extras[extra].size.clone();
+    }
+    let e = index.get(row.id);
+    if let Some(drive) = row.drive {
+        let d = &page.drives[drive];
+        return say::size(d.total - d.free.min(d.total));
+    }
+    if e.is(LINK) {
+        return String::new();
+    }
+    if e.size == 0 {
+        return if e.is(FOLDER) { String::new() } else { "empty".into() };
+    }
+    say::size(e.size) + if e.is(PARTIAL) { "+" } else { "" }
+}

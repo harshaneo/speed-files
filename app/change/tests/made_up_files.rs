@@ -1,0 +1,756 @@
+//! Changes real, made-up files in a folder of its own, and counts them before and after. Not one may be missing.
+
+use speed_change::*;
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::fs;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+/// A folder of our own in the temp folder, removed at the end.
+struct Room(PathBuf);
+impl Room {
+    fn new(name: &str) -> Room {
+        let at = std::env::temp_dir().join(format!("speed-change-test-{name}-{}", std::process::id()));
+        fs::create_dir(&at).unwrap();
+        Room(at)
+    }
+    fn at(&self, way: &str) -> Path {
+        self.file(way).as_os_str().encode_wide().collect()
+    }
+    fn file(&self, way: &str) -> PathBuf {
+        // Windows takes / only in short names, and we always use the long form.
+        if way.is_empty() { self.0.clone() } else { self.0.join(way.replace('/', "\\")) }
+    }
+    fn put(&self, way: &str, text: &str) {
+        let at = self.file(way);
+        fs::create_dir_all(at.parent().unwrap()).unwrap();
+        fs::write(at, text).unwrap();
+    }
+    fn folder(&self, way: &str) {
+        fs::create_dir_all(self.file(way)).unwrap();
+    }
+    fn text(&self, way: &str) -> String {
+        fs::read_to_string(self.file(way)).unwrap_or_else(|e| panic!("{way}: {e}"))
+    }
+    /// Everything there is, with what is in it. Links are named, never gone into.
+    fn all(&self) -> BTreeMap<String, String> {
+        let mut all = BTreeMap::new();
+        let mut line = vec![PathBuf::from(format!(r"\\?\{}", self.0.display()))];
+        let root = line[0].clone();
+        while let Some(at) = line.pop() {
+            for found in fs::read_dir(at).unwrap() {
+                let found = found.unwrap();
+                let name = found.path().strip_prefix(&root).unwrap().to_string_lossy().into_owned();
+                let kind = found.file_type().unwrap();
+                let what = if kind.is_symlink() {
+                    "a link".into()
+                } else if kind.is_dir() {
+                    line.push(found.path());
+                    "a folder".into()
+                } else {
+                    let text = fs::read(found.path()).unwrap();
+                    if text.len() > 200 { format!("{} bytes, {:x}", text.len(), sum(&text)) } else { String::from_utf8_lossy(&text).into_owned() }
+                };
+                all.insert(name, what);
+            }
+        }
+        all
+    }
+}
+impl Drop for Room {
+    fn drop(&mut self) {
+        let long = PathBuf::from(format!(r"\\?\{}", self.0.display()));
+        for (name, _) in self.all() {
+            let at = long.join(name);
+            if let Ok(m) = fs::symlink_metadata(&at)
+                && m.permissions().readonly()
+            {
+                let mut p = m.permissions();
+                #[allow(clippy::permissions_set_readonly_false)]
+                p.set_readonly(false);
+                let _ = fs::set_permissions(&at, p);
+            }
+        }
+        let _ = fs::remove_dir_all(long);
+    }
+}
+
+fn sum(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xCBF2_9CE4_8422_2325, |h, &b| (h ^ b as u64).wrapping_mul(0x100_0000_01B3))
+}
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().collect()
+}
+fn say(path: &[u16]) -> String {
+    String::from_utf16_lossy(path)
+}
+fn rules(far: bool) -> Rules {
+    let mut rules = Rules::of_this_pc();
+    rules.far = far;
+    rules
+}
+fn go(job: &Job, far: bool) -> Done {
+    run(job, &rules(far), &Progress::default())
+}
+/// Runs it, and is not happy with any trouble.
+fn well(job: &Job, far: bool) -> Done {
+    let done = go(job, far);
+    assert_eq!(done.troubles, [], "{job:?}");
+    done
+}
+fn whys(done: &Done) -> Vec<Why> {
+    done.troubles.iter().map(|t| t.why).collect()
+}
+
+/// Runs it, and does something else as soon as so many bytes are copied. If the job ends before that, so does the waiting.
+fn meanwhile(job: &Job, progress: &Progress, after: u64, act: impl FnOnce() + Send) -> Done {
+    let over = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            while progress.done.load(Relaxed) < after {
+                if over.load(Relaxed) {
+                    return;
+                }
+                std::thread::yield_now();
+            }
+            act();
+        });
+        let done = run(job, &rules(true), progress);
+        over.store(true, Relaxed);
+        done
+    })
+}
+
+/// Everything awkward we could think of, in one folder.
+fn awkward(room: &Room) {
+    room.put("from/plan.txt", "the plan");
+    room.put("from/empty.txt", "");
+    room.put("from/මගේ ගොනුව 😀.txt", "sinhala");
+    room.put("from/trip/day 1/notes.txt", "deep");
+    room.put("from/trip/day 1/plan.txt", "another plan");
+    room.folder("from/trip/nothing in here");
+    room.put("elsewhere/precious.txt", "only one of its kind");
+    let long = |way: &str| PathBuf::from(format!(r"\\?\{}", room.file("from").join(way).display()));
+    fs::write(long("trip").join("ends with a dot."), "dot").unwrap();
+    fs::write(long("trip").join("ends with a space "), "space").unwrap();
+    fs::write(long("trip").join(OsString::from_wide(&[0x61, 0xD800, 0x62])), "half a letter").unwrap();
+    let mut deep = long("trip");
+    (0..12).for_each(|_| deep.push("a folder with a rather long name"));
+    fs::create_dir_all(&deep).unwrap();
+    fs::write(deep.join("bottom.txt"), "bottom").unwrap();
+    fs::write(room.file("from/trip/big.bin"), (0..3_000_000u32).map(|n| ((n * 7) >> 3) as u8).collect::<Vec<_>>()).unwrap();
+    let locked = room.file("from/trip/read only.txt");
+    fs::write(&locked, "do not write").unwrap();
+    let mut p = fs::metadata(&locked).unwrap().permissions();
+    p.set_readonly(true);
+    fs::set_permissions(&locked, p).unwrap();
+    let made = Command::new("cmd").args(["/c", "mklink", "/J"]).arg(room.file("from/trip/a link")).arg(room.file("elsewhere")).output().unwrap();
+    assert!(made.status.success());
+}
+
+fn date(room: &Room, way: &str) -> u64 {
+    fs::symlink_metadata(room.file(way)).unwrap().last_write_time()
+}
+
+#[test]
+fn there_and_back_again() {
+    for far in [false, true] {
+        let room = Room::new(if far { "far" } else { "near" });
+        awkward(&room);
+        room.folder("to");
+        let (before, dates) = (room.all(), [date(&room, "from/trip/day 1/notes.txt"), date(&room, "from/trip/day 1"), date(&room, "from/trip")]);
+        let what = vec![room.at("from/plan.txt"), room.at("from/trip"), room.at("from/empty.txt"), room.at("from/මගේ ගොනුව 😀.txt")];
+
+        let done = well(&Job::Move { what: what.clone(), into: room.at("to") }, far);
+        assert_eq!((done.steps.len(), done.numbered), (4, 0));
+        // The same things, only somewhere else.
+        let moved: BTreeMap<String, String> = before.iter().map(|(k, v)| (k.strip_prefix(r"from\").map_or(k.clone(), |k| format!(r"to\{k}")), v.clone())).collect();
+        assert_eq!(room.all(), moved, "far: {far}");
+        assert_eq!([date(&room, "to/trip/day 1/notes.txt"), date(&room, "to/trip/day 1"), date(&room, "to/trip")], dates);
+        assert!(fs::metadata(room.file("to/trip/read only.txt")).unwrap().permissions().readonly());
+        assert_eq!(room.text("to/trip/a link/precious.txt"), "only one of its kind");
+
+        let undone = well(&Job::Undo { steps: done.steps }, far);
+        assert_eq!(undone.count, 4);
+        assert_eq!(room.all(), before, "far: {far}");
+    }
+}
+
+#[test]
+fn copies_are_whole_and_nothing_is_replaced() {
+    let room = Room::new("copy");
+    awkward(&room);
+    room.put("to/plan.txt", "a different plan");
+    room.put("to/trip/day 1/notes.txt", "different notes");
+    let before = room.all();
+    let copy = Job::Copy { what: vec![room.at("from/plan.txt"), room.at("from/trip")], into: room.at("to") };
+    let done = well(&copy, false);
+    assert_eq!((done.numbered, done.steps.clone()), (2, vec![Step::Copied { to: room.at("to").into_iter().chain(wide(r"\plan (2).txt")).collect() }, Step::Copied { to: room.at("to").into_iter().chain(wide(r"\trip (2)")).collect() }]));
+    let after = room.all();
+    // All that was there is still there, and still the same.
+    assert!(before.iter().all(|(k, v)| after.get(k) == Some(v)));
+    for (k, v) in before.iter().filter_map(|(k, v)| Some((k.strip_prefix(r"from\trip")?, v))) {
+        assert_eq!(after.get(&format!(r"to\trip (2){k}")), Some(v), "{k}");
+    }
+    assert_eq!(date(&room, "to/trip (2)/day 1/notes.txt"), date(&room, "from/trip/day 1/notes.txt"));
+    // Again and again: always the next number. Also right next to itself.
+    well(&copy, false);
+    well(&Job::Copy { what: vec![room.at("from/plan.txt")], into: room.at("from") }, false);
+    assert_eq!((room.text("to/plan (3).txt"), room.text("from/plan (2).txt"), room.text("to/plan.txt")), ("the plan".into(), "the plan".into(), "a different plan".into()));
+    assert!(!room.all().keys().any(|k| k.contains(MARK)));
+}
+
+#[test]
+fn moves_that_make_no_sense() {
+    let room = Room::new("sense");
+    room.put("a/b/c.txt", "c");
+    room.put("d.txt", "d");
+    assert!(Command::new("cmd").args(["/c", "mklink", "/J"]).arg(room.file("round")).arg(room.file("a/b")).output().unwrap().status.success());
+    let before = room.all();
+    let into = |what: &str, into: &str, moving: bool, far| {
+        let (what, into) = (vec![room.at(what)], room.at(into));
+        whys(&go(&if moving { Job::Move { what, into } } else { Job::Copy { what, into } }, far))
+    };
+    for far in [false, true] {
+        assert_eq!(into("a", "a/b", true, far), [Why::InsideItself]);
+        assert_eq!(into("a", "a", true, far), [Why::InsideItself]);
+        assert_eq!(into("a", "a/b", false, far), [Why::InsideItself]);
+        assert_eq!(into("a", "round", true, far), [Why::InsideItself], "through a link");
+        assert_eq!(into("a", "round", false, far), [Why::InsideItself]);
+        assert_eq!(into("d.txt", "", true, far), [Why::AlreadyThere]);
+        assert_eq!(into("a/b/c.txt", "round", true, far), [Why::AlreadyThere], "through a link");
+        assert_eq!(into("gone.txt", "a", true, far), [Why::NotHere]);
+        assert_eq!(into("d.txt", "gone", true, far), [Why::NoPlace]);
+        assert_eq!(into("d.txt", "a/b/c.txt", true, far), [Why::NoPlace]);
+    }
+    assert_eq!(room.all(), before);
+}
+
+#[test]
+fn a_file_in_use_stays_whole() {
+    for far in [false, true] {
+        let room = Room::new(if far { "use-far" } else { "use" });
+        (0..20).for_each(|i| room.put(&format!("from/box/{i}.txt"), &format!("number {i}")));
+        room.put("from/free.txt", "free");
+        room.folder("to");
+        let before = room.all();
+        // Opened so that nobody else may read, move or delete it.
+        let open = fs::OpenOptions::new().read(true).share_mode(0).open(room.file("from/box/7.txt")).unwrap();
+        let done = go(&Job::Move { what: vec![room.at("from/box"), room.at("from/box/7.txt"), room.at("from/free.txt")], into: room.at("to") }, far);
+        assert_eq!(done.steps.len(), 1, "{:?}", done.troubles);
+        assert!(done.troubles.len() == 2 && whys(&done).iter().all(|w| matches!(w, Why::InUse | Why::NotAllowed)), "{:?}", done.troubles);
+        drop(open);
+        // The box was not taken apart, and nothing half made is left.
+        let mut expected = before.clone();
+        expected.remove(r"from\free.txt");
+        expected.insert(r"to\free.txt".into(), "free".into());
+        assert_eq!(room.all(), expected, "far: {far}");
+        // One that others may read but not delete: the copy is good, so it stays, and the old one stays too.
+        if far {
+            let open = fs::OpenOptions::new().read(true).share_mode(1).open(room.file("from/box/7.txt")).unwrap();
+            let done = go(&Job::Move { what: vec![room.at("from/box")], into: room.at("to") }, far);
+            assert_eq!(whys(&done), [Why::OldOneStays]);
+            drop(open);
+            assert_eq!(room.text("from/box/7.txt"), "number 7");
+            (0..20).for_each(|i| assert_eq!(room.text(&format!("to/box/{i}.txt")), format!("number {i}")));
+        }
+    }
+}
+
+#[test]
+fn stopping_half_way_leaves_nothing_behind() {
+    let room = Room::new("stop");
+    let big: Vec<u8> = (0..60_000_000u32).map(|n| (n >> 5) as u8).collect();
+    fs::create_dir(room.file("from")).unwrap();
+    for i in 0..6 {
+        fs::write(room.file(&format!("from/{i}.bin")), &big).unwrap();
+    }
+    room.folder("to");
+    let before = room.all();
+    for (job, after) in [(Job::Move { what: vec![room.at("from")], into: room.at("to") }, 90_000_000), (Job::Copy { what: vec![room.at("from")], into: room.at("to") }, 1), (Job::Copy { what: vec![room.at("from/3.bin")], into: room.at("to") }, 1_000_000)] {
+        let progress = Progress::default();
+        let done = meanwhile(&job, &progress, after, || progress.stop.store(true, Relaxed));
+        assert!(done.stopped && done.steps.is_empty() && done.troubles.is_empty(), "{done:?}");
+        assert!(room.all() == before, "something was left or lost");
+    }
+    // Left alone it counts up to all of it.
+    let progress = Progress::default();
+    run(&Job::Copy { what: vec![room.at("from/1.bin")], into: room.at("to") }, &rules(true), &progress);
+    assert_eq!((progress.done.load(Relaxed), progress.total.load(Relaxed)), (60_000_000, 60_000_000));
+}
+
+#[test]
+fn something_new_in_the_old_folder_is_not_lost() {
+    // Someone saves a file into a folder and changes another while it is on its way to another drive.
+    let room = Room::new("new");
+    let big: Vec<u8> = vec![7; 80_000_000];
+    room.put("from/box/a.txt", "a");
+    fs::write(room.file("from/box/big.bin"), &big).unwrap();
+    room.folder("to");
+    let progress = Progress::default();
+    let job = Job::Move { what: vec![room.at("from/box")], into: room.at("to") };
+    let done = meanwhile(&job, &progress, 2_000_000, || room.put("from/box/new.txt", "just written"));
+    assert_eq!(whys(&done), [Why::OldOneStays]);
+    assert_eq!((room.text("from/box/new.txt"), room.text("to/box/a.txt")), ("just written".into(), "a".into()));
+}
+
+#[test]
+fn names() {
+    let room = Room::new("names");
+    room.put("a.txt", "a");
+    room.put("b.txt", "b");
+    let name = |what: &str, name: &str| go(&Job::Rename { what: room.at(what), name: wide(name) }, false);
+    let done = name("a.txt", "A.txt"); // only a bigger letter
+    assert_eq!(done.steps.len(), 1);
+    assert!(room.all().contains_key("A.txt"));
+    well(&Job::Undo { steps: done.steps }, false);
+    assert!(room.all().contains_key("a.txt"));
+    assert_eq!(whys(&name("a.txt", "b.txt")), [Why::Taken]);
+    assert_eq!(whys(&name("a.txt", "B.TXT")), [Why::Taken]);
+    for bad in ["", "a/b", r"..\up.txt", "a.", "nul", "x:y"] {
+        assert_eq!(whys(&name("a.txt", bad)), [Why::BadName], "{bad}");
+    }
+    assert_eq!(name("a.txt", "a.txt"), Done::default());
+    assert_eq!(whys(&name("gone.txt", "c.txt")), [Why::NotHere]);
+    let done = name("a.txt", "මගේ.txt");
+    assert_eq!((room.text("මගේ.txt"), room.text("b.txt")), ("a".into(), "b".into()));
+    // The old name was taken meanwhile. Undoing does not replace it.
+    room.put("a.txt", "someone else's");
+    let undone = well(&Job::Undo { steps: done.steps }, false);
+    assert_eq!((undone.numbered, room.text("a.txt"), room.text("a (2).txt")), (1, "someone else's".into(), "a".into()));
+
+    let new = || well(&Job::NewFolder { into: room.at(""), name: wide("New folder") }, false);
+    let (first, second) = (new(), new());
+    assert!(room.file("New folder").is_dir() && room.file("New folder (2)").is_dir() && second.numbered == 1);
+    room.put("New folder/kept.txt", "kept");
+    let undone = go(&Job::Undo { steps: [first.steps, second.steps].concat() }, false);
+    assert_eq!((undone.count, whys(&undone)), (1, vec![Why::NotEmpty]));
+    assert_eq!(room.text("New folder/kept.txt"), "kept");
+}
+
+#[test]
+fn to_the_bin_and_back() {
+    let room = Room::new("bin");
+    awkward(&room);
+    room.put("from/trip2/x.txt", "x");
+    let before = room.all();
+    let what: Vec<Path> = ["from/plan.txt", "from/trip2", "from/මගේ ගොනුව 😀.txt", "from/empty.txt", "from/trip/read only.txt", "from/trip/a link"].map(|w| room.at(w)).to_vec();
+    let done = well(&Job::Delete { what: what.clone() }, false);
+    assert_eq!(done.steps.len(), what.len());
+    for (step, from) in done.steps.iter().zip(&what) {
+        let Step::Binned { from: was, bin } = step else { panic!("{step:?}") };
+        assert_eq!(was, from);
+        assert!(say(bin).to_lowercase().contains("$recycle.bin"), "{}", say(bin));
+        assert!(fs::symlink_metadata(PathBuf::from(OsString::from_wide(from))).is_err());
+    }
+    assert_eq!(room.text("elsewhere/precious.txt"), "only one of its kind");
+    // One of the names is taken by the time it comes back.
+    room.put("from/plan.txt", "written since");
+    let undone = well(&Job::Undo { steps: done.steps.clone() }, false);
+    assert_eq!((undone.count, undone.numbered), (what.len(), 1));
+    let mut expected = before;
+    expected.insert(r"from\plan.txt".into(), "written since".into());
+    expected.insert(r"from\plan (2).txt".into(), "the plan".into());
+    assert_eq!(room.all(), expected);
+    // Nothing of ours is left in the bin, not even its note.
+    for step in &done.steps {
+        let Step::Binned { bin, .. } = step else { unreachable!() };
+        for bin in [say(bin), say(bin).replace(r"\$R", r"\$I")] {
+            assert!(fs::symlink_metadata(&bin).is_err(), "{bin}");
+        }
+    }
+    // What is not there, or has a name the shell would change into another one, is left alone.
+    let odd: Path = room.at("from/trip/ends with a space ");
+    room.put("from/trip/ends with a space", "not this one");
+    assert_eq!(whys(&go(&Job::Delete { what: vec![odd, room.at("gone.txt")] }, false)), [Why::BinCannot, Why::NotHere]);
+    assert_eq!(room.text("from/trip/ends with a space"), "not this one");
+}
+
+#[test]
+fn undoing_a_copy_goes_to_the_bin() {
+    let room = Room::new("uncopy");
+    room.put("a.txt", "a");
+    room.folder("to");
+    let done = well(&Job::Copy { what: vec![room.at("a.txt")], into: room.at("to") }, false);
+    fs::write(room.file("to/a.txt"), "worked on").unwrap();
+    // Something else goes there and back first, to learn where the bin is.
+    let known = well(&Job::Delete { what: vec![room.at("a.txt")] }, false).steps;
+    let Step::Binned { bin, .. } = &known[0] else { panic!("{known:?}") };
+    let bins = PathBuf::from(OsString::from_wide(parent(bin).unwrap()));
+    well(&Job::Undo { steps: known.clone() }, false);
+
+    assert_eq!(well(&Job::Undo { steps: done.steps }, false).count, 1);
+    assert!(!room.file("to/a.txt").exists());
+    assert_eq!(room.text("a.txt"), "a");
+    // Windows wrote down where it came from. By that it is found, and fetched back, so nothing of ours stays in the bin.
+    let copy = room.at("to/a.txt");
+    let from: Vec<u8> = copy.iter().flat_map(|c| c.to_le_bytes()).collect();
+    let note = fs::read_dir(bins).unwrap().map(|f| f.unwrap().path()).find(|f| f.file_name().unwrap().to_string_lossy().starts_with("$I") && fs::read(f).is_ok_and(|text| text.windows(from.len()).any(|w| w == from))).expect("it is in the bin");
+    let bin = note.with_file_name(note.file_name().unwrap().to_string_lossy().replacen("$I", "$R", 1));
+    well(&Job::Undo { steps: vec![Step::Binned { from: copy, bin: bin.as_os_str().encode_wide().collect() }] }, false);
+    assert_eq!(room.text("to/a.txt"), "worked on");
+}
+
+#[test]
+fn for_good_takes_only_what_was_said() {
+    let room = Room::new("good");
+    awkward(&room);
+    let done = go(&Job::DeleteForGood { what: vec![room.at("from/trip"), room.at("gone.txt")] }, false);
+    assert_eq!((done.count, whys(&done)), (1, vec![Why::NotHere]));
+    let left = room.all();
+    assert!(!left.keys().any(|k| k.starts_with(r"from\trip")), "{:?}", left.keys());
+    assert_eq!((left.len(), left[r"elsewhere\precious.txt"].as_str(), left[r"from\plan.txt"].as_str()), (6, "only one of its kind", "the plan"));
+    // That Windows itself is refused is tested in lib.rs by asking the rules alone.
+    // No test may ever hand a real place to something that deletes: if the rules had a mistake, it would be gone.
+}
+
+/// Does a job and keeps it, as the app does.
+fn kept(history: &mut History, job: Option<Job>, far: bool) -> Done {
+    let job = job.expect("there is something to do");
+    let done = go(&job, far);
+    history.keep(&job, &done);
+    done
+}
+
+#[test]
+fn everything_can_be_undone_and_done_again() {
+    for far in [false, true] {
+        let room = Room::new(if far { "again-far" } else { "again" });
+        awkward(&room);
+        room.put("to/plan.txt", "a different plan");
+        let mut history = History::default();
+        let mut then = vec![room.all()];
+        let jobs = [
+            Job::Move { what: vec![room.at("from/plan.txt"), room.at("from/trip")], into: room.at("to") },
+            Job::Rename { what: room.at("to/trip"), name: wide("journey") },
+            Job::NewFolder { into: room.at("to/journey"), name: wide("New folder") },
+            Job::Rename { what: room.at("to/journey/New folder"), name: wide("day 2") },
+            Job::Copy { what: vec![room.at("from/empty.txt"), room.at("to/plan (2).txt")], into: room.at("to/journey/day 2") },
+            Job::Delete { what: vec![room.at("to/journey/day 2/plan (2).txt"), room.at("from/empty.txt")] },
+        ];
+        for job in jobs {
+            let done = kept(&mut history, Some(job), far);
+            assert_eq!((done.troubles, done.left, done.elsewhere), (vec![], vec![], vec![]));
+            then.push(room.all());
+        }
+        assert!(!history.can_redo());
+        let dates = |room: &Room| [date(room, "to/journey/day 1/notes.txt"), date(room, "to/journey/day 1")];
+        let when = dates(&room);
+        for round in 0..2 {
+            for before in then.iter().rev().skip(1) {
+                let job = history.undo();
+                assert_eq!(kept(&mut history, job, far).troubles, []);
+                assert_eq!(&room.all(), before, "undo, far: {far}, round {round}");
+            }
+            assert!(!history.can_undo());
+            for after in &then[1..] {
+                let job = history.redo();
+                assert_eq!(kept(&mut history, job, far).troubles, []);
+                assert_eq!(&room.all(), after, "redo, far: {far}, round {round}");
+            }
+            assert!(!history.can_redo());
+            assert_eq!(dates(&room), when);
+        }
+        // So that nothing of ours stays in the bin.
+        let job = history.undo();
+        kept(&mut history, job, far);
+        assert_eq!(room.all(), then[then.len() - 2]);
+    }
+}
+
+#[test]
+fn a_name_taken_in_between_belongs_to_someone_else() {
+    let room = Room::new("theirs");
+    room.put("a.txt", "ours");
+    room.folder("to");
+    let mut history = History::default();
+    kept(&mut history, Some(Job::Rename { what: room.at("a.txt"), name: wide("b.txt") }), false);
+    kept(&mut history, Some(Job::Move { what: vec![room.at("b.txt")], into: room.at("to") }), false);
+    room.put("b.txt", "theirs");
+    let job = history.undo();
+    let done = kept(&mut history, job, false);
+    assert_eq!((done.numbered, done.elsewhere), (1, vec![(room.at("b.txt"), room.at("b (2).txt"))]));
+    // The rename before that was about our file, whatever it is called by now.
+    let job = history.undo();
+    kept(&mut history, job, false);
+    assert_eq!((room.text("a.txt"), room.text("b.txt")), ("ours".into(), "theirs".into()));
+    for _ in 0..2 {
+        let job = history.redo();
+        kept(&mut history, job, false);
+    }
+    assert_eq!((room.text("to/b.txt"), room.text("b.txt")), ("ours".into(), "theirs".into()));
+
+    // The same the other way round: a name is taken when something is done again.
+    for _ in 0..2 {
+        let job = history.undo();
+        kept(&mut history, job, false);
+    }
+    room.put("b (2).txt", "theirs too");
+    for _ in 0..2 {
+        let job = history.redo();
+        kept(&mut history, job, false);
+    }
+    assert_eq!((room.text("to/b.txt"), room.text("b.txt"), room.text("b (2).txt")), ("ours".into(), "theirs".into(), "theirs too".into()));
+    assert_eq!(room.all().len(), 4);
+}
+
+#[test]
+fn what_cannot_be_done_again() {
+    let room = Room::new("cannot");
+    room.put("a.txt", "a");
+    room.put("b.txt", "b");
+    room.folder("to");
+    let mut history = History::default();
+    let one = |what: &str| Job::Move { what: vec![room.at(what)], into: room.at("to") };
+    kept(&mut history, Some(one("a.txt")), false);
+    kept(&mut history, Some(one("b.txt")), false);
+    // Someone took b away. That is said once, and then a can still go back.
+    fs::remove_file(room.file("to/b.txt")).unwrap();
+    let job = history.undo();
+    assert_eq!(whys(&kept(&mut history, job, false)), [Why::NotHere]);
+    assert!(!history.can_redo());
+    // Open in another app: it stays, and works as soon as the app lets go.
+    let open = fs::OpenOptions::new().read(true).share_mode(0).open(room.file("to/a.txt")).unwrap();
+    let job = history.undo();
+    assert_eq!(whys(&kept(&mut history, job, false)), [Why::InUse]);
+    drop(open);
+    // Stopped before it began: nothing happens, and nothing is forgotten.
+    let progress = Progress::default();
+    progress.stop.store(true, Relaxed);
+    let job = history.undo().unwrap();
+    let done = run(&job, &rules(false), &progress);
+    history.keep(&job, &done);
+    assert!(done.stopped && done.steps.is_empty() && done.troubles.is_empty() && done.left.len() == 1);
+    let job = history.undo();
+    assert_eq!(kept(&mut history, job, false).count, 1);
+    assert_eq!(room.text("a.txt"), "a");
+    // Something new is done, so there is nothing to do again any more.
+    assert!(history.can_redo());
+    kept(&mut history, Some(Job::NewFolder { into: room.at(""), name: wide("new") }), false);
+    assert!(!history.can_redo() && history.redo().is_none());
+}
+
+/// Moves random things around for a while, with taken names, undoing and doing again, and never loses one.
+#[test]
+fn nothing_is_ever_lost() {
+    let room = Room::new("random");
+    let mut seed = 4711u64;
+    let mut roll = move |most: usize| {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 33) as usize % most
+    };
+    (0..4).for_each(|i| room.folder(&format!("{i}")));
+    for i in 0..60 {
+        room.put(&format!("{}/{}.txt", roll(4), roll(12) + i / 30 * 5), &format!("number {i}"));
+        if i % 9 == 0 {
+            room.put(&format!("{}/box/{}.txt", roll(4), roll(9)), &format!("boxed {i}"));
+        }
+    }
+    let contents = |room: &Room| {
+        let mut all: Vec<String> = room.all().into_values().filter(|v| v != "a folder").collect();
+        all.sort();
+        all
+    };
+    let before = contents(&room);
+    let mut history = History::default();
+    for step in 0..300 {
+        let far = roll(3) == 0;
+        let back = match roll(8) {
+            0..3 => history.undo(),
+            3..5 => history.redo(),
+            _ => None,
+        };
+        if let Some(job) = back {
+            history.keep(&job, &go(&job, far));
+        } else {
+            let (from, to) = (roll(4), roll(4));
+            let mut what: Vec<Path> = fs::read_dir(room.file(&from.to_string())).unwrap().map(|f| f.unwrap().path().as_os_str().encode_wide().collect()).collect();
+            what.sort();
+            let keep = roll(5) + 1;
+            while what.len() > keep {
+                what.remove(roll(what.len()));
+            }
+            let job = Job::Move { what, into: room.at(&to.to_string()) };
+            history.keep(&job, &go(&job, far));
+        }
+        assert_eq!(contents(&room), before, "step {step}");
+    }
+}
+
+/// How long it takes. Run by hand: cargo test --release -p speed-change -- --ignored --nocapture how_fast
+#[test]
+#[ignore = "takes a while"]
+fn how_fast() {
+    let room = Room::new("fast");
+    let place = std::env::var("SPEED_TEST_DRIVE").ok();
+    (0..3000).for_each(|i| room.put(&format!("many/{}/{i}.txt", i / 100), &"x".repeat(4000)));
+    fs::write(room.file("one.bin"), vec![1u8; 500_000_000]).unwrap();
+    room.folder("to");
+    room.folder("near");
+    let time = |what: &str, job: Job, far| {
+        let start = std::time::Instant::now();
+        let done = well(&job, far);
+        println!("{what}: {} ms", start.elapsed().as_millis());
+        done.steps
+    };
+    let one = |w: &str| vec![room.at(w)];
+    time("copy 3,000 small files", Job::Copy { what: one("many"), into: room.at("to") }, false);
+    time("copy one of 500 MB", Job::Copy { what: one("one.bin"), into: room.at("to") }, false);
+    let steps = time("move 3,000 files, same drive", Job::Move { what: one("many"), into: room.at("near") }, false);
+    time("undo that", Job::Undo { steps }, false);
+    let steps = time("bin 3,000 files", Job::Delete { what: one("many") }, false);
+    time("fetch them back", Job::Undo { steps }, false);
+    let hundred = (0..100).map(|i| room.at(&format!("many/0/{i}.txt"))).collect::<Vec<_>>();
+    let steps = time("bin 100 single files", Job::Delete { what: hundred }, false);
+    time("fetch them back", Job::Undo { steps }, false);
+    // To a real other drive, in a folder of our own there.
+    if let Some(drive) = place {
+        let there = PathBuf::from(format!(r"{drive}\speed-change-test-{}", std::process::id()));
+        fs::create_dir(&there).unwrap();
+        let before = room.all();
+        let steps = time("move 3,000 files to another drive", Job::Move { what: vec![room.at("many"), room.at("one.bin")], into: there.as_os_str().encode_wide().collect() }, false);
+        assert!(!room.file("many").exists() && there.join("many/7/777.txt").exists());
+        time("undo that", Job::Undo { steps }, false);
+        assert!(room.all() == before);
+        fs::remove_dir(&there).unwrap(); // only works if nothing was left there
+    }
+}
+
+/// All of these on made-up files, and what goes to the bin comes back from it.
+#[test]
+fn new_file_and_many_names() {
+    let room = Room::new("many");
+    let (rules, progress) = (Rules::of_this_pc(), Progress::default());
+    let made = run(&Job::NewFile { into: room.at(""), name: wide("New file.txt") }, &rules, &progress);
+    let again = run(&Job::NewFile { into: room.at(""), name: wide("New file.txt") }, &rules, &progress);
+    assert_eq!((made.steps.len(), again.numbered), (1, 1));
+    assert_eq!(room.all().keys().collect::<Vec<_>>(), ["New file (2).txt", "New file.txt"]);
+
+    let room = Room::new("names");
+    for (name, text) in [("a.jpg", "a"), ("b.JPG", "b"), ("Trip 1.jpg", "one"), ("Trip 2.jpg", "two"), ("notes", "n"), ("other.txt", "o")] {
+        room.put(name, text);
+    }
+    room.folder("Old.Stuff");
+    let before = room.all();
+    // Trip 1 wants to be Trip 2, and Trip 2 wants to be Trip 1.
+    let what = ["Trip 2.jpg", "Trip 1.jpg", "a.jpg", "b.JPG", "notes", "Old.Stuff"].map(|n| room.at(n)).to_vec();
+    let done = run(&Job::RenameMany { what, name: wide("Trip") }, &rules, &progress);
+    assert!(done.troubles.is_empty(), "{:?}", done.troubles);
+    let now = room.all();
+    let text = |name: &str| now[name].clone();
+    assert_eq!(now.len(), before.len());
+    assert_eq!(["Trip 1.jpg", "Trip 2.jpg", "Trip 3.jpg", "Trip 4.JPG", "Trip 5", "Trip 6"].map(text), ["two", "one", "a", "b", "n", "a folder"]);
+    let undone = run(&Job::Undo { steps: done.steps }, &rules, &progress);
+    assert!(undone.troubles.is_empty());
+    assert_eq!(room.all(), before);
+    let bad = run(&Job::RenameMany { what: vec![room.at("a.jpg"), wide(r"C:\Windows")], name: wide("x?") }, &rules, &progress);
+    assert_eq!((bad.steps.len(), bad.troubles.len()), (0, 2));
+}
+
+#[test]
+fn a_new_one_for_an_old_one() {
+    let room = Room::new("replace");
+    let (rules, progress) = (Rules::of_this_pc(), Progress::default());
+    room.put("from/plan.txt", "new");
+    room.put("to/plan.txt", "old");
+    let copied = run(&Job::Copy { what: vec![room.at("from/plan.txt")], into: room.at("to") }, &rules, &progress);
+    assert_eq!(copied.taken, [Taken { now: room.at("to/plan (2).txt"), wanted: room.at("to/plan.txt") }]);
+    let before = room.all();
+    let done = run(&Job::Replace { what: copied.taken }, &rules, &progress);
+    assert_eq!((done.steps.len(), done.troubles.len()), (2, 0), "{done:?}");
+    assert_eq!((room.text("to/plan.txt"), room.file("to/plan (2).txt").exists()), ("new".into(), false));
+    let undone = run(&Job::Undo { steps: done.steps }, &rules, &progress);
+    assert!(undone.troubles.is_empty(), "{undone:?}");
+    assert_eq!(room.all(), before);
+    // While somebody holds the new one, nothing happens to the old one that stays that way.
+    let held = fs::File::options().read(true).share_mode(1).open(room.file("to/plan (2).txt")).unwrap();
+    let not = run(&Job::Replace { what: vec![Taken { now: room.at("to/plan (2).txt"), wanted: room.at("to/plan.txt") }] }, &rules, &progress);
+    assert_eq!((not.steps.len(), not.troubles.len()), (0, 1));
+    drop(held);
+    assert_eq!(room.all(), before);
+    // A copy in its own folder is meant to have a number.
+    let twin = run(&Job::Copy { what: vec![room.at("from/plan.txt")], into: room.at("from") }, &rules, &progress);
+    assert_eq!((twin.numbered, twin.taken.len()), (1, 0));
+}
+
+#[test]
+fn into_a_zip_and_out() {
+    let room = Room::new("zip");
+    let (rules, progress) = (Rules::of_this_pc(), Progress::default());
+    let long: String = (0..400_000u64).map(|i| char::from(b'a' + (i * i / 7 % 26) as u8)).collect();
+    room.put("stuff/Plan für Zoë.txt", "a plan\r\n");
+    room.put("stuff/empty.txt", "");
+    room.put("stuff/deep/down/long.txt", &long.repeat(9));
+    room.folder("stuff/nothing here");
+    for i in 0..40 {
+        room.put(&format!("stuff/many/{i}.txt"), &format!("{i} ").repeat(i * 50));
+    }
+    let before = room.all();
+    let packed = run(&Job::Pack { what: vec![room.at("stuff")], into: room.at(""), name: wide("stuff.zip") }, &rules, &progress);
+    assert_eq!((packed.steps.len(), packed.troubles.len()), (1, 0), "{packed:?}");
+    room.folder("out");
+    let zip = room.at("stuff.zip");
+    let out = run(&Job::Unpack { zip: zip.clone(), what: Vec::new(), into: room.at("out") }, &rules, &progress);
+    assert_eq!((out.steps.len(), out.troubles.len()), (1, 0), "{out:?}");
+    let now = room.all();
+    for (name, what) in &before {
+        assert_eq!(Some(what), now.get(&format!(r"out\{name}")), "{name}");
+    }
+    let time = |way: &str| fs::metadata(room.file(way)).unwrap().last_write_time() / 10_000_000;
+    assert_eq!(time("stuff/many/7.txt"), time("out/stuff/many/7.txt"));
+    // Windows' own unpacker reads ours, and we read its zips.
+    room.folder("theirs");
+    let tar = |args: &[&str]| assert!(Command::new(r"C:\Windows\System32\tar.exe").current_dir(&room.0).args(args).status().unwrap().success());
+    tar(&["-xf", "stuff.zip", "-C", "theirs"]);
+    tar(&["-a", "-cf", "their.zip", "stuff/many", "stuff/deep"]);
+    room.folder("back");
+    let back = run(&Job::Unpack { zip: room.at("their.zip"), what: Vec::new(), into: room.at("back") }, &rules, &progress);
+    assert_eq!((back.steps.len(), back.troubles.len()), (1, 0), "{back:?}");
+    let now = room.all();
+    for (name, what) in &before {
+        assert_eq!(Some(what), now.get(&format!(r"theirs\{name}")), "{name}");
+        if name.starts_with(r"stuff\many") || name.starts_with(r"stuff\deep") {
+            assert_eq!(Some(what), now.get(&format!(r"back\{name}")), "{name}");
+        }
+    }
+    // One thing out of it, twice.
+    for wanted in ["out/long.txt", "out/long (2).txt"] {
+        let one = run(&Job::Unpack { zip: zip.clone(), what: vec![wide(r"stuff\deep\down\long.txt")], into: room.at("out") }, &rules, &progress);
+        assert_eq!(one.steps, [Step::Copied { to: room.at(wanted) }]);
+    }
+    // A damaged one leaves nothing half done.
+    let mut bytes = fs::read(room.file("stuff.zip")).unwrap();
+    let middle = bytes.len() / 2;
+    bytes[middle] ^= 0x55;
+    fs::write(room.file("bad.zip"), bytes).unwrap();
+    room.folder("bad");
+    let bad = run(&Job::Unpack { zip: room.at("bad.zip"), what: Vec::new(), into: room.at("bad") }, &rules, &progress);
+    assert_eq!((bad.steps.len(), bad.troubles[0].why), (0, Why::Damaged));
+    assert_eq!(fs::read_dir(room.file("bad")).unwrap().count(), 0);
+    room.put("no.zip", "just text");
+    let no = run(&Job::Unpack { zip: room.at("no.zip"), what: Vec::new(), into: room.at("bad") }, &rules, &progress);
+    assert_eq!(no.troubles[0].why, Why::Damaged);
+}
+
+/// No phone here, so a made-up folder stands in for one. The way through the shell is the same.
+#[test]
+fn through_the_shell() {
+    let room = Room::new("shell");
+    let (rules, progress) = (Rules::of_this_pc(), Progress::default());
+    room.put("phone/a.jpg", "new");
+    room.put("phone/Camera/b.jpg", "b");
+    room.put("here/a.jpg", "old");
+    let got = run(&Job::Fetch { what: vec![(room.at("phone/a.jpg"), wide("a.jpg")), (room.at("phone/Camera"), wide("Camera")), (room.at("phone/gone"), wide("gone"))], into: room.at("here") }, &rules, &progress);
+    assert_eq!((got.steps.len(), got.troubles.len(), got.taken.len()), (2, 1, 1), "{got:?}");
+    assert_eq!([room.text("here/a.jpg"), room.text("here/a (2).jpg"), room.text("here/Camera/b.jpg")], ["old", "new", "b"]);
+    assert_eq!(fs::read_dir(room.file("here")).unwrap().count(), 3);
+    let sent = run(&Job::Send { what: vec![room.at("here/a.jpg")], into: room.at("phone") }, &rules, &progress);
+    assert_eq!((sent.count, sent.troubles.len()), (1, 0));
+    // Not even here is an old one lost.
+    let all: Vec<String> = room.all().into_iter().filter(|(n, _)| n.starts_with(r"phone\a")).map(|(_, t)| t).collect();
+    assert_eq!((all.len(), all.contains(&"new".into()), all.contains(&"old".into())), (2, true, true));
+}
