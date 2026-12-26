@@ -3,11 +3,14 @@
 //!
 //! The rim of the dial is part of a very large circle. Everything on it is turned to face its middle.
 
+pub mod big;
+pub mod tiles;
+
 use crate::draw::{Colours, NEW, PLAIN, SMALL, Scene, TALL, ease, mix, number, plain, refused};
 use crate::glance::Glance;
 use crate::hands::Do;
 use crate::kinds::{self, Kind};
-use crate::page::{self, Body, HOW_FAR, Page, Place, Row, SINCE, SOUGHT, Sort, WHERE};
+use crate::page::{self, Body, HOW_FAR, Page, Place, Row, SINCE, SIZES, SOUGHT, Sort, WHERE};
 use crate::read::{self, Reader, Text};
 use crate::{Act, Files, Pane, elsewhere, say, stick};
 use speed_base::index::{FOLDER, HIDDEN, Id, Index, LINK, READ, ONLINE};
@@ -26,6 +29,8 @@ const POINT: f32 = 24.0;
 
 const NAME: Font = Font { size: 19.0, spacing: 0.0, line: 1.14 };
 const PLACE: Font = Font { size: 18.0, spacing: 0.0, line: 1.2 };
+/// Which choice `Act::Sift` opens for new things.
+const NEW_ONE: usize = 5;
 /// So many names of what is in the hand are shown.
 const NAMES: usize = 200;
 
@@ -122,6 +127,8 @@ pub struct Card {
     words: Vec<Vec<u8>>,
     /// Its first words can be read: where it is, and when it was changed.
     read: Option<(Path, u64)>,
+    /// All there is to know about it is shown in the frame, instead of what is in it.
+    about: bool,
 }
 
 /// Counting what is in a folder stops here, so that no one waits for it.
@@ -131,18 +138,19 @@ const PICKED: usize = 200;
 
 /// What is done most stands first, always in the same order.
 fn order(act: Do) -> Option<usize> {
-    let all = [Do::Move, Do::Copy, Do::Rename, Do::Delete, Do::OpenWith, Do::Unpack, Do::Pack, Do::InTab, Do::Biggest, Do::Show, Do::CopyPath, Do::Pin, Do::Unpin, Do::TakeOut];
+    let all = [Do::Move, Do::Copy, Do::Rename, Do::Delete, Do::OpenWith, Do::Admin, Do::Unpack, Do::Pack, Do::InTab, Do::Biggest, Do::Show, Do::CopyPath, Do::Pin, Do::Unpin, Do::TakeOut, Do::Details, Do::ReadOnly(true), Do::ReadOnly(false), Do::Others];
     all.iter().position(|&a| a == act)
 }
 
 impl Files {
     /// Works out what the panels on the right say.
     pub fn prepare(&mut self, index: &Index) {
+        self.others_left();
         for i in 0..self.tabs[self.tab].panes.len() {
             let pane = &self.tabs[self.tab].panes[i];
             let to = self.tabs[self.tab].panes.get(1 - i.min(1)).and_then(Pane::folder);
             let minute = if pane.touched { 0 } else { now() / 600_000_000 };
-            let key = number((pane.stamp, pane.held, pane.picked.len(), pane.picked_size, pane.picking, pane.touched, to, (minute, self.view.pins.len(), self.shelf.is_counting())));
+            let key = number((pane.stamp, pane.held, pane.picked.len(), pane.picked_size, pane.picking, pane.touched, to, (minute, self.view.pins.len(), self.shelf.is_counting(), self.details, self.glance.turn())));
             if pane.card.key != key {
                 let card = Card { key, row: pane.held, ..self.card(index, i) };
                 self.tabs[self.tab].panes[i].card = card;
@@ -172,8 +180,10 @@ impl Files {
         if several {
             items.iter_mut().filter(|i| i.2 == Do::Rename && pane.picked.len() > 1).for_each(|i| i.0 = "Rename all".into());
         }
+        // There is less room beside the hand than in a menu.
+        items.iter_mut().filter(|i| i.2 == Do::Admin).for_each(|i| i.0 = "As administrator".into());
         items.sort_by_key(|item| order(item.2));
-        card.can = items.into_iter().map(|(text, _, act)| (text, act, false)).collect();
+        card.can = items.into_iter().map(|(text, _, act)| (text, act, act == Do::Details && self.details)).collect();
         let can_pick = (0..page.rows.len()).filter(|&n| pane.can_pick(n)).take(pane.picked.len() + 2).count();
         if several && can_pick > pane.picked.len() {
             card.can.push(("Pick all".into(), Do::PickAll, false));
@@ -282,6 +292,8 @@ impl Files {
             card.rest = (ids.len() > NAMES).then(|| if ids.len() < 5000 { format!("And {} more.", ids.len() - NAMES) } else { "And many more.".into() });
             card.lines = ids.into_iter().take(NAMES).map(|id| names::text(its.name(id))).collect();
         }
+        // Only what is on a drive has more to tell.
+        card.about = self.details && card.can.iter().any(|c| c.1 == Do::Details);
         (card.path, card.time) = (Some(path), e.time);
         card
     }
@@ -320,7 +332,7 @@ fn fit(p: &Paint, text: &[u16], font: Font, least: f32, w: f32, tall: f32) -> Wo
 }
 
 /// How the inside of a side is seen by the parts that draw it.
-struct Here<'a> {
+pub struct Here<'a> {
     i: usize,
     area: Rect,
     lay: Lay,
@@ -335,7 +347,7 @@ struct Here<'a> {
 }
 
 #[expect(clippy::too_many_arguments)]
-pub fn draw_pane(s: &mut Scene, pane: &mut Pane, i: usize, area: Rect, header: f32, cover: f32, step: f32, aside: bool, pictures: &Pictures, glance: &Glance) {
+pub fn draw_pane(s: &mut Scene, pane: &mut Pane, i: usize, area: Rect, (header, free): (f32, Option<(f32, f32)>), cover: f32, step: f32, aside: bool, pictures: &Pictures, glance: &Glance) {
     let lay = Lay::of(area.w, area.h);
     let whole = s.c;
     if aside {
@@ -347,10 +359,14 @@ pub fn draw_pane(s: &mut Scene, pane: &mut Pane, i: usize, area: Rect, header: f
     // First the words above the list, because the list starts under them. They are drawn in front of the dial.
     let left = area.x + if lay.narrow { 16.0 } else { lay.rim + 26.0 };
     let right = area.x + if lay.narrow { area.w - 16.0 } else { lay.held_x - 20.0 };
-    let title = title(s, pane, &lay, right - left, area.h);
-    let buttons = buttons(pane, i);
+    let title = title(s, pane, right - left);
     let y = header + if lay.wide { 14.0 } else { 4.0 };
-    let top = info(s, pane, i, &title, &buttons, (left, y), right, &lay, area.h, false) + if lay.wide { 10.0 } else { 4.0 };
+    let buttons = if lay.wide { Vec::new() } else { buttons(pane, i, s.hands.history.can_undo()).concat() };
+    let head = lay.wide.then(|| Head::of(s, pane, i, left, right, header, free));
+    let top = match &head {
+        Some(head) => head.end + 4.0,
+        None => info(s, pane, i, &title, &buttons, (left, y), right, area.h, false) + 4.0,
+    };
     let room = area.h - top;
     let rows = pane.page.rows.len();
     let half = (room * 0.5).clamp(160.0, 480.0);
@@ -364,6 +380,7 @@ pub fn draw_pane(s: &mut Scene, pane: &mut Pane, i: usize, area: Rect, header: f
     }
     .max(GAP);
     let list = rect(area.x, top, area.w, list_h);
+    tiles::measure(pane, area, &lay);
     let span = if lay.narrow { list_h } else { area.h };
     let radius = (span * 1.9).max(420.0).max(list_h * list_h / if area.w < 1350.0 { 170.0 } else { 240.0 });
     let curve = Curve { rim: area.x + lay.rim, radius, middle: top + list_h / 2.0 };
@@ -382,14 +399,22 @@ pub fn draw_pane(s: &mut Scene, pane: &mut Pane, i: usize, area: Rect, header: f
     } else {
         s.spot(rect(area.x, 0.0, lay.rim, area.h), Act::Dial(i));
     }
-    info(s, pane, i, &title, &buttons, (left, y), right, &lay, area.h, true);
+    match &head {
+        Some(head) => {
+            // It reaches into the top of the window.
+            let room = std::mem::replace(&mut s.room, rect(area.x, 0.0, area.w, area.h));
+            head.draw(s, pane, i);
+            s.room = room;
+        }
+        None => _ = info(s, pane, i, &title, &buttons, (left, y), right, area.h, true),
+    }
 
     // Where the list is. Everything that scrolls or points asks these.
     // When the window gets smaller, what is in the hand stays in view.
     let at = pane.row_top(pane.held) - pane.scroll;
-    pane.show |= pane.view > list_h + 1.0 && ((at >= 0.0 && at + GAP <= pane.view) || (s.hands.naming.is_some() && !aside));
+    pane.show |= pane.view > list_h + 1.0 && ((at >= 0.0 && at + pane.gap <= pane.view) || (s.hands.naming.is_some() && !aside));
     (pane.area, pane.view) = (list, list_h);
-    pane.tall = if rows == 0 { 0.0 } else { PAD * 2.0 + rows as f32 * GAP + if lay.narrow { 0.0 } else { cover } };
+    pane.tall = if rows == 0 { 0.0 } else { PAD * 2.0 + rows.div_ceil(pane.cols) as f32 * pane.gap + if lay.narrow { 0.0 } else { cover } };
     pane.held = pane.held.min(rows.saturating_sub(1));
     if std::mem::take(&mut pane.show) && rows > 0 {
         pane.show_row(pane.held);
@@ -411,7 +436,8 @@ pub fn draw_pane(s: &mut Scene, pane: &mut Pane, i: usize, area: Rect, header: f
         _ => {}
     }
     // "Open" stands in the hand, unless the name needs that room. Then it is a big button next to it, or below it.
-    let opens = if lay.narrow { area.h - list.bottom() < 150.0 } else { lay.tip - lay.rim >= 330.0 };
+    // A tile has no room for it.
+    let opens = if pane.tiles { false } else if lay.narrow { area.h - list.bottom() < 150.0 } else { lay.tip - lay.rim >= 330.0 };
     let mut here = Here { i, area, lay, curve, list, hand: 0.0, tip: 0.0, opens, pictures };
     here.tip = area.x + here.lay.tip;
     let mut taken = Vec::new();
@@ -448,24 +474,106 @@ pub fn draw_pane(s: &mut Scene, pane: &mut Pane, i: usize, area: Rect, header: f
 
 // ---------- The words above the list ----------
 
-/// How big a title is, and how much room it always gets. So the stick and the list below it are at the same place in
-/// every folder, and what was pressed can be pressed again.
-fn big(h: f32) -> f32 {
-    (h * 0.085).min(72.0)
-}
+type Buttons = Vec<(String, Act, bool)>;
 
-fn block(h: f32) -> f32 {
-    big(h) * 1.12
-}
-
-fn title(s: &Scene, pane: &Pane, lay: &Lay, w: f32, h: f32) -> Words {
+fn title(s: &Scene, pane: &Pane, w: f32) -> Words {
     let text = if pane.finding() { wide("Found") } else { pane.page.title.clone() };
-    let (size, tall) = if lay.wide { (big(h), block(h)) } else { (32.0, 76.0) };
-    fit(s.p, &text, Font { size, spacing: -0.025, line: 1.04 }, 22.0, w, tall)
+    fit(s.p, &text, Font { size: 32.0, spacing: -0.025, line: 1.04 }, 22.0, w, 76.0)
+}
+
+/// What stands above the list in a wide side: the stick with the name and the way beside it, and one line of buttons.
+/// Its size never depends on the name, so what was pressed can be pressed again in the next folder.
+struct Head {
+    top: f32,
+    left: f32,
+    right: f32,
+    title: Words,
+    /// Where each button stands.
+    places: Vec<(f32, f32, (String, Act, bool))>,
+    end: f32,
+}
+
+/// The name has to have at least so much room to stand beside the buttons of the window.
+const BESIDE: f32 = 220.0;
+/// Air between buttons that belong together and the next ones.
+const APART: f32 = 16.0;
+
+impl Head {
+    fn of(s: &Scene, pane: &Pane, i: usize, left: f32, right: f32, header: f32, free: Option<(f32, f32)>) -> Head {
+        let from = left + stick::room(true);
+        let high = free.filter(|f| f.0 + 20.0 <= left && f.1 - 24.0 - from >= BESIDE);
+        let (top, end) = high.map_or((header - 2.0, right), |f| (0.0, right.min(f.1 - 24.0)));
+        let text = if pane.finding() { wide("Found") } else { pane.page.title.clone() };
+        let title = fit(s.p, &text, Font { size: 42.0, spacing: -0.025, line: 1.04 }, 22.0, end - from, 50.0);
+        let [sorts, more] = buttons(pane, i, s.hands.history.can_undo());
+        let (sorts, views): (Buttons, Buttons) = sorts.into_iter().partition(|b| matches!(b.1, Act::Sort(..)));
+        let (sifts, more): (Buttons, Buttons) = more.into_iter().partition(|b| matches!(b.1, Act::Sift(_, 0..=4)));
+        let mut places: Vec<(f32, f32, (String, Act, bool))> = Vec::new();
+        let mut y = top + 100.0;
+        let mut line = |all: Vec<Buttons>, y: &mut f32| {
+            let mut x = left;
+            for group in all.into_iter().filter(|g| !g.is_empty()) {
+                let widths: Vec<f32> = group.iter().map(|b| s.width(&b.0).max(24.0) + s.gap()).collect();
+                // What belongs together stays together. The hidden things only come along if there is room.
+                let needed: f32 = group.iter().zip(&widths).filter(|(b, _)| !matches!(b.1, Act::For(_, Do::Hidden(_)))).map(|(_, w)| w).sum();
+                if x > left && needed > 0.0 && x + needed - s.gap() > right {
+                    (x, *y) = (left, *y + TALL);
+                }
+                for (button, w) in group.into_iter().zip(widths) {
+                    if x > left && x + w - s.gap() > right {
+                        // The hidden things are in the facts and under "Look" as well.
+                        if matches!(button.1, Act::For(_, Do::Hidden(_))) {
+                            continue;
+                        }
+                        (x, *y) = (left, *y + TALL);
+                    }
+                    places.push((x, *y, button));
+                    x += w;
+                }
+                x += APART;
+            }
+            if x > left {
+                *y += TALL;
+            }
+        };
+        line(vec![sorts, views, more], &mut y);
+        line(vec![sifts], &mut y);
+        Head { top, left, right, title, places, end: y }
+    }
+
+    fn draw(&self, s: &mut Scene, pane: &Pane, i: usize) {
+        let Head { top, left, right, title, .. } = self;
+        let about = pane.page.about.clone();
+        stick::draw(s, pane, i, *left, top + 7.0, true);
+        let from = left + stick::room(true);
+        let y = top + 4.0 + (50.0 - title.h) / 2.0;
+        s.p.write(title, from - title.air().clamp(-4.0, 4.0), y, s.c.ink);
+        s.hear_words(rect(from, y, title.w, title.h), &plain(&pane.page.title));
+        // The way back, and then how much is in it. While you are at the stick, it says there where it leads.
+        let says = stick::says(s, pane, i);
+        let words = says.as_ref().unwrap_or(&about);
+        let least = if words.is_empty() { 0.0 } else { (s.p.words(&wide(words), SMALL, None).w + 8.0).min((right - from) * 0.45) };
+        let mut at = from;
+        if !pane.page.way.is_empty() {
+            at = way(s, &pane.page, i, from, top + 50.0, right - from - least) + 6.0;
+        }
+        if !words.is_empty() {
+            let line = s.p.words(&wide(words), SMALL, Some(((right - at).max(60.0), 1)));
+            let y = top + 51.0 + (TALL - line.h) / 2.0;
+            s.p.write(&line, at, y, s.c.ink);
+            if says.is_none() {
+                s.hear_words(rect(at, y, line.w, line.h), words);
+            }
+        }
+        s.pen = s.c.ink;
+        for (x, y, (text, act, on)) in &self.places {
+            s.button(*x, *y, TALL, &wide(text), *act, *on, right - left);
+        }
+    }
 }
 
 /// The ways to sort, and what else belongs to the whole page.
-fn buttons(pane: &Pane, i: usize) -> [Vec<(String, Act, bool)>; 2] {
+fn buttons(pane: &Pane, i: usize, undo: bool) -> [Buttons; 2] {
     let page = &pane.page;
     let (mut sorts, mut more) = (Vec::new(), Vec::new());
     if page.body == Body::List && page.rows.len() > 1 {
@@ -474,6 +582,8 @@ fn buttons(pane: &Pane, i: usize) -> [Vec<(String, Act, bool)>; 2] {
             sorts.push(("Best first".into(), Act::Sort(i, Sort::Best), now == Sort::Best));
         }
         sorts.extend([("Newest", Sort::Newest), ("A to Z", Sort::Name), ("Biggest", Sort::Biggest)].map(|(text, by)| (text.into(), Act::Sort(i, by), now == by)));
+        sorts.push(("List".into(), Act::Tiles(i, false), !pane.tiles));
+        sorts.push(("Tiles".into(), Act::Tiles(i, true), pane.tiles));
     }
     if page.sifts {
         let filter = pane.filter;
@@ -481,6 +591,10 @@ fn buttons(pane: &Pane, i: usize) -> [Vec<(String, Act, bool)>; 2] {
         let time = SINCE.iter().find(|t| t.0 == filter.time).map_or("", |t| t.1);
         more.push((kind.into(), Act::Sift(i, 0), filter.kind.is_some()));
         more.push((time.into(), Act::Sift(i, 1), filter.time.is_some()));
+        // Among the biggest ones nobody needs to ask for big ones, and very few files that can be read are big.
+        if !matches!(pane.place, Place::Biggest(_)) && !filter.inside {
+            more.push((SIZES.iter().find(|s| s.0 == filter.size).map_or("", |s| s.1).into(), Act::Sift(i, 4), filter.size > 0));
+        }
         if pane.finding() {
             more.push((WHERE[filter.inside as usize].1.into(), Act::Sift(i, 2), filter.inside));
             if matches!(pane.place, Place::At(_)) && page.from().is_none() && crate::elsewhere::key(&pane.place).is_none() {
@@ -489,8 +603,10 @@ fn buttons(pane: &Pane, i: usize) -> [Vec<(String, Act, bool)>; 2] {
         }
     }
     if pane.made_in().is_some() {
-        more.push(("New folder".into(), Act::For(i, Do::NewFolder), false));
-        more.push(("New file".into(), Act::For(i, Do::NewFile), false));
+        more.push(("New".into(), Act::Sift(i, NEW_ONE), false));
+    }
+    if undo {
+        more.push(("Undo".into(), Act::For(i, Do::Undo), false));
     }
     if matches!(pane.place, Place::Zip(..)) && !pane.finding() && page.body == Body::List {
         more.push(("Unpack all of it".into(), Act::For(i, Do::Unpack), false));
@@ -503,32 +619,25 @@ fn buttons(pane: &Pane, i: usize) -> [Vec<(String, Act, bool)>; 2] {
     [sorts, more]
 }
 
-/// Draws them, or only says where they end.
+/// The same in a smaller side, where every line counts: drawn, or only how far down it goes.
 #[expect(clippy::too_many_arguments)]
-fn info(s: &mut Scene, pane: &Pane, i: usize, title: &Words, buttons: &[Vec<(String, Act, bool)>; 2], from: (f32, f32), right: f32, lay: &Lay, h: f32, show: bool) -> f32 {
+fn info(s: &mut Scene, pane: &Pane, i: usize, title: &Words, buttons: &[(String, Act, bool)], from: (f32, f32), right: f32, h: f32, show: bool) -> f32 {
     let (left, mut y) = from;
     let about = pane.page.about.clone();
     // In a low window the list needs the room. New things and hidden ones are in the menu of the right button too.
-    let more: &[(String, Act, bool)] = if !lay.wide && h < 560.0 && !pane.page.sifts { &[] } else { &buttons[1] };
-    // What a button takes in a line, without drawing it.
-    let widths = |s: &Scene, all: &[(String, Act, bool)]| all.iter().map(|b| s.p.words(&wide(&b.0), PLAIN, Some((right - left - s.air(), 1))).w.max(24.0) + s.air() + s.gap()).collect::<Vec<_>>();
+    let buttons: Buttons = buttons.iter().filter(|b| h >= 560.0 || pane.page.sifts || matches!(b.1, Act::Sort(..) | Act::Tiles(..))).cloned().collect();
     if !pane.page.way.is_empty() {
         if show {
             way(s, &pane.page, i, left, y - 8.0, right - left);
         }
         y += 30.0;
-    } else if lay.wide {
-        y += 30.0;
-    }
-    if lay.wide {
-        y += (block(h) - title.h).max(0.0);
     }
     if show {
         s.p.write(title, left - title.air().clamp(-4.0, 4.0), y, s.c.ink);
         s.hear_words(rect(left, y, title.w, title.h), &plain(&pane.page.title));
     }
-    y += title.h + if lay.wide { 7.0 } else { 2.0 }; // room for letters that reach down
-    if lay.wide || pane.finding() {
+    y += title.h + 2.0;
+    if pane.finding() {
         let words = s.p.words(&wide(&about), PLAIN, Some((right - left, 2)));
         // While you are at the stick, it says here where it leads.
         let says = if show { stick::says(s, pane, i) } else { None };
@@ -537,47 +646,51 @@ fn info(s: &mut Scene, pane: &Pane, i: usize, title: &Words, buttons: &[Vec<(Str
         } else if show && !about.is_empty() {
             s.p.write(&words, left, y + 4.0, s.c.ink);
         }
-        let line = if lay.wide { PLAIN.size * PLAIN.line } else { 0.0 };
-        y += if about.is_empty() && !lay.wide { 0.0 } else { words.h.max(line) + 6.0 };
+        y += if about.is_empty() { 0.0 } else { words.h + 6.0 };
     }
     if show && !about.is_empty() {
         s.hear_words(rect(left, from.1, right - left, y - from.1), &about);
     }
-    let sorts = &buttons[0];
-    // Two lines if there is room for them, because they are two different things.
-    let one = [&sorts[..], more].concat();
-    let lines: &[&[(String, Act, bool)]] = if lay.wide { &[sorts, more] } else { &[&one] };
-    y += if lay.wide { 8.0 } else { 5.0 };
-    // The stick stands in front of them. In a small side, only the first line makes way for it.
-    let (from, top) = (left + stick::room(lay.wide), y);
+    y += 5.0;
+    // The stick stands in front of the first line of buttons.
+    let from = left + stick::room(false);
     if show {
-        stick::draw(s, pane, i, left, y, lay.wide);
+        stick::draw(s, pane, i, left, y, false);
+        s.pen = s.c.ink;
+        s.flow(&buttons, (left, y), (from, y), right);
     }
-    let left = if lay.wide { from } else { left };
-    for all in lines {
-        let (mut x, mut end) = (from, y);
-        for wide in widths(s, all) {
-            if x > left && x + wide - s.gap() > right {
-                (x, end) = (left, end + TALL);
-            }
-            x += wide;
+    let mut x = from;
+    for button in &buttons {
+        let w = s.width(&button.0).min(right - left).max(24.0) + s.gap();
+        if x > left && x + w - s.gap() > right {
+            (x, y) = (left, y + TALL);
         }
-        if show {
-            s.pen = s.c.ink;
-            s.flow(all, (left, y), (from, y), right);
-        }
-        y = end + TALL;
+        x += w;
     }
-    y.max(top + if lay.wide { 88.0 } else { TALL })
+    y + TALL
 }
 
-/// The way back, right above the title it leads to. A long one keeps its start and its last two steps.
-fn way(s: &mut Scene, page: &Page, pane: usize, x: f32, y: f32, room: f32) {
+/// How wide each may be at most, so that all of them fit. Nothing when they fit as they are.
+fn most_each(widths: &mut [f32], mut free: f32) -> Option<f32> {
+    widths.sort_by(f32::total_cmp);
+    for (n, w) in widths.iter().enumerate() {
+        let share = free / (widths.len() - n) as f32;
+        if *w > share {
+            return Some(share);
+        }
+        free -= w;
+    }
+    None
+}
+
+/// The way back, beside or above the title it leads to, and where it ends. A long one keeps its start and its last two steps.
+fn way(s: &mut Scene, page: &Page, pane: usize, x: f32, y: f32, room: f32) -> f32 {
     let steps = &page.way;
     let shown: Vec<usize> = (0..steps.len()).filter(|&i| steps.len() < 4 || i == 0 || i + 3 > steps.len()).collect();
-    // Only when they do not all fit, each of them gets a little shorter.
-    let whole = shown.iter().map(|&i| s.p.words(&steps[i].0, PLAIN, None).w.max(26.0) + 18.0).sum::<f32>() + if steps.len() < 4 { 0.0 } else { 34.0 };
-    let most = if whole <= room { room } else { (room / shown.len() as f32 - 30.0).max(50.0) };
+    // Only when they do not all fit, the long ones get shorter. What a short one leaves over is theirs.
+    let mut wide_as: Vec<f32> = shown.iter().map(|&i| s.p.words(&steps[i].0, PLAIN, None).w.max(26.0)).collect();
+    let free = room - 18.0 * shown.len() as f32 - if steps.len() < 4 { 0.0 } else { 34.0 };
+    let most = most_each(&mut wide_as, free).unwrap_or(room).max(50.0);
     let dots = s.p.words(&wide("…"), PLAIN, None);
     let mut at = x;
     let mut last = 0;
@@ -601,6 +714,7 @@ fn way(s: &mut Scene, page: &Page, pane: usize, x: f32, y: f32, room: f32) {
             s.flat = false;
         }
     }
+    at
 }
 
 // ---------- The places on the dial ----------
@@ -693,7 +807,7 @@ fn gauge(s: &mut Scene, pane: &Pane, r: Rect) {
 
 /// The hand swings to its row and settles there. Gives where it is, from the top of the list.
 fn move_hand(s: &mut Scene, pane: &mut Pane, step: f32) -> f32 {
-    let goal = pane.row_top(pane.held) + GAP / 2.0;
+    let goal = pane.row_top(pane.held) + pane.gap / 2.0;
     let (mut at, mut speed) = pane.hand;
     if !s.motion || !at.is_finite() {
         (at, speed) = (goal, 0.0);
@@ -739,9 +853,10 @@ fn draw_list(s: &mut Scene, pane: &Pane, here: &Here) -> Vec<[f32; 2]> {
     let glide = 1.0 - ease(pane.glide_since, 0.22, s.motion && !pane.glide.is_empty());
     s.more |= glide > 0.0;
     let base = list.y - pane.scroll + roll;
-    let middle = |n: usize| base + pane.row_top(n) + GAP / 2.0;
-    let from = ((pane.scroll - PAD - roll) / GAP).floor().max(1.0) as usize - 1;
-    let to = (((pane.scroll - roll + list.h) / GAP).ceil().max(0.0) as usize + 1).min(rows);
+    let (cols, gap) = (pane.cols, pane.gap);
+    let middle = |n: usize| base + pane.row_top(n) + gap / 2.0;
+    let from = (((pane.scroll - PAD - roll) / gap).floor().max(1.0) as usize - 1) * cols;
+    let to = ((((pane.scroll - roll + list.h) / gap).ceil().max(0.0) as usize + 1) * cols).min(rows);
 
     let cares = s.hands.cares() || !pane.picked.is_empty();
     let mut last_way = 0.0;
@@ -759,15 +874,33 @@ fn draw_list(s: &mut Scene, pane: &Pane, here: &Here) -> Vec<[f32; 2]> {
     }
 
     // The marks on the rim: one for every thing, longer when it is bigger.
-    for (n, y, _) in &shown {
-        let long = if lay.wide { 8.0 + ((s.index.get(page.rows[*n].id).size as f32 / 1e6 + 0.001).log10() + 3.0).clamp(0.0, 8.0) * 4.0 } else { 8.0 };
+    // A line of tiles has as many small ones as fit, and its biggest thing counts.
+    let small = ((gap / 9.6 - 1.0) / 2.0).round();
+    for line in shown.chunks(cols) {
+        let y = &line[0].1;
+        let size = line.iter().map(|(n, ..)| s.index.get(page.rows[*n].id).size).max().unwrap_or(0);
+        let long = if lay.wide { 8.0 + ((size as f32 / 1e6 + 0.001).log10() + 3.0).clamp(0.0, 8.0) * 4.0 } else { 8.0 };
         let (x, lean) = (curve.x(*y), curve.lean(*y));
         s.p.turn(x, *y, lean);
         s.p.fill(rect(x - 4.0 - long, y - 2.0, long, 4.0), s.c.word);
-        for small in [-19.2, -9.6, 9.6, 19.2] {
-            s.p.fill(rect(x - 11.0, y + small - 1.0, 7.0, 2.0), s.c.word);
+        if pane.tiles {
+            s.p.level();
         }
-        s.p.level();
+        for k in (1..=small as usize).flat_map(|k| [-(k as f32), k as f32]) {
+            let off = k * gap / (small * 2.0 + 1.0);
+            if pane.tiles {
+                // So far from the middle, each has its own place on the rim.
+                let (x, y) = (curve.x(y + off), y + off);
+                s.p.turn(x, y, curve.lean(y));
+                s.p.fill(rect(x - 11.0, y - 1.0, 7.0, 2.0), s.c.word);
+                s.p.level();
+            } else {
+                s.p.fill(rect(x - 11.0, y + off - 1.0, 7.0, 2.0), s.c.word);
+            }
+        }
+        if !pane.tiles {
+            s.p.level();
+        }
     }
 
     // The names of the groups, on the dial. The one you are in stays in sight.
@@ -776,8 +909,10 @@ fn draw_list(s: &mut Scene, pane: &Pane, here: &Here) -> Vec<[f32; 2]> {
     let mut taken = Vec::new();
     let first = page.groups.partition_point(|g| g.from <= from + 1).saturating_sub(1);
     for (g, group) in page.groups.iter().enumerate().skip(first).take_while(|g| g.1.from < to) {
-        let next = page.groups.get(g + 1).map_or(f32::MAX, |next| middle(next.from) - GAP);
-        let y = middle(group.from).max(list.y + GAP / 2.0 + 2.0).min(next);
+        // In tiles, a group is named next to the first line that starts with it.
+        let Some(leads) = tiles::leads(pane, g) else { continue };
+        let next = page.groups.get(g + 1).map_or(f32::MAX, |next| middle(next.from.div_ceil(cols) * cols) - GAP);
+        let y = middle(leads).max(list.y + GAP / 2.0 + 2.0).min(next);
         if y < list.y - GAP {
             continue;
         }
@@ -801,8 +936,14 @@ fn draw_list(s: &mut Scene, pane: &Pane, here: &Here) -> Vec<[f32; 2]> {
 
     let calm = Look { ink: s.c.ink, ground: s.c.ground, held: false };
     for (n, y, path) in &shown {
-        draw_row(s, pane, here, *n, *y, path.as_ref(), calm);
+        if pane.tiles {
+            tiles::draw(s, pane, here, *n, *y, path.as_ref());
+        } else {
+            draw_row(s, pane, here, *n, *y, path.as_ref(), calm);
+        }
     }
+    // At tiles it only points, from the rim.
+    let (tip, point) = if pane.tiles { (&(area.x + lay.rim + 14.0), 16.0) } else { (tip, POINT) };
 
     // The hand: a blade on the dial, and a bar over the row.
     let hand = *hand + roll;
@@ -836,7 +977,7 @@ fn draw_list(s: &mut Scene, pane: &Pane, here: &Here) -> Vec<[f32; 2]> {
         for side in [-half, half] {
             s.p.patch(&[[x, at], [x - side * sin, at + side * cos], [x + 0.5, at + side]], colour);
         }
-        let mut bar = round(*tip, -POINT * 1.4);
+        let mut bar = round(*tip, -point * if pane.tiles { 1.0 } else { 1.4 });
         bar.extend([[start, at + half], [start, at - half]]);
         s.p.patch(&bar, colour);
     } else {
@@ -851,7 +992,7 @@ fn draw_list(s: &mut Scene, pane: &Pane, here: &Here) -> Vec<[f32; 2]> {
         for side in [-half, half] {
             s.p.patch(&[[x, hand], [x - side * sin, hand + side * cos], [x + 0.5, hand + side]], s.c.hand);
         }
-        s.p.patch(&[[start, hand - half], [tip - POINT, hand - half], [*tip, hand], [tip - POINT, hand + half], [start, hand + half]], s.c.hand);
+        s.p.patch(&[[start, hand - half], [tip - point, hand - half], [*tip, hand], [tip - point, hand + half], [start, hand + half]], s.c.hand);
     }
     let row = shown.iter().find(|r| r.0 == pane.held).map(|r| r.0).unwrap_or(pane.held);
     let g = page.groups.partition_point(|g| g.from <= row).wrapping_sub(1);
@@ -870,7 +1011,11 @@ fn draw_list(s: &mut Scene, pane: &Pane, here: &Here) -> Vec<[f32; 2]> {
 
     // What lies under it is written again in its own colours, so words change colour exactly at its edge.
     let bar = rect(x, hand - half, tip - x, GAP).within(*list);
-    if bar.h > 0.0 {
+    if pane.tiles {
+        // The part of the hand on the dial holds it too.
+        let r = rect(x - if lay.wide { 100.0 } else { 10.0 }, bar.y, tip - x + 100.0, bar.h).within(rect(area.x, list.y, tip - area.x, list.h));
+        s.spot(r, Act::Row(*i, pane.held));
+    } else if bar.h > 0.0 {
         s.p.clip(bar);
         let look = Look { ink: s.c.on, ground: s.c.hand, held: true };
         for (n, y, path) in shown.iter().filter(|r| (r.1 - hand).abs() < GAP) {
@@ -1040,10 +1185,13 @@ fn big_name(w: f32) -> f32 {
     (w * 0.135).min(52.0)
 }
 
-/// Where the preview starts in a wide side: below two lines of a name, one about it, and four with what can be done.
+/// Buttons never make the frame lower than this.
+const LEAST_FRAME: f32 = 190.0;
+
+/// Where the preview starts in a wide side: below two lines of a name, one about it, and five with what can be done.
 /// Nearly everything needs no more than that, so the frame stays where it is.
 fn frame_top(y: f32, big: f32, h: f32) -> f32 {
-    let top = y + big * 2.14 + 6.0 + 22.0 + 10.0 + TALL * 4.0 + 12.0;
+    let top = y + big * 2.14 + 6.0 + 22.0 + 10.0 + TALL * 5.0 + 12.0;
     if h - top > 320.0 { top } else { y }
 }
 
@@ -1079,7 +1227,7 @@ fn draw_held(s: &mut Scene, pane: &Pane, here: &Here, r: Rect, glance: &Glance, 
     }
     y += if strip { 0.0 } else { 10.0 };
     s.pen = s.c.ink;
-    if !here.opens && let Some(open) = card.open {
+    if !here.opens && !(strip && pane.tiles) && let Some(open) = card.open {
         // The biggest button there is, where the thumb is.
         let act = Act::Open(*i);
         let place = rect(r.x, y, r.w, 52.0);
@@ -1100,50 +1248,87 @@ fn draw_held(s: &mut Scene, pane: &Pane, here: &Here, r: Rect, glance: &Glance, 
     // Everything that can be done. What does not fit is behind one more button.
     s.least = 1.0;
     let widths: Vec<f32> = card.can.iter().map(|c| s.width(&c.0)).collect();
-    let lines = ((r.bottom() - y) / TALL).floor().max(0.0) as usize;
+    let room = |h: f32| (h / TALL).floor().max(0.0) as usize;
+    let mut lines = room(r.bottom() - y);
+    if !lay.narrow {
+        // The frame always keeps its place, unless there is hardly room for anything.
+        lines = lines.min(room(here.area.h - y - 32.0 - LEAST_FRAME).max(3));
+    }
     let all = card.can.len();
-    // As many next to each other as there is room for, all equally wide.
-    let good = |cols: usize| {
-        let shown = if all <= lines * cols { all } else { (lines * cols).saturating_sub(1) };
+    // As many next to each other as there is room for, all equally wide. What is too long for that is behind "More" too.
+    let fitting = |cols: usize| -> Vec<usize> {
         let col = (r.w + 14.0) / cols as f32;
-        col >= if shown == all { 118.0 } else { 92.0 } && widths[..shown].iter().all(|w| w + if s.stands() { 10.0 } else { 18.0 } <= col)
+        let mut shown: Vec<usize> = (0..all).filter(|&n| cols == 1 || widths[n] + if s.stands() { 10.0 } else { 18.0 } <= col).collect();
+        if shown.len() < all || all > lines * cols {
+            shown.truncate((lines * cols).saturating_sub(1));
+        }
+        if cols > 1 && col < if shown.len() == all { 118.0 } else { 92.0 } {
+            shown.clear();
+        }
+        shown
     };
-    let cols = (2..=6).rev().find(|&cols| good(cols)).unwrap_or(1);
+    let (cols, shown) = (1..=6).map(|cols| (cols, fitting(cols))).max_by_key(|(cols, shown)| (shown.len(), *cols)).unwrap_or_default();
     let col = (r.w + if s.stands() { 5.0 } else { 0.0 }) / cols as f32;
-    let fits = all <= lines * cols;
-    let shown = if fits { all } else { (lines * cols).saturating_sub(1) };
+    let (fits, shown) = (shown.len() == all, shown);
     // Keys fill their column, as on a keypad.
     let most = col - if s.stands() { 5.0 } else { 8.0 };
     s.least = most;
-    for (n, (text, act, on)) in card.can.iter().take(shown).enumerate() {
+    for (n, (text, act, on)) in shown.iter().map(|&n| &card.can[n]).enumerate() {
         let (x, y) = (r.x + col * (n % cols) as f32, y + TALL * (n / cols) as f32);
         s.button(x, y, TALL, &wide(text), Act::To(*i, *act), *on, most);
     }
+    let shown = shown.len();
     if !fits && lines > 0 {
         s.button(r.x + col * (shown % cols) as f32, y + TALL * (shown / cols) as f32, TALL, &wide("More"), Act::To(*i, Do::More), false, most);
     }
     s.least = 0.0;
-    y += TALL * card.can.len().div_ceil(cols).min(lines) as f32 + 12.0;
+    y += TALL * (shown + !fits as usize).div_ceil(cols).min(lines) as f32 + 12.0;
 
     if !lay.narrow {
         if lay.wide {
             y = y.max(frame_top(r.y, big, here.area.h));
         }
-        look_inside(s, pane, here, rect(r.x, y, r.w, here.area.h - y - 20.0), glance, read, step);
+        look_inside(s, pane, *i, rect(r.x, y, r.w, here.area.h - y - 20.0), here.pictures, glance, read, step, false);
     }
     s.p.unclip();
 }
 
 /// What the thing in your hand looks like inside.
-fn look_inside(s: &mut Scene, pane: &Pane, here: &Here, r: Rect, glance: &Glance, read: &mut Reader, step: f32) {
+#[expect(clippy::too_many_arguments)]
+fn look_inside(s: &mut Scene, pane: &Pane, i: usize, r: Rect, pictures: &Pictures, glance: &Glance, read: &mut Reader, step: f32, big: bool) {
     if r.h < 90.0 {
         return;
     }
+    read.has_frame();
     let card = &pane.card;
-    if let Some(want) = card.photo.and_then(|id| s.photo(id, r.w)) {
-        match here.pictures.get(&want) {
+    if let Some(path) = card.path.as_ref().filter(|_| card.about) {
+        match glance.details(path, card.time) {
             None => {
-                s.wants.push(want);
+                read::frame(s, r, false);
+            }
+            Some(details) => read.draw(s, i, r, &Text { path, time: card.time ^ 1, name: &card.title, lines: &details.lines, end: None, sentences: true, words: &[] }, step),
+        }
+        return;
+    }
+    if let Some(want) = card.photo.and_then(|id| s.photo(id, r.w)) {
+        let mut got = pictures.get(&want);
+        // A press on it shows it as big as the window.
+        if !big {
+            s.spot(r, Act::Big(i));
+        }
+        let mut stretch = 1.5;
+        if got.is_none() {
+            // Until it is there, a smaller one takes its place.
+            got = [1024, 256, 96].into_iter().filter(|&size| size < want.size).find_map(|size| pictures.get(&speed_window::Want { size, ..want.clone() }).filter(Option::is_some).map(|p| (size, p))).map(|(size, p)| {
+                if p.as_ref().is_some_and(|p| p.width.max(p.height) >= size) {
+                    stretch = f32::MAX; // it was made smaller, so there is more to come
+                }
+                p
+            });
+            s.wants.push(want);
+        }
+        match got {
+            None => {
                 read::frame(s, r, false);
             }
             Some(None) => read::only_say(s, r, "No preview for this one."),
@@ -1151,7 +1336,7 @@ fn look_inside(s: &mut Scene, pane: &Pane, here: &Here, r: Rect, glance: &Glance
                 let (pw, ph) = (picture.width as f32, picture.height as f32);
                 // As wide as there is room, always whole, and never blown up beyond what it has.
                 let inner = read::frame(s, r, false);
-                let w = (inner.w - 24.0).min((inner.h - 24.0) * pw / ph).min(pw / s.p.scale() * 1.5);
+                let w = (inner.w - 24.0).min((inner.h - 24.0) * pw / ph).min(pw / s.p.scale() * stretch);
                 let h = w * ph / pw;
                 let to = rect(inner.x + (inner.w - w) / 2.0, inner.y + (inner.h - h) / 2.0, w, h);
                 s.p.picture(&picture, to);
@@ -1171,7 +1356,7 @@ fn look_inside(s: &mut Scene, pane: &Pane, here: &Here, r: Rect, glance: &Glance
     };
     if !lines.is_empty() {
         let path = card.path.as_deref().unwrap_or_default();
-        read.draw(s, here.i, r, &Text { path, time: card.time, name: &card.title, lines, end, sentences: known.is_some(), words: &card.words }, step);
+        read.draw(s, i, r, &Text { path, time: card.time, name: &card.title, lines, end, sentences: known.is_some(), words: &card.words }, step);
     } else {
         let say = if card.none.is_empty() { "Nothing to look at yet." } else if card.read.is_some() { "Nothing to read in it." } else { card.none };
         read::only_say(s, r, say);
@@ -1239,6 +1424,15 @@ mod tests {
         assert_eq!((curve.x(500.0), curve.lean(500.0)), (350.0, 0.0));
         assert!(curve.x(200.0) < 350.0 && (curve.x(200.0) - curve.x(800.0)).abs() < 0.01);
         assert!(curve.lean(200.0) < 0.0 && curve.lean(800.0) > 0.0);
+    }
+
+    #[test]
+    fn long_names_give_way_first() {
+        assert_eq!(most_each(&mut [60.0, 90.0, 80.0], 230.0), None);
+        // The two long ones share what the short one leaves.
+        assert_eq!(most_each(&mut [200.0, 60.0, 180.0], 260.0), Some(100.0));
+        assert_eq!(most_each(&mut [300.0, 60.0, 70.0], 230.0), Some(100.0));
+        assert_eq!(most_each(&mut [], 100.0), None);
     }
 
     #[test]

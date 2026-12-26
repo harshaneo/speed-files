@@ -13,7 +13,7 @@
 
 The big dial tells you *when*: today, yesterday, last week. The blue hand points at the file you are on. What is inside it shows on the right, so you often don't need to open it at all.
 
-It is one small file of under 2 MB. Nothing gets installed, it has no ads and no account, and it does not send anything over the internet.
+It is one small file of about 2 MB. Nothing gets installed, it has no ads and no account, and it does not send anything over the internet.
 
 > **This is an alpha version.** It moves, renames and deletes real files. Please try it on files you have a copy of.
 
@@ -32,15 +32,29 @@ Windows may warn you that the app comes from an unknown publisher, because it is
 
 There is no search box to look for. Start typing, and names from all your drives show up. It can also look for words inside text files and documents.
 
-A star stands for anything, so `*.jpg` finds your photos. If you are in a folder, you can change **Whole PC** to **Only in here**.
+Small slips are fine: `lighthuose` finds the lighthouse. Names of folders count too, so `pictures boat` finds a boat inside Pictures.
+
+| You type | You get |
+| --- | --- |
+| `*.jpg` | everything that ends in .jpg |
+| `"old plans"` | these words, exactly like this |
+| `plan -garden` | plans, but not the one of the garden |
+
+You can also choose a kind, a time and a size, and in a folder you can change **Whole PC** to **Only in here**.
 
 ![Typing the word light shows seven things that were found, with the best match first](pictures/find.png)
 
 ### Look before you open
 
-Photos, text, documents, slides and folders show in the frame on the right. You can scroll in it, and it remembers where you stopped.
+Photos, text, documents, slides and folders show in the frame on the right. You can scroll in it, and it remembers where you stopped. Press `Space` to see it as big as the window.
 
 ![A folder with photos, and one of them in the preview](pictures/photos.png)
+
+Choose **Tiles** when you know a picture better than its name.
+
+![The same folder as tiles: nine photos and more below, three in a row, each with its name](pictures/tiles.png)
+
+**Details** says the exact size, when a photo was taken and with which camera, and who may change a file. You can make a file read only there.
 
 ### Your drives, and the room that is left
 
@@ -78,6 +92,9 @@ The same colours, with round buttons that stand up from the page.
 
 - **The joystick.** Left goes back, right goes forward, up and down move through the files, and a press opens.
 - **Everyday work.** Move, copy, rename, delete, and make or open zips.
+- **Fast copying.** Many small files are copied side by side.
+- **As administrator.** For programs that need it. Windows asks you first, as always.
+- **Other apps.** What programs such as 7-Zip add to the right-click menu of Windows is here too.
 - **Undo.** Moving, copying, renaming and deleting to the recycle bin can be taken back with `Ctrl Z`.
 
 All files in these pictures are made up.
@@ -105,6 +122,8 @@ You can delete that folder at any time while the app is closed. Things you open 
 | Just type | Find |
 | `Up` `Down` `Enter` | Choose and open |
 | `Alt Left` `Alt Right` `Alt Up` | Back, forward, one folder up |
+| `Space` | Show it big, and back to the list |
+| `Ctrl Space` | Pick more than one |
 | `Alt Page Up` `Alt Page Down` | Scroll the preview |
 | `Ctrl C` `Ctrl X` `Ctrl V` | Copy, cut, paste |
 | `F2` `Delete` | Rename, delete |
@@ -128,6 +147,7 @@ The crash file says where in the code it broke. It does not hold the names of yo
 - screens bigger than 1280 × 1024
 - graphics cards other than one from AMD
 - phones on a cable, and taking out a USB drive
+- files that OneDrive keeps online
 - a very fast screen, such as 144 Hz
 - running next to a real game
 - the screen reader, by ear

@@ -59,6 +59,8 @@ pub enum Since {
 
 pub const SOUGHT: [(Option<Sought>, &str); 8] = [(None, "Any kind"), (Some(Sought::Folder), "Folders"), (Some(Sought::Photo), "Photos"), (Some(Sought::Video), "Videos"), (Some(Sought::Music), "Music"), (Some(Sought::Paper), "Documents"), (Some(Sought::App), "Apps"), (Some(Sought::Zip), "Zips")];
 pub const SINCE: [(Option<Since>, &str); 5] = [(None, "Any time"), (Some(Since::Today), "Today"), (Some(Since::Week), "Last 7 days"), (Some(Since::Month), "Last 30 days"), (Some(Since::Year), "Last 12 months")];
+/// How big a thing has to be, in bytes.
+pub const SIZES: [(u64, &str); 5] = [(0, "Any size"), (1_000_000, "Over 1 MB"), (10_000_000, "Over 10 MB"), (100_000_000, "Over 100 MB"), (1_000_000_000, "Over 1 GB")];
 pub const WHERE: [(bool, &str); 2] = [(false, "In names"), (true, "Inside files")];
 pub const HOW_FAR: [(bool, &str); 2] = [(false, "Whole PC"), (true, "Only in here")];
 
@@ -67,6 +69,8 @@ pub const HOW_FAR: [(bool, &str); 2] = [(false, "Whole PC"), (true, "Only in her
 pub struct Filter {
     pub kind: Option<Sought>,
     pub time: Option<Since>,
+    /// Smaller things do not count.
+    pub size: u64,
     /// Look for the words inside files, not in their names.
     pub inside: bool,
     /// Only what is somewhere in the folder that was open.
@@ -74,6 +78,11 @@ pub struct Filter {
 }
 
 impl Filter {
+    /// Whether only some kinds, times or sizes count.
+    pub fn is_picky(&self) -> bool {
+        self.kind.is_some() || self.time.is_some() || self.size > 0
+    }
+
     pub fn fits_kind(&self, name: &str, folder: bool) -> bool {
         let Some(kind) = self.kind else { return true };
         if folder || kind == Sought::Folder {
@@ -112,6 +121,8 @@ pub struct View {
     pub hidden: bool,
     /// Folders the person keeps on This PC.
     pub pins: Vec<Path>,
+    /// Where tiles are wanted instead of a list, or a list again. See `dial/tiles.rs`.
+    pub tiles: Vec<(Path, bool)>,
     pub elsewhere: Elsewhere,
     pub inside: Inside,
 }
@@ -651,8 +662,8 @@ pub fn make(shelf: &Arc<Shelf>, index: &Index, view: &View, place: &mut Place, t
         Place::Biggest(at) => index.lookup(at).filter(|_| !at.is_empty()),
         _ => id.filter(|_| filter.here && typed.is_some()),
     };
-    let only = |id: Id, e: &Entry| e.time >= since && within.is_none_or(|folder| index.is_within(id, folder)) && filter.fits_kind(std::str::from_utf8(index.name(id)).unwrap_or(""), e.is(FOLDER));
-    let sift = Sift { hidden: view.hidden, only: if filter.kind.is_some() || since > 0 || within.is_some() { Some(&only) } else { None } };
+    let only = |id: Id, e: &Entry| e.time >= since && e.size >= filter.size && within.is_none_or(|folder| index.is_within(id, folder)) && filter.fits_kind(std::str::from_utf8(index.name(id)).unwrap_or(""), e.is(FOLDER));
+    let sift = Sift { hidden: view.hidden, only: if filter.is_picky() || within.is_some() { Some(&only) } else { None }, near: id };
     page.title = maker.title_of(place, id);
     let home = (wide("This PC"), Place::Home);
     match (&*place, id) {
@@ -706,6 +717,9 @@ pub fn make(shelf: &Arc<Shelf>, index: &Index, view: &View, place: &mut Place, t
         }
         let hits = find_only(index, &String::from_utf16_lossy(typed), MOST_FOUND, sift);
         page.about = format!("{} found{}", say::many(hits.total, "thing"), if within.is_some() { " in here" } else { "" });
+        if hits.close {
+            page.about = format!("{} close to that", say::many(hits.total, "thing"));
+        }
         if hits.total > hits.best.len() {
             page.about += &format!(". These are the best {}.", say::count(hits.best.len()));
         } else if counting {
@@ -717,15 +731,15 @@ pub fn make(shelf: &Arc<Shelf>, index: &Index, view: &View, place: &mut Place, t
             page.body = Body::Empty(match () {
                 _ if counting => "Nothing by that name so far. Still reading your drives.",
                 _ if checking => "Nothing by that name so far. Still checking what changed since last time.",
-                _ if within.is_some() && filter.kind.is_none() && since == 0 => "Nothing by that name in here. Try the whole PC.",
-                _ if sift.only.is_some() => "Nothing like that. Try any kind and any time.",
+                _ if within.is_some() && !filter.is_picky() => "Nothing by that name in here. Try the whole PC.",
+                _ if sift.only.is_some() => "Nothing like that. Try any kind, any time and any size.",
                 _ => "Nothing by that name. Try fewer letters.",
             });
         } else {
             page.body = Body::List;
             let ids = maker.sorted(hits.best, by);
             if by == Sort::Best {
-                page.groups.push(Group { name: "Best first".into(), from: 0 });
+                page.groups.push(Group { name: if hits.close { "Close to it" } else { "Best first" }.into(), from: 0 });
             } else {
                 maker.groups(&ids, by, 0, &mut page.groups);
             }
@@ -773,7 +787,7 @@ pub fn make(shelf: &Arc<Shelf>, index: &Index, view: &View, place: &mut Place, t
             page.body = Body::Empty(match () {
                 _ if counting || shelf.is_checking() => "Reading your drives.",
                 _ if gone => "This folder is not there any more.",
-                _ if filter.kind.is_some() || since > 0 => "No files like that.",
+                _ if filter.is_picky() => "No files like that.",
                 _ => "No files in here.",
             });
         } else {

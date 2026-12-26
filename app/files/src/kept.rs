@@ -16,7 +16,12 @@ const HEAD: &str = "Speed Files places 1";
 pub struct Wishes {
     pub hidden: bool,
     pub pins: Vec<Vec<u16>>,
+    /// The folders shown as tiles, and those in them that are lists again.
+    pub tiles: Vec<(Vec<u16>, bool)>,
 }
+
+/// More folders than this are not remembered. The oldest go first.
+const TILES: usize = 300;
 
 impl Wishes {
     fn pack(&self) -> Vec<u16> {
@@ -27,6 +32,10 @@ impl Wishes {
         for pin in &self.pins {
             text.extend(wide("\r\nfolder\t"));
             text.extend(pin);
+        }
+        for (path, tiles) in &self.tiles[self.tiles.len().saturating_sub(TILES)..] {
+            text.extend(wide(if *tiles { "\r\ntiles\t" } else { "\r\nlist\t" }));
+            text.extend(path);
         }
         text
     }
@@ -44,6 +53,14 @@ impl Wishes {
                 && !pin.contains(&0)
             {
                 wishes.pins.push(pin.to_vec());
+            }
+            for (word, tiles) in [("tiles\t", true), ("list\t", false)] {
+                if let Some(path) = line.strip_prefix(&wide(word)[..])
+                    && matches!(path, [_, 58, ..] | [92, 92, _, ..] | [42, _, ..])
+                    && !path.contains(&0)
+                {
+                    wishes.tiles.push((path.to_vec(), tiles));
+                }
             }
         }
         Some(wishes)
@@ -93,7 +110,7 @@ mod tests {
 
     #[test]
     fn wishes() {
-        let some = Wishes { hidden: true, pins: vec![wide(r"C:\Work\මගේ 😀"), wide(r"\\server\share")] };
+        let some = Wishes { hidden: true, pins: vec![wide(r"C:\Work\මගේ 😀"), wide(r"\\server\share")], tiles: vec![(wide("D:"), true), (wide(r"D:\Old"), false), (wide("*found"), true)] };
         assert_eq!(Wishes::unpack(&some.pack()), Some(some));
         assert_eq!(Wishes::unpack(&wide(&format!("{HEAD}\r\nfolder\tC:relative\r\nfolder\t"))), Some(Wishes::default()));
         assert_eq!(Wishes::unpack(&[]), None);

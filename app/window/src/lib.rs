@@ -6,7 +6,34 @@
 mod shape;
 mod windows;
 
-pub use windows::{Bell, Contrast, Paint, Picture, Pictures, Pointer, Want, Window, Words, contrast_wanted, copy_files, copy_text, dark_wanted, fonts_from, forget_files, has_files, motion_wanted, open_window, open_with, paste_files, paste_text, run_file, when_it_breaks};
+pub use windows::{Bell, Contrast, Paint, Picture, Pictures, Pointer, Want, Window, Words, contrast_wanted, extras_of, facts_of, let_in_front, run_as_admin, copy_files, copy_text, dark_wanted, fonts_from, forget_files, has_files, motion_wanted, open_window, open_with, paste_files, paste_text, run_file, when_it_breaks};
+
+/// Something that Windows or another app adds to a right click.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Extra {
+    pub text: String,
+    /// The one it belongs to, by its place in the list.
+    pub inside: Option<usize>,
+    /// It only leads to those that belong to it.
+    pub opens: bool,
+}
+
+/// What Windows knows about a file, besides its name, size and dates.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Facts {
+    pub wide_high: Option<(u32, u32)>,
+    /// How long a film or a song is, in tenths of a microsecond.
+    pub long: Option<u64>,
+    pub maker: Option<String>,
+    pub camera: Option<String>,
+    /// As Windows counts time.
+    pub taken: Option<u64>,
+    pub title: Option<String>,
+    pub author: Option<String>,
+    pub owner: Option<String>,
+    /// All who may change it.
+    pub may: Vec<String>,
+}
 
 /// A place on the screen. Sizes are the same on every screen; sharper screens just use more dots for them.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]

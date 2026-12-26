@@ -15,6 +15,7 @@ const LINE: f32 = LINES.size * LINES.line;
 /// The air inside the frame. On the right there is room for the scroll bar.
 const LEFT: f32 = 14.0;
 const RIGHT: f32 = 22.0;
+const WIDEST: f32 = 860.0;
 const ABOVE: f32 = 8.0;
 const BELOW: f32 = 10.0;
 /// Lines are measured for so long in one frame. The rest is guessed until the next one.
@@ -64,12 +65,18 @@ pub struct Text<'a> {
     pub words: &'a [Vec<u8>],
 }
 
+fn lengths(lines: &[String]) -> usize {
+    lines.iter().fold(0, |all, line| all.wrapping_mul(1_000_003).wrapping_add(line.len() + 1))
+}
+
 /// One thing, and how far you are in it.
 #[derive(Default)]
 struct Reading {
     path: Path,
     time: u64,
     count: usize,
+    /// How long all the lines are, one by one. The same thing can say something else later.
+    lengths: usize,
     w: f32,
     /// The top of every line that was measured, and of the one after them.
     tops: Vec<f32>,
@@ -85,6 +92,7 @@ pub struct Reader {
     all: VecDeque<Reading>,
     /// There is more than fits.
     on: bool,
+    framed: bool,
     area: Rect,
     tall: f32,
     /// Where the handle of the scroll bar is held.
@@ -126,9 +134,23 @@ impl Reading {
 }
 
 impl Reader {
+    /// Whether there is a frame on the screen that shows what is in the hand.
+    pub fn is_framed(&self) -> bool {
+        self.framed
+    }
+
+    pub fn has_frame(&mut self) {
+        self.framed = true;
+    }
+
+    /// Whether it is on the screen and there is more of it than fits.
+    pub fn is_on(&self) -> bool {
+        self.on
+    }
+
     /// Nothing can be scrolled until something is drawn again.
     pub fn away(&mut self) {
-        self.on = false;
+        (self.on, self.framed) = (false, false);
     }
 
     fn handle(&self) -> (f32, f32) {
@@ -153,16 +175,18 @@ impl Reader {
         let act = Act::Look(i);
         let keys = s.focus == Some(act);
         let inner = frame(s, r, keys);
-        let w = inner.w - LEFT - RIGHT;
+        // Lines that go on for too long are hard to follow.
+        let w = (inner.w - LEFT - RIGHT).min(WIDEST);
         let count = text.lines.len() + text.end.is_some() as usize;
+        let lengths = lengths(text.lines);
         let known = self.all.iter().position(|a| a.path == text.path);
         let mut me = known.and_then(|n| self.all.remove(n)).unwrap_or_default();
-        if me.tops.is_empty() || (me.w, me.time, me.count) != (w, text.time, count) {
+        if me.tops.is_empty() || (me.w, me.time, me.count, me.lengths) != (w, text.time, count, lengths) {
             // Lines break in other places now. The one at the top stays at the top.
             let line = me.at(me.scroll).min(count);
             let off = me.tops.get(line).map_or(0.0, |top| me.scroll - top);
             let moved = me.scroll > 0.0;
-            me = Reading { path: text.path.to_vec(), time: text.time, count, w, tops: vec![ABOVE], ..me };
+            me = Reading { path: text.path.to_vec(), time: text.time, count, lengths, w, tops: vec![ABOVE], ..me };
             if moved {
                 me.measure(s, text, line, 0.0);
                 me.scroll = me.tops[line.min(me.tops.len() - 1)] + off;
@@ -200,7 +224,7 @@ impl Reader {
             let thing = Thing { role: Role::List, name: format!("Inside {}", text.name), keys: "Alt+Page Down".into(), ..Thing::default() };
             s.inside = s.hear(r, Some(act), number((act, text.name)), thing);
         }
-        let x = inner.x + LEFT;
+        let x = inner.x + LEFT + (inner.w - LEFT - RIGHT - w) / 2.0;
         // Where the keys are, a line runs around the inside.
         let line = if keys { 3.0 } else { 0.0 };
         s.p.clip(rect(inner.x + line, inner.y + line, inner.w - line * 2.0, inner.h - line * 2.0));
@@ -288,5 +312,18 @@ impl Files {
         let part = (y - read.grip - read.area.y) / (read.area.h - tall).max(1.0);
         read.scroll_to(part * (read.tall - read.area.h), true);
         self.window.redraw();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn another_line_is_noticed() {
+        let of = |lines: &[&str]| lengths(&lines.iter().map(|l| l.to_string()).collect::<Vec<_>>());
+        assert_ne!(of(&["You may change it.", "It is yours."]), of(&["It is read only, so nobody changes it by mistake.", "It is yours."]));
+        assert_ne!(of(&["ab", "c"]), of(&["a", "bc"]));
+        assert_ne!(of(&["", "a"]), of(&["a", ""]));
     }
 }

@@ -175,7 +175,7 @@ impl Scene<'_, '_> {
     /// Something that can be pressed.
     pub fn hear_button(&mut self, r: Rect, act: Act, name: String, on: bool) {
         let (role, on, name) = match act {
-            Act::Sort(..) | Act::Do(Do::Hidden(_)) | Act::For(_, Do::Kind(_) | Do::Time(_) | Do::Inside(_)) => (Role::Choice, Some(on), name),
+            Act::Sort(..) | Act::Tiles(..) | Act::Do(Do::Hidden(_)) | Act::For(_, Do::Kind(_) | Do::Time(_) | Do::Inside(_)) => (Role::Choice, Some(on), name),
             Act::Tab(_) => (Role::Tab, Some(on), name),
             _ if on => (Role::Button, None, format!("{name}, on")),
             _ => (Role::Button, None, name),
@@ -369,7 +369,7 @@ impl Scene<'_, '_> {
     pub fn photo(&self, id: speed_base::index::Id, size: f32) -> Option<Want> {
         let e = self.index.get(id);
         let is = self.photos && !e.is(FOLDER | ONLINE) && e.size > 0 && matches!(kinds::kind(&names::text(self.index.name(id))), Kind::Photo | Kind::Video | Kind::Pdf);
-        is.then(|| Want { path: page::path(self.index, id), time: e.time, size: if size * self.p.scale() <= 96.0 { 96 } else if size * self.p.scale() <= 256.0 { 256 } else { 1024 } })
+        is.then(|| Want { path: page::path(self.index, id), time: e.time, size: if size * self.p.scale() <= 96.0 { 96 } else if size * self.p.scale() <= 256.0 { 256 } else if size * self.p.scale() <= 1100.0 { 1024 } else { 2048 } })
     }
 }
 
@@ -464,6 +464,9 @@ impl Files {
         let split = two && w >= 680.0;
         let head = head(&mut s, &tabs, self.tab, w, split);
         self.header = head.tall;
+        if tabs[self.tab].panes[tabs[self.tab].active].page.rows.is_empty() {
+            self.big = None; // nothing is left to look at
+        }
         let pane_w = if split { (w - 28.0) / 2.0 } else { w };
         // What is said lies over the dial. Where there is no room for that, the page makes way.
         let wide_enough = Lay::wide(pane_w, h);
@@ -475,14 +478,17 @@ impl Files {
         let active = tab.active;
         let cover = if wide_enough { s.hands.strip } else { 0.0 };
         for (i, pane) in tab.panes.iter_mut().enumerate() {
-            if two && !split && i != active {
+            if self.big.is_some() || (two && !split && i != active) {
+                pane.dial = pane.dial.filter(|_| self.big.is_none());
                 continue;
             }
             let area = rect(if split { i as f32 * (pane_w + 28.0) } else { 0.0 }, 0.0, pane_w, view);
             s.room = area.within(rect(0.0, self.header, w, h));
             (s.index, s.photos) = owns[i].as_ref().map_or((&*index, true), |own| (&own.index, own.from == From::Net));
             s.p.clip(area);
-            draw_pane(&mut s, pane, i, area, self.header, cover, step, i != active && split, &self.pictures, &self.glance);
+            // Beside the place to type and the buttons, the page can begin at the very top.
+            let free = (head.tabs.is_empty() && !two).then(|| (head.field.right(), head.buttons.first().map_or(w, |b| b.0)));
+            draw_pane(&mut s, pane, i, area, (self.header, free), cover, step, i != active && split, &self.pictures, &self.glance);
             if s.target == Some(Act::Pane(i)) {
                 s.p.frame(s.room, 4.0, s.c.ink);
             }
@@ -500,6 +506,12 @@ impl Files {
                 pane.scroll += left * (1.0 - (-step.max(0.004) * 22.0).exp());
                 s.more = true;
             }
+        }
+        if self.big.is_some() {
+            let area = rect(0.0, 0.0, w, h - s.hands.strip);
+            s.room = area.within(rect(0.0, self.header, w, h));
+            (s.index, s.photos) = owns[active].as_ref().map_or((&*index, true), |own| (&own.index, own.from == From::Net));
+            crate::dial::big::draw(&mut s, &mut tab.panes[active], active, area, self.header, &self.pictures, &self.glance, step);
         }
         // The name of this window, for the taskbar and for switching between windows.
         let title = &tab.panes[active].page.title;
@@ -546,7 +558,7 @@ impl Files {
         self.tabs = tabs;
         self.pictures.want(wants);
         // A button that is gone cannot hold the keys.
-        if matches!(self.focus, Act::Do(_) | Act::For(..) | Act::Quiet | Act::To(..) | Act::Open(_) | Act::Day(..) | Act::Place(..) | Act::Stick(..) | Act::Look(_) | Act::EndFind) && !self.spots.iter().any(|s| s.1 == self.focus) {
+        if matches!(self.focus, Act::Do(_) | Act::For(..) | Act::Sift(..) | Act::Quiet | Act::To(..) | Act::Open(_) | Act::Day(..) | Act::Place(..) | Act::Stick(..) | Act::Look(_) | Act::EndFind | Act::Big(_) | Act::Next(..)) && !self.spots.iter().any(|s| s.1 == self.focus) {
             self.focus = Act::Field(self.at());
         }
         let typing = hands.naming.is_some() || matches!(self.focus, Act::Field(_));

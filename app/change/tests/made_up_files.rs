@@ -427,6 +427,32 @@ fn for_good_takes_only_what_was_said() {
     // No test may ever hand a real place to something that deletes: if the rules had a mistake, it would be gone.
 }
 
+#[test]
+fn read_only_and_back() {
+    let room = Room::new("read-only");
+    room.put("a.txt", "one");
+    room.put("b.txt", "two");
+    room.folder("c");
+    let locked = |way: &str| fs::metadata(room.file(way)).unwrap().permissions().readonly();
+    let (before, date) = (room.all(), date(&room, "a.txt"));
+    let mut history = History::default();
+    let job = Job::ReadOnly { what: vec![room.at("a.txt"), room.at("b.txt")], on: true };
+    let done = well(&job, false);
+    history.keep(&job, &done);
+    assert!(done.steps.len() == 2 && locked("a.txt") && locked("b.txt"));
+    assert!(fs::write(room.file("a.txt"), "by mistake").is_err());
+    // Those that are it already are left as they are, and a folder is none of our business.
+    assert!(well(&job, false).steps.is_empty());
+    assert_eq!(whys(&go(&Job::ReadOnly { what: vec![room.at("c")], on: true }, false)), [Why::NotAllowed]);
+    let back = history.undo();
+    kept(&mut history, back, false);
+    assert!(!locked("a.txt") && !locked("b.txt"));
+    let again = history.redo();
+    kept(&mut history, again, false);
+    assert!(locked("a.txt") && locked("b.txt"));
+    assert_eq!((room.all(), self::date(&room, "a.txt")), (before, date));
+}
+
 /// Does a job and keeps it, as the app does.
 fn kept(history: &mut History, job: Option<Job>, far: bool) -> Done {
     let job = job.expect("there is something to do");
@@ -636,6 +662,101 @@ fn how_fast() {
         time("undo that", Job::Undo { steps }, false);
         assert!(room.all() == before);
         fs::remove_dir(&there).unwrap(); // only works if nothing was left there
+    }
+}
+
+/// Many files picked one by one, some with the same name, one in use, and big ones among them.
+#[test]
+fn many_picked_ones_side_by_side() {
+    let room = Room::new("side");
+    (0..150).for_each(|i| room.put(&format!("a/{i}.txt"), &format!("a{i}")));
+    (0..20).for_each(|i| room.put(&format!("b/{i}.TXT"), &format!("b{i}")));
+    ["a/big one.bin", "a/big two.bin"].iter().for_each(|n| fs::write(room.file(n), vec![n.len() as u8; 34 << 20]).unwrap());
+    room.put("a/folder/inside.txt", "inside");
+    let mut what: Vec<Path> = (0..150).map(|i| room.at(&format!("a/{i}.txt"))).collect();
+    what.extend((0..20).map(|i| room.at(&format!("b/{i}.TXT"))));
+    what.insert(3, room.at("a/big one.bin"));
+    what.insert(90, room.at("a/folder"));
+    what.push(room.at("a/big two.bin"));
+    let before = room.all();
+    ["copies", "moved", "held"].iter().for_each(|n| room.folder(n));
+
+    let done = well(&Job::Copy { what: what.clone(), into: room.at("copies") }, false);
+    assert_eq!((done.steps.len(), done.numbered), (173, 20));
+    // In the order they were picked, whichever was ready first.
+    let made: Vec<Path> = done.steps.iter().map(|s| if let Step::Copied { to } = s { to.clone() } else { panic!("{s:?}") }).collect();
+    assert_eq!((made[0].clone(), made[3].clone(), made[91].clone()), (room.at("copies/0.txt"), room.at("copies/big one.bin"), room.at("copies/89.txt").clone()));
+    assert_eq!((room.text("copies/7.txt"), room.text("copies/7 (2).TXT"), room.text("copies/folder/inside.txt")), ("a7".into(), "b7".into(), "inside".into()));
+    let now = room.all();
+    assert!(before.iter().all(|(name, text)| now.get(name) == Some(text)));
+    assert_eq!(now.keys().filter(|n| n.starts_with("copies\\")).count(), 174);
+
+    // To another drive and back, and one that is in use stays whole.
+    let done = well(&Job::Move { what: what.clone(), into: room.at("moved") }, true);
+    assert_eq!(done.steps.len(), 173);
+    assert!(room.all().keys().filter(|n| n.starts_with("a\\") || n.starts_with("b\\")).count() == 0);
+    well(&Job::Undo { steps: done.steps }, true);
+    let held = fs::OpenOptions::new().read(true).write(true).share_mode(0).open(room.file("a/5.txt")).unwrap();
+    let done = go(&Job::Move { what, into: room.at("held") }, true);
+    assert_eq!((done.steps.len(), whys(&done)), (172, vec![Why::InUse]));
+    drop(held);
+    well(&Job::Undo { steps: done.steps }, true);
+    let after = room.all();
+    assert!(before.iter().all(|(name, text)| after.get(name) == Some(text)));
+    assert!(!after.keys().any(|n| n.starts_with("held\\") || n.starts_with("moved\\")));
+}
+
+/// Copying against what Windows has itself. Every way gets its turn three times, one after the other, and the middle one counts.
+/// Run by hand: cargo test --release -p speed-change -- --ignored --nocapture against_windows
+#[test]
+#[ignore = "takes a while"]
+fn against_windows() {
+    let room = Room::new("against");
+    (0..1500).for_each(|i| room.put(&format!("many/{}/{i}.txt", i / 100), &"x".repeat(4000)));
+    (0..200).for_each(|i| room.put(&format!("single/{i}.jpg"), &"x".repeat(300_000)));
+    fs::create_dir(room.file("big")).unwrap();
+    fs::write(room.file("big/one.bin"), (0..400_000_000u32).map(|i| (i >> 7) as u8).collect::<Vec<_>>()).unwrap();
+    let singles: Vec<Path> = (0..200).map(|i| room.at(&format!("single/{i}.jpg"))).collect();
+    let mut turn = 0;
+    for (what, from, picked) in [("1,500 small files in folders", "many", vec![room.at("many")]), ("200 photos picked one by one", "single", singles), ("one of 400 MB", "big/one.bin", vec![room.at("big/one.bin")])] {
+        let mut times = [const { Vec::new() }; 3];
+        for round in 0..3 {
+            // Each one goes first once, because what was just read is quick to read again.
+            for way in [0, 1, 2].map(|w| (w + round) % 3) {
+                let times = &mut times[way];
+                turn += 1;
+                let to = format!("to{turn}");
+                room.folder(&to);
+                let start = std::time::Instant::now();
+                match way {
+                    0 => drop(well(&Job::Copy { what: picked.clone(), into: room.at(&to) }, false)),
+                    1 => {
+                        // One after the other, the way the Windows explorer goes.
+                        let mut line = vec![(room.file(from), room.file(&to).join("copy"))];
+                        while let Some((from, to)) = line.pop() {
+                            if from.is_dir() {
+                                fs::create_dir(&to).unwrap();
+                                line.extend(fs::read_dir(&from).unwrap().map(|f| f.unwrap()).map(|f| (f.path(), to.join(f.file_name()))));
+                            } else {
+                                fs::copy(&from, &to).unwrap();
+                            }
+                        }
+                    }
+                    _ => {
+                        let mut robocopy = Command::new("robocopy");
+                        match from {
+                            "big/one.bin" => robocopy.arg(room.file("big")).arg(room.file(&to)).arg("one.bin"),
+                            _ => robocopy.arg(room.file(from)).arg(room.file(&to)).args(["/E", "/MT:8"]),
+                        };
+                        assert!(robocopy.args(["/NFL", "/NDL", "/NJH", "/NJS", "/NP"]).output().unwrap().status.code().unwrap() < 8);
+                    }
+                }
+                times.push(start.elapsed().as_millis());
+                fs::remove_dir_all(room.file(&to)).unwrap();
+            }
+        }
+        times.iter_mut().for_each(|t| t.sort());
+        println!("{what}: Speed Files {} ms, one after the other {} ms, robocopy {} ms   {times:?}", times[0][1], times[1][1], times[2][1]);
     }
 }
 

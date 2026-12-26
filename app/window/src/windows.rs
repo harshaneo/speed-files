@@ -245,6 +245,14 @@ macro_rules! call {
 #[path = "reader/windows.rs"]
 mod reader;
 
+#[path = "more/windows.rs"]
+mod more;
+pub use more::{extras_of, let_in_front};
+
+#[path = "facts/windows.rs"]
+mod facts;
+pub use facts::facts_of;
+
 /// A Windows object that we hold one share of.
 struct Shared(Object);
 
@@ -541,6 +549,8 @@ struct Target {
     target: Shared,
     brush: Shared,
     pictures: HashMap<u64, Shared>,
+    /// How much room they take.
+    bytes: usize,
 }
 
 /// The graphics card takes longer to start than everything else together. So the first pictures are made without it, and
@@ -641,7 +651,7 @@ fn make_target(factory: &Shared, window: Handle, size: [u32; 2], kind: i32) -> O
         let result = call!(factory.0, 14, (*const TargetSettings, *const WindowSettings, *mut Object) -> i32, &settings, &window, &mut target);
         let target = Shared::take(result, target)?;
         let result = call!(target.0, 8, (*const [f32; 4], *const c_void, *mut Object) -> i32, &colour(0), null(), &mut brush);
-        Some(Target { brush: Shared::take(result, brush)?, target, pictures: HashMap::new() })
+        Some(Target { brush: Shared::take(result, brush)?, target, pictures: HashMap::new(), bytes: 0 })
     }
 }
 
@@ -1048,8 +1058,9 @@ impl Paint<'_> {
     pub fn picture(&mut self, picture: &Picture, to: Rect) {
         let to = self.dots(to);
         let Some(target) = &mut self.drawer.target else { return };
-        if target.pictures.len() > 600 {
+        if target.pictures.len() > 600 || target.bytes > 256 << 20 {
             target.pictures.clear();
+            target.bytes = 0;
         }
         let object = target.target.0;
         let bitmap = match target.pictures.get(&picture.id) {
@@ -1060,6 +1071,7 @@ impl Paint<'_> {
                 // SAFETY: the dots are width * 4 bytes for every row, checked when the picture was made.
                 let result = unsafe { call!(object, 4, ([u32; 2], *const u8, u32, *const c_void, *mut Object) -> i32, [picture.width, picture.height], picture.dots.as_ptr(), picture.width * 4, (&raw const settings).cast(), &mut bitmap) };
                 let Some(bitmap) = Shared::take(result, bitmap) else { return };
+                target.bytes += picture.dots.len();
                 target.pictures.entry(picture.id).or_insert(bitmap).0
             }
         };
@@ -2116,17 +2128,28 @@ unsafe extern "system" fn target_drop(target: *mut Catcher, data: Object, keys: 
 
 /// Opens a file in the app that belongs to it, as a double click in Windows does. `then` hears whether it worked.
 pub fn run_file(path: &[u16], then: impl FnOnce(bool) + Send + 'static) {
+    run(path, None, then);
+}
+
+/// The same as an administrator. Windows asks the person first, and if they say no, nothing happens.
+pub fn run_as_admin(path: &[u16], then: impl FnOnce(bool) + Send + 'static) {
+    run(path, Some(ended("runas")), then);
+}
+
+fn run(path: &[u16], how: Option<Vec<u16>>, then: impl FnOnce(bool) + Send + 'static) {
     let file: Vec<u16> = path.iter().copied().chain([0]).collect();
     let end = path.iter().rposition(|&c| c == 92).unwrap_or(0);
     let folder: Vec<u16> = path[..end].iter().copied().chain([92, 0]).collect();
     // On a thread of its own, because some apps take long to start.
     std::thread::spawn(move || {
-        // SAFETY: both texts end in 0 and live through the call.
-        let result = unsafe {
+        const SAID_NO: i32 = 1223;
+        // SAFETY: all texts end in 0 and live through the call.
+        let (result, error) = unsafe {
             CoInitializeEx(null_mut(), 6);
-            ShellExecuteW(null_mut(), null(), file.as_ptr(), null(), folder.as_ptr(), 1)
+            let result = ShellExecuteW(null_mut(), how.as_ref().map_or(null(), |h| h.as_ptr()), file.as_ptr(), null(), folder.as_ptr(), 1);
+            (result, std::io::Error::last_os_error().raw_os_error())
         };
-        then(result > 32);
+        then(result > 32 || (how.is_some() && error == Some(SAID_NO)));
     });
 }
 
@@ -2168,8 +2191,32 @@ pub struct Want {
 struct Wanted {
     todo: Vec<Want>,
     doing: Vec<Want>,
-    /// None: there is no picture of it.
-    done: HashMap<Want, Option<Arc<Picture>>>,
+    /// None: there is no picture of it. The number is when it was last asked for.
+    done: HashMap<Want, (Option<Arc<Picture>>, u64)>,
+    asked: u64,
+}
+
+/// So many bytes of pictures are kept, and so many pictures. After that, those that nobody looked at for longest go.
+const KEPT: (usize, usize) = (256 << 20, 1500);
+
+impl Wanted {
+    fn tidy(&mut self) {
+        let bytes = |p: &Option<Arc<Picture>>| p.as_ref().map_or(0, |p| p.dots.len());
+        let mut all: usize = self.done.values().map(|d| bytes(&d.0)).sum();
+        if all <= KEPT.0 && self.done.len() <= KEPT.1 {
+            return;
+        }
+        let mut old: Vec<(u64, Want)> = self.done.iter().map(|(want, d)| (d.1, want.clone())).collect();
+        old.sort_unstable_by_key(|o| o.0);
+        for (_, want) in old {
+            if all <= KEPT.0 / 4 * 3 && self.done.len() <= KEPT.1 / 4 * 3 {
+                break;
+            }
+            if let Some((picture, _)) = self.done.remove(&want) {
+                all -= bytes(&picture);
+            }
+        }
+    }
 }
 
 /// Fetches small pictures of photos in the background.
@@ -2198,7 +2245,9 @@ impl Pictures {
                     let picture = fetch(&want).map(Arc::new);
                     let mut now = wanted.lock().unwrap();
                     now.doing.retain(|w| *w != want);
-                    now.done.insert(want, picture);
+                    let asked = now.asked;
+                    now.done.insert(want, (picture, asked));
+                    now.tidy();
                     drop(now);
                     bell.ring();
                 }
@@ -2209,15 +2258,17 @@ impl Pictures {
 
     /// The picture, if it is there already. Some(None) if there is none to be had.
     pub fn get(&self, want: &Want) -> Option<Option<Arc<Picture>>> {
-        self.0.0.lock().unwrap().done.get(want).cloned()
+        let now = &mut *self.0.0.lock().unwrap();
+        now.asked += 1;
+        now.done.get_mut(want).map(|(picture, last)| {
+            *last = now.asked;
+            picture.clone()
+        })
     }
 
     /// What is on the screen now and still has no picture, first one first. Older wishes are dropped.
     pub fn want(&self, mut wants: Vec<Want>) {
         let mut now = self.0.0.lock().unwrap();
-        if now.done.len() > 500 {
-            now.done.clear();
-        }
         wants.retain(|w| !now.done.contains_key(w) && !now.doing.contains(w));
         wants.reverse();
         now.todo = wants;

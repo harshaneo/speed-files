@@ -3,13 +3,14 @@
 
 use crate::elsewhere::{From, in_zip, is_far, is_phone, is_zip};
 use crate::field::Field;
-use crate::page::{Body, HOW_FAR, Place, SINCE, SOUGHT, Since, Sought, WHERE};
+use crate::page::{Body, HOW_FAR, Place, SINCE, SIZES, SOUGHT, Since, Sought, WHERE};
 use crate::say;
 use crate::{Act, Files, Look, Pane, dial, page};
 use speed_base::index::{FOLDER, Id, Index, TOP};
 use speed_base::shelf::Shelf;
+use crate::more::More;
 use speed_change::{Done, History, Job, NameTrouble, Path, Progress, Rules, Step, Taken, Trouble, Why, ending_at, is_in, join, name_of, parent, run, take_out_drive, tops, trouble_with_name};
-use speed_window::{Event, Fate, Held, Load, Rect, Words, copy_files, copy_text, forget_files, has_files, key, open_with, paste_files, wide};
+use speed_window::{Event, Fate, Held, Load, Rect, Words, copy_files, copy_text, forget_files, has_files, key, open_with, run_as_admin, paste_files, wide};
 use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex};
@@ -19,6 +20,8 @@ use std::time::Instant;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Do {
     Open,
+    /// As big as the window.
+    Big,
     InTab,
     Move,
     Copy,
@@ -27,6 +30,15 @@ pub enum Do {
     Delete,
     /// Lets the person choose the app.
     OpenWith,
+    /// Runs a program as an administrator.
+    Admin,
+    /// All there is to know about it, or what is in it again.
+    Details,
+    ReadOnly(bool),
+    /// What other apps and Windows can do with it, one of those, and the wait for them.
+    Others,
+    Other(usize),
+    Wait,
     NewFolder,
     NewFile,
     /// The address of a thing, for another app.
@@ -53,6 +65,7 @@ pub enum Do {
     TakeOut,
     Kind(Option<Sought>),
     Time(Option<Since>),
+    Size(u64),
     Inside(bool),
     Here(bool),
     /// The biggest files in it, however deep.
@@ -154,16 +167,17 @@ pub struct Hands {
     pub stick: crate::stick::Stick,
     pub flight: Option<Flight>,
     pub menu: Option<Menu>,
+    more: More,
     pub naming: Option<Naming>,
     pub busy: Option<Busy>,
     line: VecDeque<Next>,
     results: Arc<Mutex<Vec<(Job, Done)>>>,
-    history: History,
+    pub history: History,
     /// What is said now is about the last thing done, so it can be undone, or done again, right there.
     offer: Option<Do>,
     /// What got a number just now, and could have the name it wanted.
     taken: Vec<Taken>,
-    ask: Option<Ask>,
+    pub ask: Option<Ask>,
     /// What just arrived. Its line lights up for a moment.
     pub fresh: HashSet<Path>,
     pub fresh_since: Option<Instant>,
@@ -290,14 +304,21 @@ fn doing(job: &Job) -> String {
         Job::DeleteForGood { what } => format!("Deleting {}", called(what)),
         Job::Rename { .. } => "Changing the name".into(),
         Job::NewFolder { .. } => "Making a folder".into(),
+        Job::ReadOnly { .. } => "Changing it".into(),
         Job::Undo { .. } => "Putting it back".into(),
         Job::Redo { .. } => "Doing it again".into(),
     }
 }
 
+/// What can be run as an administrator.
+fn is_program(name: &[u16]) -> bool {
+    let name = text(name).to_lowercase();
+    [".exe", ".bat", ".cmd", ".com", ".msc", ".lnk"].iter().any(|end| name.ends_with(end))
+}
+
 /// What came of it, in words. Empty if the page itself shows it well enough.
 fn outcome(job: &Job, done: &Done) -> String {
-    let news: Vec<&Path> = done.steps.iter().map(|s| match s { Step::Moved { to, .. } | Step::Copied { to } => to, Step::Binned { from, .. } => from, Step::Made { at } | Step::Removed { at } => at }).collect();
+    let news: Vec<&Path> = done.steps.iter().map(|s| match s { Step::Moved { to, .. } | Step::Copied { to } => to, Step::Binned { from, .. } => from, Step::Made { at } | Step::Removed { at } | Step::ReadOnly { at, .. } => at }).collect();
     let (n, are) = (news.len(), if news.len() == 1 { "is" } else { "are" });
     let names = match news[..] {
         [one] => text(name_of(one)),
@@ -321,6 +342,8 @@ fn outcome(job: &Job, done: &Done) -> String {
         Job::Unpack { into, .. } | Job::Fetch { into, .. } if n > 0 => words.push(format!("{names} {are} now in {}.", place_name(into))),
         Job::Send { .. } if done.count > 0 => words.push(format!("{} copied to the phone. What is here stays here.", say::many(done.count, "thing"))),
         Job::Rename { what, .. } if n > 0 => words.push(format!("{} is now called {names}.", text(name_of(what)))),
+        Job::ReadOnly { on: true, .. } if n > 0 => words.push(format!("{names} {are} read only now, so nobody changes {} by mistake.", if n == 1 { "it" } else { "them" })),
+        Job::ReadOnly { .. } if n > 0 => words.push(format!("{names} can be changed again.")),
         Job::Undo { .. } if done.count > 0 => words.push("Back as it was.".into()),
         Job::Redo { .. } if done.count > 0 => words.push("Done again.".into()),
         _ => {}
@@ -370,7 +393,7 @@ fn touched(job: &Job, done: &Done) -> Vec<Path> {
     for step in steps {
         match step {
             Step::Moved { from, to } => [from, to].into_iter().for_each(|p| add(p)),
-            Step::Copied { to: at } | Step::Binned { from: at, .. } | Step::Made { at } | Step::Removed { at } => add(at),
+            Step::Copied { to: at } | Step::Binned { from: at, .. } | Step::Made { at } | Step::Removed { at } | Step::ReadOnly { at, .. } => add(at),
         }
     }
     done.troubles.iter().for_each(|t| add(&t.path));
@@ -473,7 +496,7 @@ impl Files {
     }
 
     /// What is in the hand, whatever it is.
-    fn in_hand(&self) -> Vec<Path> {
+    pub fn in_hand(&self) -> Vec<Path> {
         self.in_hand_of(&self.shelf.index.read().unwrap(), self.at())
     }
 
@@ -635,6 +658,7 @@ impl Files {
             if folder {
                 add("Open in a tab", "Ctrl Enter", Do::InTab);
             }
+            add("Show it big", "Space", Do::Big);
         }
         if zip {
             add("Unpack", "", Do::Unpack);
@@ -644,6 +668,10 @@ impl Files {
         }
         if one.is_some() && !folder && may {
             add("Open with", "", Do::OpenWith);
+        }
+        let ours = matches!(from, None | Some(From::Net));
+        if one.is_some_and(|p| !folder && ours && is_program(name_of(p))) {
+            add("Run as administrator", "", Do::Admin);
         }
         let to = self.other_folder_of(i).map(|f| format!(" to {}", place_name(&f))).unwrap_or_default();
         if may {
@@ -675,6 +703,16 @@ impl Files {
         if on_row && one.is_some() && (pane.page.spread || pane.page.rows.get(pane.held).is_some_and(|r| r.recent)) {
             add("Show its folder", "", Do::Show);
         }
+        if let Some(one) = one.filter(|_| ours && on_row) {
+            add("Details", "", Do::Details);
+            // Whether it is read only is known once its details are.
+            if self.details && !folder && may && let Some(locked) = self.glance.locked(one) {
+                add(if locked { "Let it be changed" } else { "Make it read only" }, "", Do::ReadOnly(!locked));
+            }
+        }
+        if ours && what.iter().all(|p| parent(p).is_some()) {
+            add("Other apps", "", Do::Others);
+        }
         if on_row && pane.can_pick(pane.held) {
             add(if pane.picking { "Stop picking" } else { "Pick more" }, "", Do::PickMore);
         }
@@ -696,7 +734,9 @@ impl Files {
             0 => SOUGHT.iter().filter(|s| (finding && !filter.inside) || s.0 != Some(Sought::Folder)).map(|s| line(s.1, filter.kind == s.0, Do::Kind(s.0))).collect(),
             1 => SINCE.iter().map(|s| line(s.1, filter.time == s.0, Do::Time(s.0))).collect(),
             2 => WHERE.iter().map(|s| line(s.1, filter.inside == s.0, Do::Inside(s.0))).collect(),
-            _ => HOW_FAR.iter().map(|s| line(s.1, filter.here == s.0, Do::Here(s.0))).collect(),
+            3 => HOW_FAR.iter().map(|s| line(s.1, filter.here == s.0, Do::Here(s.0))).collect(),
+            4 => SIZES.iter().map(|s| line(s.1, filter.size == s.0, Do::Size(s.0))).collect(),
+            _ => vec![line("New folder", false, Do::NewFolder), line("New file", false, Do::NewFile)],
         };
         self.open_list(items, at);
     }
@@ -831,7 +871,52 @@ impl Files {
         if let Some(menu) = self.hands.menu.take()
             && let Some(item) = menu.items.get(i)
         {
-            self.do_to(item.2, menu.what);
+            match item.2 {
+                Do::Others => self.open_others(menu.what, menu.at),
+                Do::Wait => self.hands.menu = Some(menu),
+                Do::Other(n) if self.hands.more.found().is_some_and(|all| all.get(n).is_some_and(|e| e.opens)) => {
+                    self.hands.menu = Some(menu);
+                    self.show_others(Some(n));
+                }
+                act => self.do_to(act, menu.what),
+            }
+        }
+    }
+
+    // ---------- What other apps can do ----------
+
+    pub fn open_others(&mut self, what: Vec<Path>, at: (f32, f32)) {
+        if what.is_empty() {
+            return;
+        }
+        if !self.hands.more.ask(&what, self.window.bell()) {
+            return self.tell("Windows cannot be asked about so many at once. Pick fewer.");
+        }
+        self.hands.menu = Some(Menu { what, items: vec![("One moment".into(), "", Do::Wait)], at, on: None, since: Instant::now() });
+        self.window.redraw();
+    }
+
+    /// The helper has answered.
+    pub fn others_heard(&mut self) {
+        if self.hands.more.found().is_some() && self.hands.menu.as_ref().is_some_and(|m| m.items[0].2 == Do::Wait) {
+            self.show_others(None);
+        }
+    }
+
+    fn show_others(&mut self, inside: Option<usize>) {
+        let (Some(all), Some(menu)) = (self.hands.more.found(), &mut self.hands.menu) else { return };
+        menu.items = all.iter().enumerate().filter(|(_, e)| e.inside == inside).map(|(n, e)| (e.text.clone(), if e.opens { "more" } else { "" }, Do::Other(n))).collect();
+        if menu.items.is_empty() {
+            menu.items.push(("Nothing more for this one".into(), "", Do::Wait));
+        }
+        (menu.on, menu.since) = (self.by_keys.then_some(0), Instant::now());
+        self.window.redraw();
+    }
+
+    /// The menu was closed without choosing anything, so the helper is not needed any more.
+    pub fn others_left(&mut self) {
+        if self.hands.more.is_asking() && !self.hands.menu.as_ref().is_some_and(|m| matches!(m.items[0].2, Do::Wait | Do::Other(_))) {
+            self.hands.more.leave();
         }
     }
 
@@ -844,6 +929,10 @@ impl Files {
 
     fn do_to(&mut self, act: Do, what: Vec<Path>) {
         match act {
+            Do::Big => {
+                let at = self.at();
+                self.act(Act::Big(at), Held::default());
+            }
             Do::Open | Do::InTab => {
                 if let Some(path) = what.into_iter().next() {
                     self.open_path(path, act == Do::InTab);
@@ -894,6 +983,37 @@ impl Files {
                     });
                 }
             }
+            Do::Admin => {
+                if let Some(path) = what.first() {
+                    let (heard, bell, name) = (self.heard.clone(), self.window.bell(), text(name_of(path)));
+                    run_as_admin(path, move |worked| {
+                        if !worked {
+                            *heard.lock().unwrap() = Some(format!("Windows could not run {name} as an administrator."));
+                            bell.ring();
+                        }
+                    });
+                }
+            }
+            Do::Details => {
+                let (at, framed) = (self.at(), self.big.is_some() || self.me().read.is_framed());
+                self.details = !self.details || !framed;
+                self.glance.forget();
+                // In a small window there is no frame, so they get the whole window.
+                if !framed {
+                    self.act(Act::Big(at), Held::default());
+                }
+            }
+            Do::ReadOnly(on) => {
+                if !what.is_empty() {
+                    self.order(Job::ReadOnly { what, on });
+                }
+            }
+            Do::Other(n) => {
+                if !self.hands.more.choose(n) {
+                    self.tell("That did not work. Try it once more.");
+                }
+            }
+            Do::Others | Do::Wait => {}
             Do::NewFolder | Do::NewFile => match self.pane().made_in() {
                 Some(into) if act == Do::NewFile => self.order(Job::NewFile { into, name: wide("New file.txt") }),
                 Some(into) => self.order(Job::NewFolder { into, name: wide("New folder") }),
@@ -988,8 +1108,13 @@ impl Files {
                 self.me().filter.time = time;
                 self.sifted();
             }
+            Do::Size(size) => {
+                self.me().filter.size = size;
+                self.sifted();
+            }
             Do::Inside(inside) => {
-                self.me().filter.inside = inside;
+                let filter = &mut self.me().filter;
+                (filter.inside, filter.size) = (inside, if inside { 0 } else { filter.size });
                 self.sifted();
             }
             Do::Here(here) => {
@@ -1039,8 +1164,8 @@ impl Files {
         matches!(self.pane().page.from(), Some(From::Zip | From::Phone))
     }
 
-    fn keep_wishes(&self) {
-        crate::kept::Wishes { hidden: self.view.hidden, pins: self.view.pins.clone() }.keep();
+    pub fn keep_wishes(&self) {
+        crate::kept::Wishes { hidden: self.view.hidden, pins: self.view.pins.clone(), tiles: self.view.tiles.clone() }.keep();
     }
 
     fn take_out(&mut self, letter: char) {
@@ -1202,7 +1327,7 @@ impl Files {
             }
             // And so do the folders on This PC.
             let mut any = false;
-            for pin in self.view.pins.iter_mut().filter(|p| is_in(p, from)) {
+            for pin in self.view.pins.iter_mut().chain(self.view.tiles.iter_mut().map(|t| &mut t.0)).filter(|p| is_in(p, from)) {
                 *pin = [&to[..], &pin[from.len()..]].concat();
                 any = true;
             }
@@ -1221,12 +1346,13 @@ impl Files {
             let words = format!("{} still here: {why}. Deleted for good, nothing can bring {} back.", if what.len() == 1 { format!("{} is", called(&what)) } else { format!("{} are", called(&what)) }, if what.len() == 1 { "it" } else { "them" });
             self.hands.ask = Some(Ask::ForGood(what, words));
         }
-        let arrived: Vec<Path> = done.steps.iter().filter_map(|s| match s { Step::Moved { to: at, .. } | Step::Copied { to: at } | Step::Made { at } => Some(at.clone()), Step::Binned { .. } | Step::Removed { .. } => None }).collect();
+        let arrived: Vec<Path> = done.steps.iter().filter_map(|s| match s { Step::Moved { to: at, .. } | Step::Copied { to: at } | Step::Made { at } => Some(at.clone()), Step::Binned { .. } | Step::Removed { .. } | Step::ReadOnly { .. } => None }).collect();
         if let Some(first) = arrived.first() {
             self.hands.wish = Some((first.clone(), matches!(job, Job::NewFolder { .. } | Job::NewFile { .. }) && self.hands.naming.is_none()));
             self.hands.fresh = arrived.into_iter().collect();
             self.hands.fresh_since = Some(Instant::now());
         }
+        self.glance.forget();
         self.said = outcome(job, &done);
         self.hands.taken.clone_from(&done.taken);
         // Undone can be done again, and the other way round. What did not work can be tried once more.
@@ -1255,7 +1381,7 @@ impl Files {
             let Some(row) = pane.page.rows.iter().position(|r| r.id == id && r.extra.is_none()) else { continue };
             found = Some(folder);
             // The page was measured before this row was on it.
-            pane.tall = pane.tall.max(pane.row_top(row) + dial::GAP + dial::PAD);
+            pane.tall = pane.tall.max(pane.row_top(row) + pane.gap + dial::PAD);
             (pane.held, pane.touched, pane.show) = (row, true, true);
             if i == at && (name_it || self.by_keys) {
                 self.focus = Act::Row(at, row);
