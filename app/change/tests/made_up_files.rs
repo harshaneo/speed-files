@@ -284,6 +284,25 @@ fn stopping_half_way_leaves_nothing_behind() {
 }
 
 #[test]
+fn a_place_that_goes_away_half_way() {
+    // The way to the new place is a link, so it can be taken away like a drive that is pulled out.
+    let room = Room::new("away");
+    let big: Vec<u8> = (0..40_000_000u32).map(|n| (n >> 5) as u8).collect();
+    room.folder("from");
+    for i in 0..6 {
+        fs::write(room.file(&format!("from/{i}.bin")), &big).unwrap();
+    }
+    room.folder("real");
+    let made = Command::new("cmd").args(["/c", "mklink", "/J"]).arg(room.file("to")).arg(room.file("real")).output().unwrap();
+    assert!(made.status.success());
+    let before = |room: &Room| room.all().into_iter().filter(|(name, _)| name.starts_with("from")).collect::<Vec<_>>();
+    let all = before(&room);
+    let done = meanwhile(&Job::Move { what: vec![room.at("from")], into: room.at("to") }, &Progress::default(), 50_000_000, || fs::remove_dir(room.file("to")).unwrap());
+    assert_eq!((whys(&done), done.steps.len()), (vec![Why::NoPlace], 0));
+    assert!(before(&room) == all, "something was lost");
+}
+
+#[test]
 fn something_new_in_the_old_folder_is_not_lost() {
     // Someone saves a file into a folder and changes another while it is on its way to another drive.
     let room = Room::new("new");

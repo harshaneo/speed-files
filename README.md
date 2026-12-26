@@ -32,13 +32,19 @@ Windows may warn you that the app comes from an unknown publisher, because it is
 
 There is no search box to look for. Start typing, and names from all your drives show up. It can also look for words inside text files and documents.
 
-![Typing the word plan shows four things that were found, with the best match first](pictures/find.png)
+![Typing the word light shows seven things that were found, with the best match first](pictures/find.png)
 
 ### Look before you open
 
 Photos, text, documents, slides and folders show in the frame on the right. You can scroll in it, and it remembers where you stopped.
 
 ![A folder with photos, and one of them in the preview](pictures/photos.png)
+
+### Your drives, and the room that is left
+
+A gauge at the bottom left shows how much is free: on one drive, or on all of them together.
+
+![The first page with four drives and the free space of each. A gauge shows that 3.4 of 7.1 TB is free.](pictures/drives.png)
 
 ### Two folders side by side
 
@@ -106,6 +112,8 @@ The crash file says where in the code it broke. It does not hold the names of yo
 - screens bigger than 1280 × 1024
 - graphics cards other than one from AMD
 - phones on a cable, and taking out a USB drive
+- a very fast screen, such as 144 Hz
+- running next to a real game
 - the screen reader, by ear
 
 If you try one of these, we would love to hear how it went.

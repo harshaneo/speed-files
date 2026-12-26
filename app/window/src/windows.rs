@@ -554,6 +554,8 @@ struct Drawer {
     window: Handle,
     target: Option<Target>,
     card: Card,
+    /// How many pictures in a row went wrong.
+    failed: u32,
     /// Shapes in dots of the screen, by their text, scale and whether their corners are put on whole dots.
     shapes: HashMap<(usize, u32, u32, bool), Option<Shared>>,
 }
@@ -652,9 +654,12 @@ fn start_card(window: Handle, letters: &Letters) -> Option<Drawn> {
     Some(Drawn { factory, target })
 }
 
+/// So often in a row the graphics card may fail before we do without it.
+const TRIES: u32 = 3;
+
 impl Drawer {
     fn new(window: Handle) -> Option<Drawer> {
-        Some(Drawer { factory: drawing_factory()?, writer: Writer::new()?, window, target: None, card: Card::Later, shapes: HashMap::new() })
+        Some(Drawer { factory: drawing_factory()?, writer: Writer::new()?, window, target: None, card: Card::Later, failed: 0, shapes: HashMap::new() })
     }
 
     /// Gets the graphics card ready while the window is already in use.
@@ -705,7 +710,8 @@ impl Drawer {
         let size = size_of_window(self.window);
         if self.target.is_none() {
             // Something went wrong while the card was still starting: then it is taken as soon as it is there.
-            let first = if matches!(self.card, Card::Drawing) { 0 } else { 1 };
+            // A card that keeps failing is left alone.
+            let first = if matches!(self.card, Card::Drawing) && self.failed < TRIES { 0 } else { 1 };
             self.target = make_target(&self.factory, self.window, size, first).or_else(|| make_target(&self.factory, self.window, size, 1 - first));
         }
         let Some(target) = &self.target else { return false };
@@ -726,9 +732,12 @@ impl Drawer {
         let result = unsafe { call!(object, 49, (*mut u64, *mut u64) -> i32, null_mut(), null_mut()) };
         if result < 0 {
             // The graphics card was reset or the screen changed: everything on it has to be made again.
+            // Drawn again right away, or the window would stay as it is. But not for ever.
             self.target = None;
-            return result as u32 == 0x8899_000C;
+            self.failed += 1;
+            return self.failed <= 2 * TRIES;
         }
+        self.failed = 0;
         more
     }
 

@@ -215,7 +215,7 @@ impl Pane {
         let now = |row: &Row| if row.extra.is_some() { None } else if own.is_some() { Some(row.id) } else { index.now(row.id) };
         let mut anchor = self.anchor.filter(|_| known).and_then(|n| now(self.page.rows.get(n)?));
         // The hand stays on its thing, wherever that is now. Until the person chose one, it stays on the first.
-        let keep = self.wish.clone().or_else(|| self.held_path(index).filter(|_| known && self.touched)).or_else(|| self.card.path.clone().filter(|_| self.touched));
+        let keep = self.wish.clone().or_else(|| if known && self.touched { self.held_path(index) } else { None }).or_else(|| self.card.path.clone().filter(|_| self.touched));
         let mut before = HashMap::new();
         if settle && known {
             for (n, row) in self.page.rows.iter().enumerate() {
@@ -270,6 +270,7 @@ impl Pane {
         self.held = self.held.min(rows.len().saturating_sub(1));
     }
 
+    /// Only for a page whose numbers still count.
     fn held_path(&self, index: &Index) -> Option<Vec<u16>> {
         if self.page.rows.get(self.held)?.id == TOP && self.page.extra(self.held).is_none() {
             return None;
@@ -1671,6 +1672,48 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A big folder that keeps changing: the list is tidied again and again, and every thing in it gets a new number.
+    #[test]
+    fn a_page_outlives_its_numbers() {
+        struct Room(std::path::PathBuf);
+        impl Drop for Room {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let room = Room(std::env::temp_dir().join(format!("speed-files-test-numbers-{}", std::process::id())));
+        std::fs::create_dir(&room.0).unwrap();
+        let put = |n: usize| std::fs::write(room.0.join(format!("{n}.txt")), "made up").unwrap();
+        (0..1200).for_each(put);
+        let at = wide(room.0.to_str().unwrap());
+        let shelf = Shelf::open(Some(vec![room.0.to_str().unwrap().into()]), None, || {});
+        let since = Instant::now();
+        while shelf.is_counting() {
+            assert!(since.elapsed().as_secs() < 60, "never done");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let view = View { hidden: false, pins: Vec::new(), elsewhere: elsewhere::Elsewhere::new(|| {}), inside: inside::Inside::new(|| {}) };
+        let mut pane = Pane::new(Place::At(at.clone()));
+        shelf.look_at(vec![at.clone()]);
+        pane.refresh(&shelf, &shelf.index.read().unwrap(), &view, false);
+        let (mut times, mut n) = (0, 1200);
+        while times < 3 {
+            assert!(since.elapsed().as_secs() < 60, "never tidied");
+            {
+                let index = shelf.index.read().unwrap();
+                times += (pane.page.age != shelf.age()) as usize;
+                pane.refresh(&shelf, &index, &view, true);
+                // In the hand is always the thing with the highest number, which is the first to be past the end.
+                let rows = &pane.page.rows;
+                (pane.held, pane.touched) = ((0..rows.len()).max_by_key(|&r| rows[r].id).unwrap(), true);
+                assert!(rows.len() >= 1200 && pane.held_path(&index).unwrap().starts_with(&at));
+            }
+            put(n);
+            n += 1;
+            shelf.look_now(std::slice::from_ref(&at));
+        }
+    }
 
     #[test]
     fn back_leads_somewhere() {

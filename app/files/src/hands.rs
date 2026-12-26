@@ -383,6 +383,7 @@ impl Pane {
         self.page.rows.get(row).is_some_and(|r| r.drive.is_none() && r.extra.is_none() && (self.page.body == Body::List || r.recent))
     }
 
+    /// Only while the page is of the same age as the list, or its numbers mean something else.
     pub fn row_path(&self, index: &Index, row: usize) -> Option<Path> {
         let row = self.page.rows.get(row).filter(|r| r.extra.is_none())?;
         Some(page::path(self.page.index(index), row.id))
@@ -1241,7 +1242,11 @@ impl Files {
         let ordered: Vec<Path> = {
             let index = self.shelf.index.read().unwrap();
             let pane = self.pane();
-            (0..pane.page.rows.len()).filter_map(|n| pane.row_path(&index, n)).filter(|p| what.contains(p)).collect()
+            if pane.page.own.is_some() || pane.page.age == self.shelf.age() {
+                (0..pane.page.rows.len()).filter_map(|n| pane.row_path(&index, n)).filter(|p| what.contains(p)).collect()
+            } else {
+                what // the page is about to be worked out again, so its numbers no longer count
+            }
         };
         let Some(first) = ordered.first().cloned() else { return };
         self.hands.wish = Some((first.clone(), false)); // brings it into view

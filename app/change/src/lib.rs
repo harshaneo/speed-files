@@ -676,7 +676,9 @@ fn carry_over(path: &Path, things: &[Thing], into: &Path, moving: bool, progress
             if ours {
                 let _ = remove_tree(&half);
             }
-            return Err(why);
+            // A drive that was pulled out. Nobody should think that it is the original that is gone.
+            let gone = why != Why::Stopped && !fs::metadata(file(into)).is_ok_and(|m| m.is_dir());
+            return Err(if gone { Why::NoPlace } else { why });
         }
     };
     // A second copy next to the first is meant to have a number.
