@@ -228,7 +228,7 @@ pub fn draw(s: &mut Scene, pane: &Pane, i: usize, x: f32, y: f32, big: bool) {
             s.p.fill(rect(middle.0 - out, middle.1 - r, out * 2.0, r * 2.0), colour);
         }
     };
-    let (ink, ground) = (s.c.ink, s.c.dial);
+    let (ink, ground) = (s.c.word, s.c.dial);
     if s.c.edges {
         base(s, 0.0, ink);
         base(s, 3.0, ground);
@@ -275,6 +275,11 @@ pub fn draw(s: &mut Scene, pane: &Pane, i: usize, x: f32, y: f32, big: bool) {
     }
     // Pressed, it sinks a little.
     let knob = if mine && s.hands.stick.held && s.hands.stick.press { knob - 2.0 } else { knob };
+    if s.stands() {
+        // It stands up as well, less when it is pressed.
+        let up = if mine && s.hands.stick.held && s.hands.stick.press { 1.0 } else if big { 5.0 } else { 3.0 };
+        s.p.disc(at.0, at.1 + up, knob, s.c.on);
+    }
     s.p.disc(at.0, at.1, knob, colour);
     s.p.disc(at.0, at.1, knob * 0.34, ground);
 }

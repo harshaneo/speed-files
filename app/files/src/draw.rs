@@ -1,8 +1,9 @@
 //! Draws the window: the bar at the top, what is said at the bottom, the menu, and what is dragged.
 //! The big dial and everything on it is in `dial.rs`.
 //!
-//! Blue is only for what is in your hand. Words, icons and marks are ink, and photos are themselves.
+//! One colour is only for what is in your hand (blue in the light look). Words, icons and marks are ink, and photos are themselves.
 
+use crate::Look;
 use crate::dial::{Lay, draw_pane};
 use crate::elsewhere::From;
 use crate::field::Field;
@@ -33,26 +34,53 @@ pub const NEW: f32 = 2.2;
 pub const PLAIN: Font = Font { size: 17.0, spacing: 0.0, line: 1.3 };
 pub const SMALL: Font = Font { size: 15.0, spacing: 0.0, line: 1.3 };
 
+/// Buttons that stand up: a round face of one solid colour, the words on it, and its side in another solid colour.
+#[derive(Clone, Copy)]
+pub struct Keys {
+    face: Colour,
+    word: Colour,
+    side: Colour,
+    /// The same with the mouse on it, or while it is on.
+    on: Colour,
+    on_word: Colour,
+    on_side: Colour,
+}
+
 #[derive(Clone, Copy)]
 pub struct Colours {
     pub ground: Colour,
     pub ink: Colour,
     pub dial: Colour,
+    /// The words and signs on the dial, and what lies behind marked words.
+    pub word: Colour,
+    pub mark: Colour,
     /// What is in your hand, and the words on it.
     pub hand: Colour,
     pub on: Colour,
+    /// Only one look has buttons that stand up. In all others they are plain words.
+    pub keys: Option<Keys>,
     /// A contrast theme has too few colours to show the dial by its colour, so it gets an edge.
     pub edges: bool,
 }
 
-const LIGHT: Colours = Colours { ground: 0xFFFFFF, ink: 0x0E1B33, dial: 0xF2B69A, hand: 0x1E3FE0, on: 0xFFFFFF, edges: false };
-const DARK: Colours = Colours { ground: 0x050A18, ink: 0xCBF8D2, dial: 0x13214A, hand: 0xCBF8D2, on: 0x050A18, edges: false };
+const LIGHT: Colours = Colours { ground: 0xFFFFFF, ink: 0x0E1B33, dial: 0xF2B69A, word: 0x0E1B33, mark: 0xF2B69A, hand: 0x1E3FE0, on: 0xFFFFFF, keys: None, edges: false };
+/// Red and white. The dial is so strong that the words on it are white, and only there.
+const RED: Colours = Colours { ground: 0xFFFFFF, ink: 0x000000, dial: 0xE0001B, word: 0xFFFFFF, mark: 0xFFC9C4, hand: 0x000000, on: 0xFFFFFF, keys: None, edges: false };
+/// For the dark, also when Windows is dark: nothing but black, the same red, white words and a white hand.
+const RED_BLACK: Colours = Colours { ground: 0x000000, ink: 0xFFFFFF, dial: 0xE0001B, word: 0xFFFFFF, mark: 0xE0001B, hand: 0xFFFFFF, on: 0x000000, keys: None, edges: false };
+/// And with buttons that stand up.
+const RED_BLACK_3D: Colours = Colours { keys: Some(Keys { face: 0xFFFFFF, word: 0x000000, side: 0xE0001B, on: 0xE0001B, on_word: 0xFFFFFF, on_side: 0xFFFFFF }), ..RED_BLACK };
 
 impl Colours {
     /// The colours the person chose for everything on their PC, and nothing else.
     fn of(theme: Contrast) -> Colours {
         let Contrast { ground, ink, chosen, chosen_ink } = theme;
-        Colours { ground, ink, dial: ground, hand: chosen, on: chosen_ink, edges: true }
+        Colours { ground, ink, dial: ground, word: ink, mark: ground, hand: chosen, on: chosen_ink, keys: None, edges: true }
+    }
+
+    /// The same, for what stands on the dial.
+    pub fn on_dial(self) -> Colours {
+        Colours { ground: self.dial, ink: self.word, mark: self.dial, ..self }
     }
 }
 
@@ -89,6 +117,10 @@ pub fn ease(since: Instant, takes: f32, motion: bool) -> f32 {
 pub struct Scene<'a, 'p> {
     pub p: &'a mut Paint<'p>,
     pub c: Colours,
+    /// Here buttons are plain words in every look.
+    pub flat: bool,
+    /// So wide is a key at least.
+    pub least: f32,
     /// What words and lines are drawn with right now.
     pub pen: Colour,
     /// The list that the rows of this side are from.
@@ -162,6 +194,9 @@ impl Scene<'_, '_> {
     /// Words that can be pressed, in the middle of a row of height `h`. Gives how wide they are.
     #[expect(clippy::too_many_arguments)]
     pub fn button(&mut self, x: f32, y: f32, h: f32, text: &[u16], act: Act, on: bool, most: f32) -> f32 {
+        if let Some(keys) = self.c.keys.filter(|_| !self.flat) {
+            return self.key(keys, x, y, h, text, act, on, most);
+        }
         let words = self.p.words(text, PLAIN, Some((most, 1)));
         // It gives a little under the finger.
         let down = if self.pressed == Some(act) && self.over == Some(act) { 1.5 } else { 0.0 };
@@ -180,17 +215,79 @@ impl Scene<'_, '_> {
         words.w
     }
 
+    /// The same as a key with a thickness. It goes down under the finger, and stays down while it is on.
+    #[expect(clippy::too_many_arguments)]
+    fn key(&mut self, keys: Keys, x: f32, y: f32, h: f32, text: &[u16], act: Act, on: bool, most: f32) -> f32 {
+        let words = self.p.words(text, PLAIN, Some((most - self.air(), 1)));
+        let r = rect(x, y + (h - 38.0) / 2.0, (words.w + self.air()).max(self.least), 38.0);
+        let over = self.over == Some(act);
+        let (colour, pen) = if on || over { (keys.on, keys.on_word) } else { (keys.face, keys.word) };
+        let face = self.block(r, colour, on || (over && self.pressed == Some(act)));
+        let left = (r.w - words.w) / 2.0;
+        let at = (x + left, face.y + (face.h - words.h) / 2.0);
+        self.p.write(&words, at.0, at.1, pen);
+        if on {
+            self.p.line(at.0, at.1 + words.baseline + 6.0, words.w, 2.0, pen);
+        }
+        if self.focus == Some(act) {
+            self.show_focus(rect(face.x + 2.0, face.y + 2.0, face.w - 4.0, face.h - 4.0), pen);
+        }
+        let spot = rect(r.x, y, r.w, h);
+        self.spot(spot, act);
+        self.hear_button(spot, act, plain(text), on);
+        r.w
+    }
+
+    /// A round piece that stands up, all inside `r`. Pressed, its side is gone. Gives its face.
+    pub fn block(&mut self, r: Rect, c: Colour, down: bool) -> Rect {
+        const THICK: f32 = 4.0;
+        let face = rect(r.x, r.y + if down { THICK } else { 0.0 }, r.w, r.h - THICK);
+        if let Some(keys) = self.c.keys.filter(|_| !down) {
+            self.p.round(rect(face.x, face.y + THICK, face.w, face.h), face.h, if c == keys.on { keys.on_side } else { keys.side });
+        }
+        self.p.round(face, face.h, c);
+        face
+    }
+
+    /// Shows that the keys are on something.
+    pub fn show_focus(&mut self, r: Rect, ink: Colour) {
+        if self.stands() {
+            self.p.ring(r, r.h, 3.0, ink);
+        } else {
+            self.p.frame(r, 3.0, ink);
+        }
+    }
+
+    /// Buttons stand up.
+    pub fn stands(&self) -> bool {
+        self.c.keys.is_some()
+    }
+
+    pub fn is_pressed(&self, act: Act) -> bool {
+        self.pressed == Some(act) && self.over == Some(act)
+    }
+
+    /// What a key is wider than its words, and what is between two buttons.
+    pub fn air(&self) -> f32 {
+        // A round key has more room around its words, except where all are equally wide.
+        if !self.stands() || self.flat { 0.0 } else if self.least == 0.0 { 28.0 } else { 16.0 }
+    }
+
+    pub fn gap(&self) -> f32 {
+        if self.stands() { 8.0 } else { 20.0 }
+    }
+
     /// Buttons next to each other, on as many lines as they need. Gives where the next one would be.
     pub fn flow(&mut self, buttons: &[(String, Act, bool)], from: (f32, f32), at: (f32, f32), right: f32) -> (f32, f32) {
         let (mut x, mut y) = at;
         for (text, act, on) in buttons {
             let text = wide(text);
             let most = right - from.0;
-            let w = self.p.words(&text, PLAIN, Some((most, 1))).w;
+            let w = self.p.words(&text, PLAIN, Some((most - self.air(), 1))).w + self.air();
             if x > from.0 && x + w > right {
                 (x, y) = (from.0, y + TALL);
             }
-            x += self.button(x, y, TALL, &text, *act, *on, most).max(24.0) + 20.0;
+            x += self.button(x, y, TALL, &text, *act, *on, most).max(24.0) + self.gap();
         }
         (x, y)
     }
@@ -240,7 +337,7 @@ impl Scene<'_, '_> {
     }
 
     pub fn width(&self, text: &str) -> f32 {
-        self.p.words(&wide(text), PLAIN, None).w
+        self.p.words(&wide(text), PLAIN, None).w + self.air()
     }
 
     /// An icon that stands on `bottom`, in one colour, with its details cut out.
@@ -329,10 +426,18 @@ impl Files {
         }
 
         let owns: Vec<_> = tabs[self.tab].panes.iter().map(|p| p.page.own.clone()).collect();
-        let c = self.contrast.map_or(if self.dark { DARK } else { LIGHT }, Colours::of);
+        let c = self.contrast.map_or(match self.look {
+            Look::Red => RED,
+            Look::RedBlack => RED_BLACK,
+            Look::RedBlack3d => RED_BLACK_3D,
+            Look::Windows if self.dark => RED_BLACK,
+            _ => LIGHT,
+        }, Colours::of);
         let caret_time = self.caret_since.elapsed().as_millis();
         let mut s = Scene {
             c,
+            flat: false,
+            least: 0.0,
             pen: c.ink,
             index: &index,
             photos: true,
@@ -406,7 +511,11 @@ impl Files {
         // The bar at the top lies over the dials, but it is the first thing to be heard and to come to with the keys.
         s.room = rect(0.0, 0.0, w, h);
         let before = (s.spots.len(), s.heard.len());
-        header(&mut s, head, &tab.panes[active], active, w);
+        if c.word == c.ink {
+            header(&mut s, &head, &tab.panes[active], active, w);
+        } else {
+            two_colours(&mut s, &head, tab, active, w);
+        }
         s.spots.rotate_left(before.0);
         s.heard.rotate_left(before.1);
         if let Some(strip) = strip {
@@ -481,7 +590,7 @@ fn head(s: &mut Scene, tabs: &[crate::Tab], now: usize, w: f32, split: bool) -> 
     if !s.c.edges {
         texts.push(("Look", Act::Looks, false));
     }
-    let widths: Vec<f32> = texts.iter().map(|t| s.width(t.0) + 20.0).collect();
+    let widths: Vec<f32> = texts.iter().map(|t| s.width(t.0) + s.gap()).collect();
     let all: f32 = widths.iter().sum();
     let left = EDGE + 26.0 + 16.0;
     let right = w - 6.0 - 44.0 * 3.0;
@@ -504,7 +613,7 @@ fn head(s: &mut Scene, tabs: &[crate::Tab], now: usize, w: f32, split: bool) -> 
     if tabs.len() > 1 {
         for (i, tab) in tabs.iter().enumerate() {
             let name = tab.panes.iter().map(|p| if p.page.title.is_empty() { wide("New") } else { p.page.title.clone() }).collect::<Vec<_>>().join(&wide(" + ")[..]);
-            let wide = s.p.words(&name, PLAIN, Some((196.0, 1))).w;
+            let wide = s.p.words(&name, PLAIN, Some((196.0 - s.air(), 1))).w + s.air();
             let end = if beside && line == 0.0 { right - all - 16.0 } else { w - EDGE };
             if x + wide + 44.0 > end && x > EDGE {
                 line += 1.0;
@@ -517,8 +626,54 @@ fn head(s: &mut Scene, tabs: &[crate::Tab], now: usize, w: f32, split: bool) -> 
     Head { tall: TOP + TALL * (line + 1.0), buttons, tabs: spread, now, field }
 }
 
+/// The top of the window where words have another colour on the dial. They change it exactly at its edge.
+fn two_colours(s: &mut Scene, head: &Head, tab: &crate::Tab, active: usize, w: f32) {
+    let (page, dot) = (s.c, 1.0 / s.p.scale());
+    let edge = |x: f32| (x / dot).round() * dot;
+    // Every part of the top is drawn once, in its own colours.
+    let part = |s: &mut Scene, r: Rect, c: Colours| {
+        if r.w > 0.0 && r.h > 0.0 {
+            // It is pressed and heard only once.
+            let before = (s.spots.len(), s.heard.len());
+            (s.c, s.pen) = (c, c.ink);
+            s.p.clip(r);
+            header(s, head, &tab.panes[active], active, w);
+            s.p.unclip();
+            s.spots.truncate(before.0);
+            s.heard.truncate(before.1);
+        }
+    };
+    let tall = head.tall;
+    let mut from = 0.0;
+    for (left, dial) in tab.panes.iter().filter_map(|p| p.dial) {
+        part(s, rect(from, 0.0, left - from, tall), page);
+        // As many lines of dots as have their edge at the same dot go together.
+        let (near, far) = (edge(dial.x(0.0)).min(edge(dial.x(tall))), edge(dial.x(0.0)).max(edge(dial.x(tall))));
+        part(s, rect(left, 0.0, near - left, tall), page.on_dial());
+        let mut top = 0.0;
+        while top < tall {
+            let x = edge(dial.x(top + dot / 2.0));
+            let mut end = top + dot;
+            while end < tall && edge(dial.x(end + dot / 2.0)) == x {
+                end += dot;
+            }
+            let end = end.min(tall);
+            part(s, rect(near, top, x - near, end - top), page.on_dial());
+            part(s, rect(x, top, far - x, end - top), page);
+            top = end;
+        }
+        from = far;
+    }
+    part(s, rect(from, 0.0, w - from, tall), page);
+    // Nothing is drawn any more, but this is what can be pressed and heard.
+    s.p.clip(rect(0.0, 0.0, 0.0, 0.0));
+    (s.c, s.pen) = (page, page.ink);
+    header(s, head, &tab.panes[active], active, w);
+    s.p.unclip();
+}
+
 /// The top of the window. The dials shine through it.
-fn header(s: &mut Scene, head: Head, pane: &crate::Pane, active: usize, w: f32) {
+fn header(s: &mut Scene, head: &Head, pane: &crate::Pane, active: usize, w: f32) {
     let key = rect(EDGE, TOP + (TALL - 26.0) / 2.0, 26.0, 26.0);
     let view = rect(0.0, 0.0, 512.0, 512.0);
     s.p.shape(KEY, view, key, false, s.c.ink);
@@ -528,14 +683,14 @@ fn header(s: &mut Scene, head: Head, pane: &crate::Pane, active: usize, w: f32) 
         let r = rect(head.field.right(), TOP, w, head.tall - TOP);
         s.inside = s.hear(r, None, number("tabs"), Thing { role: Role::Tabs, name: "Tabs".into(), ..Thing::default() });
     }
-    for (x, line, i, name) in head.tabs {
+    for &(x, line, i, ref name) in &head.tabs {
         let y = TOP + line * TALL;
-        let wide = s.button(x, y, TALL, &name, Act::Tab(i), i == head.now, 196.0);
+        let wide = s.button(x, y, TALL, name, Act::Tab(i), i == head.now, 196.0);
         let shut = rect(x + wide, y, 44.0, TALL);
-        cross(s, shut, Act::Shut(i), format!("Close tab {}", plain(&name)));
+        cross(s, shut, Act::Shut(i), format!("Close tab {}", plain(name)));
     }
     s.inside = 0;
-    for (x, line, text, act, on) in head.buttons {
+    for &(x, line, text, act, on) in &head.buttons {
         s.button(x, TOP + line * TALL, TALL, &wide(text), act, on, 300.0);
     }
     for (i, act) in [Act::Close, Act::Maximise, Act::Minimise].into_iter().enumerate() {
@@ -585,15 +740,22 @@ fn find_field(s: &mut Scene, pane: &crate::Pane, active: usize, r: Rect) {
     // Long words move along, so the place where you type is always in view.
     let past = (words.caret(field.caret()).0 - (room - 8.0)).max(0.0);
     s.spot(r, act);
+    if s.stands() {
+        s.p.round(rect(r.x - 14.0, r.y + 4.0, r.w + 14.0, r.h - 8.0), r.h, s.c.on);
+    }
     s.p.clip(rect(r.x - 3.0, r.y, room + 3.0, r.h));
     if empty {
         let hint = s.p.words(&wide("Just type to find"), PLAIN, None);
         s.p.write(&hint, r.x + if own { 4.0 } else { 0.0 }, y, s.c.ink);
     }
-    s.typing(&words, &field, r.x - past, y, PLAIN.size, s.c.dial, own, r.x - 2.0);
+    s.typing(&words, &field, r.x - past, y, PLAIN.size, s.c.mark, own, r.x - 2.0);
     s.p.unclip();
     if own || !empty || s.over == Some(act) {
-        s.p.line(r.x, r.bottom() - 4.0, r.w, if own { 3.0 } else { 2.0 }, s.c.ink);
+        if s.stands() {
+            s.p.line(r.x + 2.0, r.bottom() - 9.0, r.w - 22.0, if own { 2.0 } else { 1.0 }, s.c.ink);
+        } else {
+            s.p.line(r.x, r.bottom() - 4.0, r.w, if own { 3.0 } else { 2.0 }, s.c.ink);
+        }
     }
     let name = "Type here to find anything on this PC".to_string();
     s.hear(r, Some(act), number("find"), Thing { role: Role::Field, name, value: plain(field.text()), more: pane.page.about.clone(), ..Thing::default() });
@@ -617,7 +779,7 @@ struct Said {
 fn strip_plan(s: &mut Scene, says: Option<Strip>, w: f32, h: f32, step: f32) -> Option<Said> {
     const SPACE: f32 = 24.0;
     let said = says.map(|says| {
-        let widths: Vec<f32> = says.buttons.iter().map(|b| s.p.words(&wide(&b.0), PLAIN, Some((260.0, 1))).w.max(24.0)).collect();
+        let widths: Vec<f32> = says.buttons.iter().map(|b| (s.p.words(&wide(&b.0), PLAIN, Some((260.0 - s.air(), 1))).w + s.air()).max(24.0)).collect();
         let all: f32 = widths.iter().map(|w| w + SPACE).sum();
         let most = (w - EDGE * 2.0).min(900.0);
         // Next to the words if there is room, or else under them.
@@ -658,15 +820,19 @@ fn draw_strip(s: &mut Scene, said: Said, h: f32) {
     s.pen = s.c.ground;
     let y = if said.places.first().is_some_and(|p| p.0 == EDGE) { 14.0 } else { (said.tall - said.words.h) / 2.0 };
     s.p.write(&said.words, EDGE, top + y, s.pen);
+    let page = s.c;
+    // Keys on this plate have its colours.
+    (s.c.ground, s.c.ink, s.c.keys) = (page.ink, page.ground, page.keys.map(|k| Keys { face: k.word, word: k.face, on_side: k.word, ..k }));
     for ((text, act), (x, y)) in said.says.buttons.into_iter().zip(said.places) {
         let over = s.over == Some(act);
         let text = wide(&text);
-        s.button(x, top + y, TALL, &text, act, over, 260.0);
-        if !over {
+        s.button(x, top + y, TALL, &text, act, over && !s.stands(), 260.0);
+        if !over && !s.stands() {
             let one = s.p.words(&text, PLAIN, Some((260.0, 1)));
             s.underline(x, top + y + (TALL - one.h) / 2.0 + one.baseline, one.w, 2.0);
         }
     }
+    s.c = page;
     s.pen = s.c.ink;
     if let Some(part) = said.says.part {
         s.p.line(0.0, top + 4.0, said.w * part, 4.0, s.c.dial);
@@ -702,13 +868,22 @@ fn draw_menu(s: &mut Scene, menu: &Menu, w: f32, h: f32) {
     let part = ease(menu.since, 0.13, s.motion);
     s.more |= part < 1.0;
     let shown = rect(r.x, if up { r.bottom() - mh * part } else { r.y }, mw, mh * part);
+    let soft = s.stands();
     s.p.clip(shown);
-    s.p.fill(r, s.c.ink);
+    if soft {
+        s.p.round(r, 18.0, s.c.ink);
+    } else {
+        s.p.fill(r, s.c.ink);
+    }
     s.inside = s.hear(r, Some(Act::Menu), number("menu"), Thing { role: Role::Menu, name: "Menu".into(), ..Thing::default() });
     for (i, (text, keys)) in texts.iter().enumerate() {
         let line = rect(r.x + 3.0, r.y + 6.0 + tall * i as f32, mw - 6.0, tall);
         let ink = if menu.on == Some(i) {
-            s.p.fill(line, s.c.ground);
+            if soft {
+                s.p.round(rect(line.x + 3.0, line.y + 1.0, line.w - 6.0, line.h - 2.0), line.h, s.c.ground);
+            } else {
+                s.p.fill(line, s.c.ground);
+            }
             s.c.ink
         } else {
             s.c.ground
@@ -737,4 +912,34 @@ pub fn refused(s: &mut Scene) -> f32 {
     }
     s.more = true;
     (t * 20.0).sin() * 5.0 * (1.0 - t)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// How well one colour can be read on the other. 4.5 is what small words need.
+    fn reads(a: Colour, b: Colour) -> f32 {
+        let light = |c: Colour| {
+            let one = |shift: u32| {
+                let v = ((c >> shift) & 255) as f32 / 255.0;
+                if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+            };
+            0.2126 * one(16) + 0.7152 * one(8) + 0.0722 * one(0) + 0.05
+        };
+        (light(a) / light(b)).max(light(b) / light(a))
+    }
+
+    #[test]
+    fn all_words_can_be_read() {
+        for (name, c) in [("light", LIGHT), ("red and white", RED), ("red and black", RED_BLACK), ("3D buttons", RED_BLACK_3D)] {
+            let mut all = vec![("page", c.ink, c.ground), ("dial", c.word, c.dial), ("hand", c.on, c.hand), ("mark", c.ink, c.mark)];
+            if let Some(k) = c.keys {
+                all.extend([("button", k.word, k.face), ("button that is on", k.on_word, k.on)]);
+            }
+            for (what, ink, under) in all {
+                assert!(reads(ink, under) >= 4.5, "{name}, {what}: {}", reads(ink, under));
+            }
+        }
+    }
 }

@@ -709,7 +709,7 @@ impl Files {
 
     /// How the window looks, and whether hidden things show.
     pub fn open_looks(&mut self, at: (f32, f32)) {
-        let mut items: Vec<(String, &'static str, Do)> = [("Same as Windows", Look::Windows), ("Light", Look::Light), ("Dark", Look::Dark)].map(|(text, look)| (text.to_string(), if look == self.look { "✓" } else { "" }, Do::Look(look))).into();
+        let mut items: Vec<(String, &'static str, Do)> = [("Same as Windows", Look::Windows), ("Light", Look::Light), ("Red and white", Look::Red), ("Red and black", Look::RedBlack), ("Red and black, 3D buttons", Look::RedBlack3d)].map(|(text, look)| (text.to_string(), if look == self.look { "✓" } else { "" }, Do::Look(look))).into();
         items.push((if self.view.hidden { "Leave hidden things out" } else { "Show hidden things" }.into(), "", Do::Hidden(!self.view.hidden)));
         self.open_list(items, at);
     }

@@ -78,7 +78,7 @@ impl Lay {
 
 /// The rim of the dial.
 #[derive(Clone, Copy)]
-struct Curve {
+pub struct Curve {
     rim: f32,
     radius: f32,
     /// How high its middle is.
@@ -91,7 +91,7 @@ impl Curve {
         ((y - self.middle) / self.radius).clamp(-0.6, 0.6).asin()
     }
 
-    fn x(&self, y: f32) -> f32 {
+    pub fn x(&self, y: f32) -> f32 {
         self.rim - self.radius + self.radius * self.lean(y).cos()
     }
 }
@@ -346,6 +346,7 @@ pub fn draw_pane(s: &mut Scene, pane: &mut Pane, i: usize, area: Rect, header: f
         s.p.disc(curve.rim - radius, curve.middle, radius - 3.0, s.c.dial);
     }
     s.p.unclip();
+    pane.dial = (!lay.narrow).then_some((area.x, curve));
     if lay.narrow {
         s.spot(rect(area.x, top, lay.rim, list_h), Act::Dial(i));
     } else {
@@ -383,12 +384,16 @@ pub fn draw_pane(s: &mut Scene, pane: &mut Pane, i: usize, area: Rect, header: f
     let opens = if lay.narrow { area.h - list.bottom() < 150.0 } else { lay.tip - lay.rim >= 330.0 };
     let mut here = Here { i, area, lay, curve, list, hand: 0.0, tip: 0.0, opens, pictures };
     here.tip = area.x + here.lay.tip;
+    let mut taken = Vec::new();
     if rows > 0 {
         here.hand = move_hand(s, pane, step) + top - pane.scroll;
-        draw_list(s, pane, &here);
+        taken = draw_list(s, pane, &here);
     }
     if here.lay.wide {
-        pane.short = !places(s, pane, i, area, header, cover, here.lay.names(area.w));
+        let page = s.c;
+        s.c = page.on_dial();
+        pane.short = !places(s, pane, i, area, header, cover, (here.lay.names(area.w), &taken));
+        s.c = page;
     } else {
         pane.short = true;
     }
@@ -473,7 +478,7 @@ fn info(s: &mut Scene, pane: &Pane, i: usize, title: &Words, buttons: &[Vec<(Str
     // In a low window the list needs the room. New things and hidden ones are in the menu of the right button too.
     let more: &[(String, Act, bool)] = if !lay.wide && h < 560.0 && !pane.page.sifts { &[] } else { &buttons[1] };
     // What a button takes in a line, without drawing it.
-    let widths = |s: &Scene, all: &[(String, Act, bool)]| all.iter().map(|b| s.p.words(&wide(&b.0), PLAIN, Some((right - left, 1))).w.max(24.0) + 20.0).collect::<Vec<_>>();
+    let widths = |s: &Scene, all: &[(String, Act, bool)]| all.iter().map(|b| s.p.words(&wide(&b.0), PLAIN, Some((right - left - s.air(), 1))).w.max(24.0) + s.air() + s.gap()).collect::<Vec<_>>();
     if !pane.page.way.is_empty() {
         if show {
             way(s, &pane.page, i, left, y - 8.0, right - left);
@@ -519,7 +524,7 @@ fn info(s: &mut Scene, pane: &Pane, i: usize, title: &Words, buttons: &[Vec<(Str
     for all in lines {
         let (mut x, mut end) = (from, y);
         for wide in widths(s, all) {
-            if x > left && x + wide - 20.0 > right {
+            if x > left && x + wide - s.gap() > right {
                 (x, end) = (left, end + TALL);
             }
             x += wide;
@@ -558,7 +563,9 @@ fn way(s: &mut Scene, page: &Page, pane: usize, x: f32, y: f32, room: f32) {
             s.spot(rect(at, y, words.w.max(44.0), TALL), act);
             at += words.w + 18.0;
         } else {
+            s.flat = true;
             at += s.button(at, y, TALL, &steps[i].0, act, false, most).max(26.0) + 18.0;
+            s.flat = false;
         }
     }
 }
@@ -566,7 +573,7 @@ fn way(s: &mut Scene, page: &Page, pane: usize, x: f32, y: f32, room: f32) {
 // ---------- The places on the dial ----------
 
 /// Gives whether all of them fit.
-fn places(s: &mut Scene, pane: &Pane, i: usize, area: Rect, header: f32, cover: f32, room: f32) -> bool {
+fn places(s: &mut Scene, pane: &Pane, i: usize, area: Rect, header: f32, cover: f32, (room, taken): (f32, &[[f32; 2]])) -> bool {
     let spots = &pane.page.spots;
     let from = header + 22.0;
     let fits = ((area.h - from - 10.0) / TALL).max(0.0) as usize;
@@ -577,22 +584,36 @@ fn places(s: &mut Scene, pane: &Pane, i: usize, area: Rect, header: f32, cover: 
         let act = Act::Place(i, n);
         let r = rect(area.x + 16.0, from + TALL * n as f32, room + 8.0, TALL);
         let (mut ink, mut ground) = (s.c.ink, s.c.dial);
+        // A long name goes on until something else on the dial is in its way.
+        let most = taken.iter().filter(|t| (t[1] - r.y - TALL / 2.0).abs() < 24.0).fold(room - 14.0, |most, t| most.min(t[0] - 10.0 - r.x - 46.0));
+        let words = s.p.words(&spot.name, PLACE, Some((most, 1)));
+        // What shows that it is chosen always goes around the whole name.
+        let around = r.w.max(46.0 + words.w + 14.0);
         if s.target == Some(act) {
-            s.p.fill(rect(r.x, r.y + 3.0, r.w, TALL - 6.0), ink);
+            s.p.fill(rect(r.x, r.y + 3.0, around, TALL - 6.0), ink);
             (ink, ground) = (ground, ink);
         }
-        let floor = r.y + (TALL + 24.0) / 2.0;
+        let mut floor = r.y + (TALL + 24.0) / 2.0;
+        let plate = s.stands() && s.target != Some(act) && now == Some(n);
+        let mut sunk = 0.0;
+        if plate {
+            // The place you are in is a button that stays down, of the same black as the page.
+            ground = s.c.on;
+            let face = s.block(rect(r.x - 4.0, r.y, around + 4.0, TALL - 2.0), ground, true);
+            sunk = face.y + face.h / 2.0 - (r.y + TALL / 2.0);
+            floor += sunk;
+        }
         s.icon(spot.icon, r.x + 8.0 + if spot.icon.view.x > 8.0 { 3.0 } else { 0.0 }, floor, 24.0, ink, ground);
-        let words = s.p.words(&spot.name, PLACE, Some((room - 38.0, 1)));
-        let (x, y) = (r.x + 46.0, r.y + (TALL - words.h) / 2.0);
+        let (x, y) = (r.x + 46.0, r.y + (TALL - words.h) / 2.0 + sunk);
         s.p.write(&words, x, y, ink);
-        if now == Some(n) || s.over == Some(act) {
+        if (now == Some(n) || s.over == Some(act)) && !plate {
             let thick = if now == Some(n) { 3.0 } else { 2.0 };
             s.p.line(x, y + words.baseline + 5.0 + thick, words.w, thick, ink);
         }
         if s.focus == Some(act) {
-            s.p.frame(rect(r.x, r.y + 3.0, r.w, TALL - 6.0), 3.0, ink);
+            s.show_focus(rect(r.x, r.y + 3.0, around, TALL - 6.0), ink);
         }
+        let r = rect(r.x, r.y, around, TALL);
         s.spot(r, act);
         s.hear_button(r, act, plain(&spot.name), now == Some(n));
     }
@@ -670,7 +691,8 @@ struct Look {
     held: bool,
 }
 
-fn draw_list(s: &mut Scene, pane: &Pane, here: &Here) {
+/// Gives where the words and the hand on the dial begin, because the places are left of them.
+fn draw_list(s: &mut Scene, pane: &Pane, here: &Here) -> Vec<[f32; 2]> {
     let Here { i, area, lay, curve, list, hand, tip, .. } = here;
     let page = &pane.page;
     let rows = page.rows.len();
@@ -708,9 +730,9 @@ fn draw_list(s: &mut Scene, pane: &Pane, here: &Here) {
         let long = if lay.wide { 8.0 + ((s.index.get(page.rows[*n].id).size as f32 / 1e6 + 0.001).log10() + 3.0).clamp(0.0, 8.0) * 4.0 } else { 8.0 };
         let (x, lean) = (curve.x(*y), curve.lean(*y));
         s.p.turn(x, *y, lean);
-        s.p.fill(rect(x - 4.0 - long, y - 2.0, long, 4.0), s.c.ink);
+        s.p.fill(rect(x - 4.0 - long, y - 2.0, long, 4.0), s.c.word);
         for small in [-19.2, -9.6, 9.6, 19.2] {
-            s.p.fill(rect(x - 11.0, y + small - 1.0, 7.0, 2.0), s.c.ink);
+            s.p.fill(rect(x - 11.0, y + small - 1.0, 7.0, 2.0), s.c.word);
         }
         s.p.level();
     }
@@ -718,6 +740,7 @@ fn draw_list(s: &mut Scene, pane: &Pane, here: &Here) {
     // The names of the groups, on the dial. The one you are in stays in sight.
     let day = Font { size: if lay.wide { 16.0 } else if lay.narrow { 13.0 } else { 14.0 }, spacing: 0.0, line: 1.15 };
     let most = if lay.wide { 120.0 } else { lay.rim - lay.day() - 6.0 };
+    let mut taken = Vec::new();
     let first = page.groups.partition_point(|g| g.from <= from + 1).saturating_sub(1);
     for (g, group) in page.groups.iter().enumerate().skip(first).take_while(|g| g.1.from < to) {
         let next = page.groups.get(g + 1).map_or(f32::MAX, |next| middle(next.from) - GAP);
@@ -730,9 +753,11 @@ fn draw_list(s: &mut Scene, pane: &Pane, here: &Here) {
         // The hand says it as well, and it lies on top.
         if (y - hand).abs() >= 36.0 {
             s.p.turn(x, y, curve.lean(y));
-            s.p.write(&words, x - lay.day() - words.w, y - words.h / 2.0, s.c.ink);
+            s.p.write(&words, x - lay.day() - words.w, y - words.h / 2.0, s.c.word);
+            let (far, lean) = (lay.day() + words.w, curve.lean(y));
+            taken.push([x - far * lean.cos(), y - far * lean.sin()]);
             if s.over == Some(Act::Day(*i, g)) {
-                s.p.line(x - lay.day() - words.w, y + words.h / 2.0 + 3.0, words.w, 2.0, s.c.ink);
+                s.p.line(x - lay.day() - words.w, y + words.h / 2.0 + 3.0, words.w, 2.0, s.c.word);
             }
             s.p.level();
         }
@@ -749,22 +774,52 @@ fn draw_list(s: &mut Scene, pane: &Pane, here: &Here) {
     // The hand: a blade on the dial, and a bar over the row.
     let hand = *hand + roll;
     let (x, lean, blade) = (curve.x(hand), curve.lean(hand), lay.blade(area.w));
+    taken.push([x - blade * lean.cos(), hand - blade * lean.sin()]);
     let half = GAP / 2.0;
     let (waist, end) = if !lay.wide { (0.0, half) } else if blade > 170.0 { (84.0, half * 0.1) } else { (48.0, half * 0.2) };
-    s.p.turn(x, hand, lean);
-    if lay.wide {
-        s.p.patch(&[[x - blade, hand - end], [x - blade + waist, hand - half], [x + 1.0, hand - half], [x + 1.0, hand + half], [x - blade + waist, hand + half], [x - blade, hand + end]], s.c.hand);
-    } else {
-        s.p.fill(rect(x - blade, hand - half, blade + 1.0, GAP), s.c.hand);
-    }
-    s.p.level();
-    // Where they meet, the turn leaves a small gap above or below.
     let (sin, cos) = lean.sin_cos();
-    for side in [-half, half] {
-        s.p.patch(&[[x, hand], [x - side * sin, hand + side * cos], [x + 0.5, hand + side]], s.c.hand);
-    }
     let start = x.floor() - 2.0; // on a whole pixel and over the blade, so no seam shows
-    s.p.patch(&[[start, hand - half], [tip - POINT, hand - half], [*tip, hand], [tip - POINT, hand + half], [start, hand + half]], s.c.hand);
+    if s.stands() {
+        // Its ends are round, as those of the buttons are.
+        let blade_end = |t: f32| half * (1.0 - (1.0 - t) * (1.0 - t)).sqrt();
+        let long = if lay.wide { waist * 1.3 } else { 0.0 };
+        let round = |from: f32, by: f32| -> Vec<[f32; 2]> {
+            let one = |n: i32, up: f32| {
+                let t = (n as f32 / 24.0).powi(2);
+                [from + by * t, hand + up * blade_end(t)]
+            };
+            (0..=24).rev().map(|n| one(n, -1.0)).chain((1..=24).map(|n| one(n, 1.0))).collect()
+        };
+        let (at, colour) = (hand, s.c.hand);
+        s.p.turn(x, at, lean);
+        if lay.wide {
+            let mut leaf = round(x - blade, long);
+            leaf.extend([[x + 1.0, at + half], [x + 1.0, at - half]]);
+            s.p.patch(&leaf, colour);
+        } else {
+            s.p.fill(rect(x - blade, at - half, blade + 1.0, GAP), colour);
+        }
+        s.p.level();
+        for side in [-half, half] {
+            s.p.patch(&[[x, at], [x - side * sin, at + side * cos], [x + 0.5, at + side]], colour);
+        }
+        let mut bar = round(*tip, -POINT * 1.4);
+        bar.extend([[start, at + half], [start, at - half]]);
+        s.p.patch(&bar, colour);
+    } else {
+        s.p.turn(x, hand, lean);
+        if lay.wide {
+            s.p.patch(&[[x - blade, hand - end], [x - blade + waist, hand - half], [x + 1.0, hand - half], [x + 1.0, hand + half], [x - blade + waist, hand + half], [x - blade, hand + end]], s.c.hand);
+        } else {
+            s.p.fill(rect(x - blade, hand - half, blade + 1.0, GAP), s.c.hand);
+        }
+        s.p.level();
+        // Where they meet, the turn leaves a small gap above or below.
+        for side in [-half, half] {
+            s.p.patch(&[[x, hand], [x - side * sin, hand + side * cos], [x + 0.5, hand + side]], s.c.hand);
+        }
+        s.p.patch(&[[start, hand - half], [tip - POINT, hand - half], [*tip, hand], [tip - POINT, hand + half], [start, hand + half]], s.c.hand);
+    }
     let row = shown.iter().find(|r| r.0 == pane.held).map(|r| r.0).unwrap_or(pane.held);
     let g = page.groups.partition_point(|g| g.from <= row).wrapping_sub(1);
     if let Some(group) = page.groups.get(g) {
@@ -812,13 +867,19 @@ fn draw_list(s: &mut Scene, pane: &Pane, here: &Here) {
         let x = if lay.narrow { area.right() - 9.0 } else { area.x + lay.held_x - 18.0 };
         scroll_bar(s, act, x, top, tall, rect(x - 6.0, list.y, 20.0, list.h));
     }
+    taken
 }
 
 /// The handle of a scroll bar, and where it can be pressed.
 pub fn scroll_bar(s: &mut Scene, act: Act, x: f32, top: f32, tall: f32, press: Rect) {
     let hover = s.over == Some(act);
     let colour = if s.c.edges || hover { s.c.ink } else { mix(s.c.ink, s.c.ground, 0.45) };
-    s.p.fill(rect(x - if hover { 1.0 } else { 0.0 }, top + 3.0, if hover { 8.0 } else { 6.0 }, tall - 6.0), colour);
+    let grip = rect(x - if hover { 1.0 } else { 0.0 }, top + 3.0, if hover { 8.0 } else { 6.0 }, tall - 6.0);
+    if s.stands() {
+        s.p.round(grip, grip.w, colour);
+    } else {
+        s.p.fill(grip, colour);
+    }
     s.spot(press, act);
 }
 
@@ -989,11 +1050,14 @@ fn draw_held(s: &mut Scene, pane: &Pane, here: &Here, r: Rect, glance: &Glance, 
         // The biggest button there is, where the thumb is.
         let act = Act::Open(*i);
         let place = rect(r.x, y, r.w, 52.0);
-        s.p.fill(place, s.c.hand);
+        let face = if s.stands() { s.block(place, s.c.hand, s.is_pressed(act)) } else { place };
+        if !s.stands() {
+            s.p.fill(place, s.c.hand);
+        }
         let words = s.p.words(&wide(open), NAME, None);
-        s.p.write(&words, r.x + (r.w - words.w) / 2.0, y + (52.0 - words.h) / 2.0, s.c.on);
+        s.p.write(&words, r.x + (r.w - words.w) / 2.0, face.y + (face.h - words.h) / 2.0, s.c.on);
         if s.focus == Some(act) {
-            s.p.frame(rect(place.x + 4.0, place.y + 4.0, place.w - 8.0, 44.0), 3.0, s.c.on);
+            s.show_focus(rect(place.x + 4.0, place.y + 4.0, place.w - 8.0, 44.0), s.c.on);
         }
         s.spot(place, act);
         s.hear_button(place, act, format!("{open} {}", card.title), false);
@@ -1001,6 +1065,7 @@ fn draw_held(s: &mut Scene, pane: &Pane, here: &Here, r: Rect, glance: &Glance, 
     }
 
     // Everything that can be done. What does not fit is behind one more button.
+    s.least = 1.0;
     let widths: Vec<f32> = card.can.iter().map(|c| s.width(&c.0)).collect();
     let lines = ((r.bottom() - y) / TALL).floor().max(0.0) as usize;
     let all = card.can.len();
@@ -1008,19 +1073,23 @@ fn draw_held(s: &mut Scene, pane: &Pane, here: &Here, r: Rect, glance: &Glance, 
     let good = |cols: usize| {
         let shown = if all <= lines * cols { all } else { (lines * cols).saturating_sub(1) };
         let col = (r.w + 14.0) / cols as f32;
-        col >= if shown == all { 118.0 } else { 92.0 } && widths[..shown].iter().all(|w| w + 18.0 <= col)
+        col >= if shown == all { 118.0 } else { 92.0 } && widths[..shown].iter().all(|w| w + if s.stands() { 10.0 } else { 18.0 } <= col)
     };
     let cols = (2..=6).rev().find(|&cols| good(cols)).unwrap_or(1);
-    let col = r.w / cols as f32;
+    let col = (r.w + if s.stands() { 5.0 } else { 0.0 }) / cols as f32;
     let fits = all <= lines * cols;
     let shown = if fits { all } else { (lines * cols).saturating_sub(1) };
+    // Keys fill their column, as on a keypad.
+    let most = col - if s.stands() { 5.0 } else { 8.0 };
+    s.least = most;
     for (n, (text, act, on)) in card.can.iter().take(shown).enumerate() {
         let (x, y) = (r.x + col * (n % cols) as f32, y + TALL * (n / cols) as f32);
-        s.button(x, y, TALL, &wide(text), Act::To(*i, *act), *on, col - 8.0);
+        s.button(x, y, TALL, &wide(text), Act::To(*i, *act), *on, most);
     }
     if !fits && lines > 0 {
-        s.button(r.x + col * (shown % cols) as f32, y + TALL * (shown / cols) as f32, TALL, &wide("More"), Act::To(*i, Do::More), false, col - 8.0);
+        s.button(r.x + col * (shown % cols) as f32, y + TALL * (shown / cols) as f32, TALL, &wide("More"), Act::To(*i, Do::More), false, most);
     }
+    s.least = 0.0;
     y += TALL * card.can.len().div_ceil(cols).min(lines) as f32 + 12.0;
 
     if !lay.narrow {

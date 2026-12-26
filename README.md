@@ -52,11 +52,23 @@ Move or copy from one to the other without losing your place. There are tabs too
 
 ![Two folders next to each other in one window](pictures/side-by-side.png)
 
-### Dark, when you want it
+### Four looks
 
-It follows Windows, or you choose. Contrast themes work as well.
+Light is the one in the pictures above. The other three are red. Choose one under **Look**, or let it follow Windows: light when Windows is light, red and black when it is dark. Contrast themes work as well.
 
-![The same folder in the dark look](pictures/dark.png)
+**Red and black**
+
+![A folder in the red and black look: a black window, a bright red dial, white words and a white hand](pictures/red-and-black.png)
+
+**Red and black, 3D buttons**
+
+The same colours, with round buttons that stand up from the page.
+
+![A folder with photos in the same colours, with round white buttons that have a red side below](pictures/red-and-black-3d.png)
+
+**Red and white**
+
+![The first page in the red and white look: a white window, a bright red dial, black words and a black hand](pictures/red-and-white.png)
 
 ### And the rest
 

@@ -94,7 +94,10 @@ enum Act {
 pub enum Look {
     Windows,
     Light,
-    Dark,
+    Red,
+    RedBlack,
+    /// The same, with buttons that stand up.
+    RedBlack3d,
 }
 
 /// A place you were at, as you left it.
@@ -140,6 +143,8 @@ struct Pane {
     picking: bool,
     /// Whether the dial has no room for all places, and whether the page was made for that.
     short: bool,
+    /// Where the dial begins and how it is bent, if it reaches up to the top.
+    dial: Option<(f32, dial::Curve)>,
     made_short: bool,
     /// Goes up whenever the page was worked out again.
     stamp: u32,
@@ -184,6 +189,7 @@ impl Pane {
             hand: (f32::NAN, 0.0),
             picking: false,
             short: false,
+            dial: None,
             made_short: false,
             stamp: 0,
             card: dial::Card::default(),
@@ -428,7 +434,7 @@ impl Files {
             keeper: Arc::new(Keeper::start()),
             unsure: true,
             look,
-            dark: is_dark(look),
+            dark: dark_wanted(),
             contrast: contrast_wanted(),
             motion: motion_wanted(),
             stale: true,
@@ -865,7 +871,7 @@ impl Files {
     }
 
     fn set_look(&mut self, look: Look) {
-        (self.look, self.dark) = (look, is_dark(look));
+        self.look = look;
         keep_look(look);
         self.window.redraw();
     }
@@ -1570,7 +1576,7 @@ impl App for Files {
                 self.window.redraw();
             }
             Event::Settings => {
-                (self.dark, self.contrast, self.motion) = (is_dark(self.look), contrast_wanted(), motion_wanted());
+                (self.dark, self.contrast, self.motion) = (dark_wanted(), contrast_wanted(), motion_wanted());
                 self.window.redraw();
             }
         }
@@ -1587,35 +1593,48 @@ impl App for Files {
 
 // ---------- The look, kept between starts ----------
 
-fn is_dark(look: Look) -> bool {
-    match look {
-        Look::Windows => dark_wanted(),
-        look => look == Look::Dark,
-    }
-}
-
 fn look_file() -> Option<std::path::PathBuf> {
     Some(std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("speed.exe").join("Speed Files look.txt"))
 }
 
 fn kept_look() -> Look {
-    match look_file().and_then(|f| std::fs::read_to_string(f).ok()).as_deref() {
-        Some("light") => Look::Light,
-        Some("dark") => Look::Dark,
-        _ => Look::Windows,
-    }
+    look_of(&look_file().and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_default())
+}
+
+const LOOKS: [(&str, Look); 5] = [("windows", Look::Windows), ("light", Look::Light), ("red", Look::Red), ("red-black", Look::RedBlack), ("red-black-3d", Look::RedBlack3d)];
+
+fn look_of(text: &str) -> Look {
+    // Before 0.1.3 there was another dark one.
+    let word = text.split_whitespace().next().map(|w| if w == "dark" { "red-black" } else { w });
+    LOOKS.iter().find(|l| Some(l.0) == word).map_or(Look::Windows, |l| l.1)
 }
 
 fn keep_look(look: Look) {
     let Some(file) = look_file() else { return };
-    let word = match look {
-        Look::Windows => "windows",
-        Look::Light => "light",
-        Look::Dark => "dark",
-    };
     // If it cannot be kept, the look still changes now.
     let _ = file.parent().map(std::fs::create_dir_all);
-    let _ = std::fs::write(file, word);
+    let _ = std::fs::write(file, word_of(look));
+}
+
+fn word_of(look: Look) -> &'static str {
+    LOOKS.iter().find(|l| l.1 == look).map_or("windows", |l| l.0)
+}
+
+#[cfg(test)]
+mod look_tests {
+    use super::*;
+
+    #[test]
+    fn a_look_is_kept() {
+        for (_, look) in LOOKS {
+            assert_eq!(look_of(word_of(look)), look);
+        }
+        assert_eq!(look_of(""), Look::Windows);
+        assert_eq!(look_of("something newer"), Look::Windows);
+        assert_eq!(look_of("dark"), Look::RedBlack);
+        // A trial version wrote more than one word.
+        assert_eq!(look_of("red raised"), Look::Red);
+    }
 }
 
 /// The tabs from last time, if there are any. A folder that was asked for goes in front, in the tab it is in already

@@ -7,6 +7,7 @@ use crate::{App, Button, Colour, Event, Fate, Font, Held, Load, Part, Rect};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::mem::{size_of, transmute, zeroed};
 use std::ptr::{null, null_mut};
 use std::rc::Rc;
@@ -32,6 +33,10 @@ struct Box4<T> {
     right: T,
     bottom: T,
 }
+
+/// A place with round corners: how round they are across and down.
+#[repr(C)]
+struct Rounded(Box4<f32>, f32, f32);
 
 #[repr(C)]
 struct Message {
@@ -471,7 +476,26 @@ pub struct Words {
     pub cut: bool,
 }
 
+/// Words that were measured before. The same ones come back in every picture, and often twice in one.
+struct Known {
+    text: Vec<u16>,
+    how: How,
+    words: Words,
+    /// The last picture they were in.
+    seen: u64,
+}
+
+/// Everything besides the text that the outcome depends on: scale, size, spacing, line, and how much room there is.
+type How = ([u32; 4], Option<(u32, u32)>);
+
+/// So many are kept before those that are gone from the window are forgotten.
+const MANY: usize = 600;
+
 impl Words {
+    fn again(&self) -> Words {
+        Words { layout: self.layout.as_ref().map(Shared::again), ..*self }
+    }
+
     /// Where the caret stands before this piece of the text: left, top and height.
     pub fn caret(&self, at: usize) -> (f32, f32, f32) {
         let (mut x, mut y, mut hit) = (0.0, 0.0, HitMetrics::default());
@@ -558,6 +582,9 @@ struct Drawer {
     failed: u32,
     /// Shapes in dots of the screen, by their text, scale and whether their corners are put on whole dots.
     shapes: HashMap<(usize, u32, u32, bool), Option<Shared>>,
+    known: RefCell<HashMap<u64, Known>>,
+    /// So many pictures were drawn.
+    frames: u64,
 }
 
 #[repr(C)]
@@ -659,7 +686,7 @@ const TRIES: u32 = 3;
 
 impl Drawer {
     fn new(window: Handle) -> Option<Drawer> {
-        Some(Drawer { factory: drawing_factory()?, writer: Writer::new()?, window, target: None, card: Card::Later, failed: 0, shapes: HashMap::new() })
+        Some(Drawer { factory: drawing_factory()?, writer: Writer::new()?, window, target: None, card: Card::Later, failed: 0, shapes: HashMap::new(), known: RefCell::default(), frames: 0 })
     }
 
     /// Gets the graphics card ready while the window is already in use.
@@ -724,6 +751,11 @@ impl Drawer {
                 return true;
             }
             call!(object, 48, (),);
+        }
+        self.frames += 1;
+        if self.known.borrow().len() > MANY {
+            let last = self.frames - 1;
+            self.known.borrow_mut().retain(|_, it| it.seen >= last);
         }
         let mut paint = Paint { drawer: self, scale, size: [size[0] as f32, size[1] as f32], clips: Vec::new(), turned: LEVEL };
         let more = app.draw(&mut paint);
@@ -930,6 +962,29 @@ impl Paint<'_> {
         }
     }
 
+    /// Fills a place with round corners, or with round ends where `round` is half as tall. Not moved to whole dots, so
+    /// thin layers over each other can shine softly.
+    pub fn round(&mut self, r: Rect, round: f32, c: Colour) {
+        let Some(shape) = self.rounded(r, round) else { return };
+        let brush = self.brush(c);
+        // SAFETY: target and brush are alive during a frame.
+        unsafe { call!(self.target(), 19, (*const Rounded, Object), &shape, brush) };
+    }
+
+    /// The edge of such a place, drawn inside it.
+    pub fn ring(&mut self, r: Rect, round: f32, thick: f32, c: Colour) {
+        let half = thick / 2.0;
+        let Some(shape) = self.rounded(Rect { x: r.x + half, y: r.y + half, w: r.w - thick, h: r.h - thick }, round - half) else { return };
+        let brush = self.brush(c);
+        // SAFETY: as above. Null means a plain line without dashes.
+        unsafe { call!(self.target(), 18, (*const Rounded, Object, f32, Object), &shape, brush, thick * self.scale, null_mut()) };
+    }
+
+    fn rounded(&self, r: Rect, round: f32) -> Option<Rounded> {
+        let (s, round) = (self.scale, round.min(r.w / 2.0).min(r.h / 2.0).max(0.0));
+        (r.w > 0.0 && r.h > 0.0).then(|| Rounded(Box4 { left: r.x * s, top: r.y * s, right: r.right() * s, bottom: r.bottom() * s }, round * s, round * s))
+    }
+
     /// Lays a thin colour over what is there. 0 is nothing, 1 covers it.
     pub fn veil(&mut self, r: Rect, c: Colour, part: f32) {
         let (r, brush) = (self.dots(r), self.brush(c));
@@ -1000,6 +1055,21 @@ impl Paint<'_> {
 
     /// Measures words. They wrap at `width`, and after `lines` lines they end in dots. No limit means one endless line.
     pub fn words(&self, text: &[u16], font: Font, limit: Option<(f32, u32)>) -> Words {
+        let how: How = ([self.scale, font.size, font.spacing, font.line].map(f32::to_bits), limit.map(|(w, lines)| (w.to_bits(), lines)));
+        let mut hasher = DefaultHasher::new();
+        (text, how).hash(&mut hasher);
+        let key = hasher.finish();
+        let (mut known, seen) = (self.drawer.known.borrow_mut(), self.drawer.frames);
+        if let Some(it) = known.get_mut(&key).filter(|it| it.how == how && it.text == text) {
+            it.seen = seen;
+            return it.words.again();
+        }
+        let words = self.measure(text, font, limit);
+        known.insert(key, Known { text: text.to_vec(), how, words: words.again(), seen });
+        words
+    }
+
+    fn measure(&self, text: &[u16], font: Font, limit: Option<(f32, u32)>) -> Words {
         let s = self.scale;
         let size = font.size * s;
         let step = (size * font.line).round();

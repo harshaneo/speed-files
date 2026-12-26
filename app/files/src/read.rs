@@ -29,6 +29,9 @@ pub fn frame(s: &mut Scene, r: Rect, keys: bool) -> Rect {
     let inner = rect(r.x + thick, r.y + thick, r.w - thick * 2.0, r.h - thick * 2.0);
     if s.c.edges {
         s.p.frame(r, 4.0, s.c.ink);
+    } else if s.stands() {
+        s.p.round(r, 24.0, s.c.dial);
+        s.p.round(inner, 12.0, s.c.ground);
     } else {
         s.p.frame(r, thick, s.c.dial);
     }
@@ -212,7 +215,7 @@ impl Reader {
                 s.p.line(x, y - LINE / 4.0, w, 2.0, s.c.ink);
             } else if !text.words.is_empty() {
                 for place in places(&wide(&text.lines[n]), text.words) {
-                    s.marked(&words, place.clone(), x, y, s.c.dial, false);
+                    s.marked(&words, place.clone(), x, y, s.c.mark, false);
                     s.marked(&words, place, x, y, s.c.ink, true);
                 }
             }

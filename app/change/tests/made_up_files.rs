@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 struct Room(PathBuf);
 impl Room {
     fn new(name: &str) -> Room {
-        let at = std::env::temp_dir().join(format!("speed-change-test-{name}-{}", std::process::id()));
+        let at = std::env::temp_dir().join(format!("speed-change-test-{name}-{}-{}", std::process::id(), std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos()));
         fs::create_dir(&at).unwrap();
         Room(at)
     }
