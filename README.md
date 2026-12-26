@@ -15,7 +15,7 @@ The big dial tells you *when*: today, yesterday, last week. The blue hand points
 
 It is one small file of under 2 MB. Nothing gets installed, it has no ads and no account, and it does not send anything over the internet.
 
-> **This is an early test version.** It moves, renames and deletes real files. Please try it on files you have a copy of.
+> **This is an alpha version.** It moves, renames and deletes real files. Please try it on files you have a copy of.
 
 ## Try it
 
