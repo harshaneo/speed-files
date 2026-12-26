@@ -104,6 +104,7 @@ The crash file says where in the code it broke. It does not hold the names of yo
 
 - Windows 10
 - screens bigger than 1280 × 1024
+- graphics cards other than one from AMD
 - phones on a cable, and taking out a USB drive
 - the screen reader, by ear
 

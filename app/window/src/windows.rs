@@ -12,6 +12,7 @@ use std::ptr::{null, null_mut};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::thread::JoinHandle;
 
 type Handle = *mut c_void;
 type Object = *mut c_void;
@@ -129,6 +130,7 @@ unsafe extern "system" {
     fn ShowWindow(window: Handle, how: i32) -> i32;
     fn SetForegroundWindow(window: Handle) -> i32;
     fn IsZoomed(window: Handle) -> i32;
+    fn IsWindowVisible(window: Handle) -> i32;
     fn ScreenToClient(window: Handle, at: *mut Point) -> i32;
     fn GetKeyState(key: i32) -> i16;
     fn MonitorFromPoint(at: Point, else_which: u32) -> Handle;
@@ -246,6 +248,13 @@ impl Shared {
     fn take(result: i32, object: Object) -> Option<Shared> {
         // Only made if there is one: an empty one would be given back, and that ends the program.
         (result >= 0 && !object.is_null()).then(|| Shared(object))
+    }
+
+    /// One more share of the same object.
+    fn again(&self) -> Shared {
+        // SAFETY: the object is alive, and the new share is given back once like every other. Slot 1 is AddRef.
+        unsafe { call!(self.0, 1, () -> u32,) };
+        Shared(self.0)
     }
 }
 
@@ -510,11 +519,41 @@ struct Target {
     pictures: HashMap<u64, Shared>,
 }
 
+/// The graphics card takes longer to start than everything else together. So the first pictures are made without it, and
+/// it takes over once it is ready and nothing moves.
+enum Card {
+    /// The first picture is not there yet.
+    Later,
+    /// It is getting ready on a thread of its own, which says so with `READY`.
+    Starting(JoinHandle<Option<Drawn>>),
+    Ready(Drawn),
+    /// It draws, or there is none and Windows does its work.
+    Drawing,
+}
+
+/// What draws, and what makes the shapes for it. They belong together.
+struct Drawn {
+    factory: Shared,
+    target: Target,
+}
+
+// SAFETY: none of these objects belongs to a thread. They only must not be used by two at once, and they are handed over
+// whole: the thread that made them has ended by then.
+unsafe impl Send for Drawn {}
+
+/// The letters, for the thread that gets the graphics card ready.
+struct Letters(Writer, Vec<f32>);
+
+// SAFETY: the two objects in it are Windows' text factory and a list of fonts, which any number of threads may use at once.
+// The rest is new and goes along.
+unsafe impl Send for Letters {}
+
 struct Drawer {
     factory: Shared,
     writer: Writer,
     window: Handle,
     target: Option<Target>,
+    card: Card,
     /// Shapes in dots of the screen, by their text, scale and whether their corners are put on whole dots.
     shapes: HashMap<(usize, u32, u32, bool), Option<Shared>>,
 }
@@ -549,41 +588,125 @@ fn colour(c: Colour) -> [f32; 4] {
     [part(16), part(8), part(0), 1.0]
 }
 
+fn drawing_factory() -> Option<Shared> {
+    let create = function("d2d1.dll", c"D2D1CreateFactory")?;
+    let mut factory = null_mut();
+    // SAFETY: this is the documented form of D2D1CreateFactory. 0 is "used from one thread at a time".
+    let result = unsafe {
+        let create: unsafe extern "system" fn(i32, *const Guid, *const c_void, *mut Object) -> i32 = transmute(create);
+        create(0, &D2D_FACTORY, null(), &mut factory)
+    };
+    Shared::take(result, factory)
+}
+
+/// `kind` is 0 for the graphics card, if there is one, and 1 for doing without.
+fn make_target(factory: &Shared, window: Handle, size: [u32; 2], kind: i32) -> Option<Target> {
+    // 96 dots per inch: we count in dots of the screen and scale ourselves, so that edges land on whole dots.
+    let settings = TargetSettings { kind, format: [0, 0], dpi: [96.0, 96.0], usage: 0, level: 0 };
+    let window = WindowSettings { window, size, present: 0 };
+    let (mut target, mut brush) = (null_mut(), null_mut());
+    // SAFETY: slots and forms as documented, all structs are ours.
+    unsafe {
+        let result = call!(factory.0, 14, (*const TargetSettings, *const WindowSettings, *mut Object) -> i32, &settings, &window, &mut target);
+        let target = Shared::take(result, target)?;
+        let result = call!(target.0, 8, (*const [f32; 4], *const c_void, *mut Object) -> i32, &colour(0), null(), &mut brush);
+        Some(Target { brush: Shared::take(result, brush)?, target, pictures: HashMap::new() })
+    }
+}
+
+/// How big the inside of a window is, in dots.
+fn size_of_window(window: Handle) -> [u32; 2] {
+    let mut area = Box4::default();
+    // SAFETY: `area` is ours.
+    unsafe { GetClientRect(window, &mut area) };
+    [area.right.max(1) as u32, area.bottom.max(1) as u32]
+}
+
+/// Starts the graphics card for this window, and lets it draw every size of letter once where nobody sees it. What it
+/// does the first time takes long, and would be felt later.
+fn start_card(window: Handle, letters: &Letters) -> Option<Drawn> {
+    let factory = drawing_factory()?;
+    let target = make_target(&factory, window, size_of_window(window), 0)?;
+    let Letters(writer, sizes) = letters;
+    let (mut aside, mut brush) = (null_mut(), null_mut());
+    let sample = crate::wide("abcdefghijklmnopqrstuvwxyz ABCDEFGHIJKLMNOPQRSTUVWXYZ 0123456789 .,:-_()");
+    // SAFETY: slots and forms as documented. The picture aside is on the same card as the window, and begin and end
+    // belong together. If any of it fails, the card is only a little slower the first time.
+    unsafe {
+        let room = [1200f32, 900f32];
+        let result = call!(target.target.0, 12, (*const [f32; 2], *const c_void, *const c_void, i32, *mut Object) -> i32, &room, null(), null(), 0, &mut aside);
+        if let Some(aside) = Shared::take(result, aside)
+            && let Some(brush) = Shared::take(call!(aside.0, 8, (*const [f32; 4], *const c_void, *mut Object) -> i32, &colour(0x808080), null(), &mut brush), brush)
+        {
+            call!(aside.0, 48, (),);
+            // Letters are only made sharp for the screen on a solid ground, as in the window.
+            call!(aside.0, 47, (*const [f32; 4]), &colour(0xFFFFFF));
+            for &size in sizes {
+                if let Some(layout) = writer.layout(&sample, size, room[0], room[1]) {
+                    call!(aside.0, 28, ([f32; 2], Object, Object, i32), [0.0, 0.0], layout.0, brush.0, 4);
+                }
+            }
+            call!(aside.0, 49, (*mut u64, *mut u64) -> i32, null_mut(), null_mut());
+        }
+    }
+    Some(Drawn { factory, target })
+}
+
 impl Drawer {
     fn new(window: Handle) -> Option<Drawer> {
-        let create = function("d2d1.dll", c"D2D1CreateFactory")?;
-        let mut factory = null_mut();
-        // SAFETY: this is the documented form of D2D1CreateFactory. 0 is "used from one thread".
-        let result = unsafe {
-            let create: unsafe extern "system" fn(i32, *const Guid, *const c_void, *mut Object) -> i32 = transmute(create);
-            create(0, &D2D_FACTORY, null(), &mut factory)
-        };
-        Some(Drawer { factory: Shared::take(result, factory)?, writer: Writer::new()?, window, target: None, shapes: HashMap::new() })
+        Some(Drawer { factory: drawing_factory()?, writer: Writer::new()?, window, target: None, card: Card::Later, shapes: HashMap::new() })
     }
 
-    fn make_target(&mut self, size: [u32; 2]) -> Option<()> {
-        // 96 dots per inch: we count in dots of the screen and scale ourselves, so that edges land on whole dots.
-        let settings = TargetSettings { kind: 0, format: [0, 0], dpi: [96.0, 96.0], usage: 0, level: 0 };
-        let window = WindowSettings { window: self.window, size, present: 0 };
-        let (mut target, mut brush) = (null_mut(), null_mut());
-        // SAFETY: slots and forms as documented, all structs are ours.
-        unsafe {
-            let result = call!(self.factory.0, 14, (*const TargetSettings, *const WindowSettings, *mut Object) -> i32, &settings, &window, &mut target);
-            let target = Shared::take(result, target)?;
-            let result = call!(target.0, 8, (*const [f32; 4], *const c_void, *mut Object) -> i32, &colour(0), null(), &mut brush);
-            self.target = Some(Target { brush: Shared::take(result, brush)?, target, pictures: HashMap::new() });
+    /// Gets the graphics card ready while the window is already in use.
+    fn call_card(&mut self) {
+        if !matches!(self.card, Card::Later) {
+            return;
         }
-        Some(())
+        let sizes = self.writer.formats.borrow().keys().map(|&size| f32::from_bits(size)).collect();
+        let writer = Writer { factory: self.writer.factory.again(), fonts: self.writer.fonts.as_ref().map(Shared::again), formats: RefCell::default(), reach: Cell::default() };
+        let (letters, window) = (Letters(writer, sizes), self.window as usize);
+        self.card = Card::Starting(std::thread::spawn(move || {
+            let letters = letters; // all of it, not only its parts
+            let drawn = start_card(window as Handle, &letters);
+            // SAFETY: sending a message is allowed from any thread, also after the window is gone.
+            unsafe { PostMessageW(window as Handle, READY, 0, 0) };
+            drawn
+        }));
+    }
+
+    /// The thread has said that it is done.
+    fn card_ready(&mut self) {
+        if let Card::Starting(thread) = std::mem::replace(&mut self.card, Card::Drawing) {
+            // Without a graphics card everything stays as it is.
+            if let Ok(Some(drawn)) = thread.join() {
+                self.card = Card::Ready(drawn);
+            }
+        }
+    }
+
+    /// Lets the graphics card draw from now on, if it is ready. True if it just took over.
+    fn take_card(&mut self) -> bool {
+        match std::mem::replace(&mut self.card, Card::Drawing) {
+            Card::Ready(Drawn { factory, target }) => {
+                self.shapes.clear(); // they belong to the old factory
+                self.target = Some(target);
+                self.factory = factory;
+                true
+            }
+            other => {
+                self.card = other;
+                false
+            }
+        }
     }
 
     /// Draws the window once. True if there is more to come right away.
     fn frame(&mut self, app: &mut dyn App, scale: f32) -> bool {
-        let mut area = Box4::default();
-        // SAFETY: `area` is ours.
-        unsafe { GetClientRect(self.window, &mut area) };
-        let size = [area.right.max(1) as u32, area.bottom.max(1) as u32];
-        if self.target.is_none() && self.make_target(size).is_none() {
-            return false;
+        let size = size_of_window(self.window);
+        if self.target.is_none() {
+            // Something went wrong while the card was still starting: then it is taken as soon as it is there.
+            let first = if matches!(self.card, Card::Drawing) { 0 } else { 1 };
+            self.target = make_target(&self.factory, self.window, size, first).or_else(|| make_target(&self.factory, self.window, size, 1 - first));
         }
         let Some(target) = &self.target else { return false };
         let object = target.target.0;
@@ -982,6 +1105,7 @@ pub struct Window(Handle);
 const RANG: u32 = 0x8001;
 const OUT: u32 = 0x8002;
 const AGAIN: u32 = 0x8003;
+const READY: u32 = 0x8004;
 const TIMER: usize = 1;
 
 impl Window {
@@ -1142,6 +1266,7 @@ pub fn open_window(title: &str, size: [f32; 2], least: [f32; 2], make: impl FnOn
         if OleInitialize(null_mut()) >= 0 {
             RegisterDragDrop(window, Box::leak(Box::new(Catcher { table: &CATCHER.0, window })));
         }
+        state.drawer.borrow_mut().call_card();
 
         let mut message: Message = zeroed();
         while GetMessageW(&mut message, null_mut(), 0, 0) > 0 {
@@ -1149,6 +1274,8 @@ pub fn open_window(title: &str, size: [f32; 2], least: [f32; 2], make: impl FnOn
             DispatchMessageW(&message);
         }
         SetWindowLongPtrW(window, -21, 0);
+        // Closed before the card was ready: its thread ends first, so nothing is cut off in the middle.
+        state.drawer.borrow_mut().card_ready();
         true
     }
 }
@@ -1187,7 +1314,11 @@ fn draw(window: Handle, state: &State) {
         unsafe { PostMessageW(window, AGAIN, 0, 0) };
         return;
     };
-    let more = app.as_mut().is_some_and(|app| drawer.frame(app.as_mut(), state.scale.get()));
+    let mut more = app.as_mut().is_some_and(|app| drawer.frame(app.as_mut(), state.scale.get()));
+    // Between two pictures and with nothing moving, so nobody can see it happen.
+    if !more && drawer.take_card() {
+        more = app.as_mut().is_some_and(|app| drawer.frame(app.as_mut(), state.scale.get()));
+    }
     if more {
         Window(window).redraw();
     }
@@ -1229,7 +1360,10 @@ unsafe extern "system" fn on_message(window: Handle, what: u32, a: usize, b: isi
                     if state.full.replace(a == 2) != (a == 2) {
                         shadow(window, a != 2);
                     }
-                    draw(window, &state); // right away, so the picture keeps up with the edge
+                    // Right away, so the picture keeps up with the edge. Before the window shows, once is enough.
+                    if IsWindowVisible(window) != 0 {
+                        draw(window, &state);
+                    }
                 }
             }
             // The whole window is ours, also the title bar.
@@ -1372,6 +1506,13 @@ unsafe extern "system" fn on_message(window: Handle, what: u32, a: usize, b: isi
                 thank_givers(&state);
             }
             AGAIN => Window(window).redraw(),
+            READY => {
+                // Never busy here: a message only comes between two pictures. If it were, the card would just not be used.
+                if let Ok(mut drawer) = state.drawer.try_borrow_mut() {
+                    drawer.card_ready();
+                }
+                Window(window).redraw(); // and with that it takes over, if nothing moves
+            }
             OUT => take_out(window, &state),
             0x3D if b as i32 == reader::ASKED => return reader::answer(window, &state, a, b),
             0x02 => {
