@@ -100,6 +100,8 @@ impl Curve {
 #[derive(Default)]
 pub struct Card {
     key: u64,
+    /// The row it was in.
+    pub row: usize,
     /// The only one in your hand, if it has a path.
     pub path: Option<Path>,
     title: String,
@@ -137,7 +139,7 @@ impl Files {
             let minute = if pane.touched { 0 } else { now() / 600_000_000 };
             let key = number((pane.stamp, pane.held, pane.picked.len(), pane.picked_size, pane.picking, pane.touched, to, (minute, self.view.pins.len(), self.shelf.is_counting())));
             if pane.card.key != key {
-                let card = Card { key, ..self.card(index, i) };
+                let card = Card { key, row: pane.held, ..self.card(index, i) };
                 self.tabs[self.tab].panes[i].card = card;
             }
         }
@@ -585,7 +587,7 @@ fn places(s: &mut Scene, pane: &Pane, i: usize, area: Rect, header: f32, cover: 
         let r = rect(area.x + 16.0, from + TALL * n as f32, room + 8.0, TALL);
         let (mut ink, mut ground) = (s.c.ink, s.c.dial);
         // A long name goes on until something else on the dial is in its way.
-        let most = taken.iter().filter(|t| (t[1] - r.y - TALL / 2.0).abs() < 24.0).fold(room - 14.0, |most, t| most.min(t[0] - 10.0 - r.x - 46.0));
+        let most = taken.iter().filter(|t| (t[1] - r.y - TALL / 2.0).abs() < 24.0).fold(room + 4.0, |most, t| most.min(t[0] - 10.0 - r.x - 46.0));
         let words = s.p.words(&spot.name, PLACE, Some((most, 1)));
         // What shows that it is chosen always goes around the whole name.
         let around = r.w.max(46.0 + words.w + 14.0);

@@ -546,7 +546,7 @@ struct Target {
 /// The graphics card takes longer to start than everything else together. So the first pictures are made without it, and
 /// it takes over once it is ready and nothing moves.
 enum Card {
-    /// The first picture is not there yet.
+    /// The window has only just opened.
     Later,
     /// It is getting ready on a thread of its own, which says so with `READY`.
     Starting(JoinHandle<Option<Drawn>>),
@@ -573,6 +573,8 @@ struct Letters(Writer, Vec<f32>);
 unsafe impl Send for Letters {}
 
 struct Drawer {
+    /// What the first pictures are drawn with. It is made while Windows is still busy with the window.
+    early: Option<JoinHandle<Option<Drawn>>>,
     factory: Shared,
     writer: Writer,
     window: Handle,
@@ -686,7 +688,17 @@ const TRIES: u32 = 3;
 
 impl Drawer {
     fn new(window: Handle) -> Option<Drawer> {
-        Some(Drawer { factory: drawing_factory()?, writer: Writer::new()?, window, target: None, card: Card::Later, failed: 0, shapes: HashMap::new(), known: RefCell::default(), frames: 0 })
+        Some(Drawer { early: None, factory: drawing_factory()?, writer: Writer::new()?, window, target: None, card: Card::Later, failed: 0, shapes: HashMap::new(), known: RefCell::default(), frames: 0 })
+    }
+
+    /// Makes what the first pictures are drawn with, on a thread of its own.
+    fn start_early(window: Handle) -> JoinHandle<Option<Drawn>> {
+        let window = window as usize;
+        std::thread::spawn(move || {
+            let factory = drawing_factory()?;
+            let target = make_target(&factory, window as Handle, size_of_window(window as Handle), 1)?;
+            Some(Drawn { factory, target })
+        })
     }
 
     /// Gets the graphics card ready while the window is already in use.
@@ -734,6 +746,12 @@ impl Drawer {
 
     /// Draws the window once. True if there is more to come right away.
     fn frame(&mut self, app: &mut dyn App, scale: f32) -> bool {
+        // If it did not work out, the target is made below.
+        if let Some(early) = self.early.take()
+            && let Ok(Some(Drawn { factory, target })) = early.join()
+        {
+            (self.factory, self.target) = (factory, Some(target));
+        }
         let size = size_of_window(self.window);
         if self.target.is_none() {
             // Something went wrong while the card was still starting: then it is taken as soon as it is there.
@@ -1186,6 +1204,9 @@ const OUT: u32 = 0x8002;
 const AGAIN: u32 = 0x8003;
 const READY: u32 = 0x8004;
 const TIMER: usize = 1;
+/// Time to get the graphics card ready. Not sooner: while it starts, Windows is slower to show the new window.
+const CARD: usize = 2;
+const CARD_AFTER: u32 = 300;
 
 impl Window {
     pub fn redraw(&self) {
@@ -1318,7 +1339,9 @@ pub fn open_window(title: &str, size: [f32; 2], least: [f32; 2], make: impl FnOn
         if window.is_null() {
             return false;
         }
-        let Some(drawer) = Drawer::new(window) else { return false };
+        let early = Drawer::start_early(window);
+        let Some(mut drawer) = Drawer::new(window) else { return false };
+        drawer.early = Some(early);
         let state = Rc::new(State { app: RefCell::new(None), drawer: RefCell::new(drawer), scale: Cell::new(scale), sharp: Cell::new(sharp), inside: Cell::new(false), pressed: Cell::new(false), least: Cell::new(least), full: Cell::new(false), leaving: RefCell::default(), out: Cell::new(false), load: RefCell::default(), givers: RefCell::default(), reader: reader::Reader::default() });
         SetWindowLongPtrW(window, -21, Rc::as_ptr(&state) as isize);
         *state.app.borrow_mut() = Some(make(Window(window)));
@@ -1345,7 +1368,7 @@ pub fn open_window(title: &str, size: [f32; 2], least: [f32; 2], make: impl FnOn
         if OleInitialize(null_mut()) >= 0 {
             RegisterDragDrop(window, Box::leak(Box::new(Catcher { table: &CATCHER.0, window })));
         }
-        state.drawer.borrow_mut().call_card();
+        SetTimer(window, CARD, CARD_AFTER, null());
 
         let mut message: Message = zeroed();
         while GetMessageW(&mut message, null_mut(), 0, 0) > 0 {
@@ -1567,6 +1590,13 @@ unsafe extern "system" fn on_message(window: Handle, what: u32, a: usize, b: isi
                 return DefWindowProcW(window, what, a, b);
             }
             0x20 if b & 0xFFFF == 1 => return 1, // the pointer inside is ours
+            0x113 if a == CARD => {
+                // If it is busy, the timer rings again.
+                if let Ok(mut drawer) = state.drawer.try_borrow_mut() {
+                    KillTimer(window, CARD);
+                    drawer.call_card();
+                }
+            }
             0x113 if a == TIMER => {
                 KillTimer(window, TIMER);
                 tell(Event::Woke);

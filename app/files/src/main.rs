@@ -164,6 +164,10 @@ struct Pane {
     /// How far each row was from its new place when the page changed. They glide there.
     glide: HashMap<Id, f32>,
     glide_since: Instant,
+    /// When the hand last went a step, with the keys or the joystick.
+    stepped: Option<Instant>,
+    /// How this page was sorted and what was looked for.
+    asked: (Sort, Filter, Vec<u16>),
 }
 
 impl Pane {
@@ -201,6 +205,8 @@ impl Pane {
             anchor: None,
             glide: HashMap::new(),
             glide_since: Instant::now(),
+            stepped: None,
+            asked: (Sort::Newest, Filter::default(), Vec::new()),
         }
     }
 
@@ -221,7 +227,16 @@ impl Pane {
         let now = |row: &Row| if row.extra.is_some() { None } else if own.is_some() { Some(row.id) } else { index.now(row.id) };
         let mut anchor = self.anchor.filter(|_| known).and_then(|n| now(self.page.rows.get(n)?));
         // The hand stays on its thing, wherever that is now. Until the person chose one, it stays on the first.
-        let keep = self.wish.clone().or_else(|| if known && self.touched { self.held_path(index) } else { None }).or_else(|| self.card.path.clone().filter(|_| self.touched));
+        let sure = self.wish.clone().or_else(|| if known && self.touched { self.held_path(index) } else { None });
+        // What was last drawn is all that is known then. The hand may have gone on since.
+        let on = if sure.is_none() { self.held as isize - self.card.row as isize } else { 0 };
+        let keep = sure.or_else(|| self.card.path.clone().filter(|_| self.touched));
+        // On its way along the list, it also remembers what is around it.
+        let asked = (by, self.filter, self.field.text().to_vec());
+        let walks = known && self.asked == asked && self.wish.is_none() && self.stepped.is_some_and(|t| t.elapsed() < WALKS);
+        let around: Vec<(usize, Id)> = if walks { (self.held.saturating_sub(8)..self.page.rows.len().min(self.held + 9)).filter(|&n| n != self.held).filter_map(|n| Some((n, now(&self.page.rows[n])?))).collect() } else { Vec::new() };
+        self.asked = asked;
+        let was = self.held;
         let mut before = HashMap::new();
         if settle && known {
             for (n, row) in self.page.rows.iter().enumerate() {
@@ -248,15 +263,20 @@ impl Pane {
         }
         self.anchor = anchor.and_then(|id| self.page.rows.iter().position(|r| r.id == id));
         self.recount(index);
-        self.hold_again(index, keep);
+        self.hold_again(index, keep, on);
+        if same && self.wish.is_none() && !around.is_empty() {
+            let places: HashMap<Id, usize> = self.page.rows.iter().enumerate().map(|(n, r)| (r.id, n)).collect();
+            let moved = around.iter().filter_map(|(n, id)| Some(*places.get(id)? as isize - *n as isize)).collect();
+            self.held = walks_on(was, self.held, moved).min(self.page.rows.len().saturating_sub(1));
+        }
         if settle {
             let way: HashMap<Id, f32> = self.page.rows.iter().enumerate().filter_map(|(n, r)| Some((r.id, before.get(&r.id)? - self.row_top(n)))).collect();
             (self.glide, self.glide_since) = (way, Instant::now());
         }
     }
 
-    /// Puts the hand on what it should hold, if that is on the page.
-    fn hold_again(&mut self, index: &Index, keep: Option<Vec<u16>>) {
+    /// Puts the hand on what it should hold, if that is on the page, or so many rows further on.
+    fn hold_again(&mut self, index: &Index, keep: Option<Vec<u16>>, on: isize) {
         if let Some(file) = self.page.hold.take() {
             self.wish = Some(file);
             self.touched = true;
@@ -269,7 +289,7 @@ impl Pane {
         if let Some(row) = self.wish.as_ref().and_then(find) {
             (self.held, self.wish, self.touched, self.show) = (row, None, true, true);
         } else if let Some(row) = keep.as_ref().and_then(find) {
-            self.held = row;
+            self.held = row.saturating_add_signed(on);
         } else if !self.touched {
             self.held = 0;
         }
@@ -311,7 +331,7 @@ impl Pane {
     /// A page that was not here before starts at its top, with its first thing in the hand.
     fn start(&mut self) {
         (self.scroll, self.goal, self.held, self.wish) = (0.0, 0.0, 0, None);
-        (self.touched, self.show, self.hand, self.came) = (false, true, (f32::NAN, 0.0), Instant::now());
+        (self.touched, self.show, self.hand, self.came, self.stepped) = (false, true, (f32::NAN, 0.0), Instant::now(), None);
     }
 
     /// Top of a row, from the top of the list.
@@ -351,6 +371,20 @@ impl Pane {
             self.scroll_to(top + GAP + ahead - self.view);
         }
     }
+}
+
+/// So long after its last step, the hand is still on its way along the list.
+const WALKS: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Where the hand goes on. Usually with the thing it is on. But if that was just saved and jumped to the top of the
+/// list, the hand stays with the things around it, which moved by this many rows.
+fn walks_on(was: usize, now: usize, mut moved: Vec<isize>) -> usize {
+    if moved.is_empty() {
+        return now;
+    }
+    moved.sort_unstable();
+    let stays = was.saturating_add_signed(moved[(moved.len() - 1) / 2]);
+    if now.abs_diff(stays) > 2 { stays } else { now }
 }
 
 struct Tab {
@@ -1057,6 +1091,7 @@ impl Files {
         }
         let to = (on + by).clamp(0, rows as isize - 1) as usize;
         (me.held, me.touched, me.wish) = (to, true, None);
+        me.stepped = Some(Instant::now());
         me.show_more(to);
         self.focus = Act::Row(at, to);
         self.window.redraw();
@@ -1691,6 +1726,17 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_hand_walks_on() {
+        // Nothing moved, or new things came above.
+        assert_eq!((walks_on(24, 24, vec![0; 16]), walks_on(24, 29, vec![5; 16])), (24, 29));
+        // The thing in the hand jumped to the top, and the ones above it moved down by one.
+        assert_eq!(walks_on(24, 3, [vec![1; 8], vec![0; 8]].concat()), 24);
+        // A neighbour jumped: the hand has nothing to do with that.
+        assert_eq!(walks_on(24, 25, [vec![1; 8], vec![-25], vec![0; 7]].concat()), 25);
+        assert_eq!(walks_on(4, 4, Vec::new()), 4);
+    }
 
     /// A big folder that keeps changing: the list is tidied again and again, and every thing in it gets a new number.
     #[test]

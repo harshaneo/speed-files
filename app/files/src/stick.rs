@@ -62,13 +62,20 @@ pub fn room(big: bool) -> f32 {
     size(big).0 + if big { 22.0 } else { 14.0 }
 }
 
-fn toward(x: f32, y: f32) -> usize {
+/// Pulled by hand, it has to go clearly sideways to leave the page: a slanted pull still means up or down.
+fn toward(x: f32, y: f32, pulled: bool) -> usize {
+    let aside = x.abs() >= y.abs() * if pulled { 1.6 } else { 1.0 };
     match () {
-        _ if x.abs() >= y.abs() && x < 0.0 => BACK,
-        _ if x.abs() >= y.abs() => FORWARD,
+        _ if aside && x < 0.0 => BACK,
+        _ if aside => FORWARD,
         _ if y < 0.0 => UP,
         _ => DOWN,
     }
+}
+
+/// Whether it is now on the other side of where it was pushed to. A quick hand is never seen in the middle.
+fn turned(out: usize, x: f32, y: f32) -> bool {
+    x * TO[out].0 + y * TO[out].1 <= -RESTS
 }
 
 impl Files {
@@ -95,10 +102,11 @@ impl Files {
         if stick.grip.is_some() {
             (stick.at, stick.speed) = (stick.goal, (0.0, 0.0));
         }
-        let to = toward(dx, dy);
-        if far < RESTS {
+        let to = toward(dx, dy, stick.grip.is_some());
+        if far < RESTS || stick.out.is_some_and(|out| turned(out, dx, dy)) {
             stick.out = None;
-        } else if far >= FIRES && stick.out.is_none() {
+        }
+        if far >= FIRES && stick.out.is_none() {
             (stick.out, stick.press) = (Some(to), false);
             stick.times = 0;
             stick.again = matches!(to, UP | DOWN).then(|| Instant::now() + WAITS);
@@ -288,4 +296,21 @@ pub fn draw(s: &mut Scene, pane: &Pane, i: usize, x: f32, y: f32, big: bool) {
 pub fn write(s: &mut Scene, words: &str, x: f32, y: f32, room: f32) {
     let words = s.p.words(&wide(words), PLAIN, Some((room, 1)));
     s.p.write(&words, x, y, s.c.ink);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn it_goes_where_it_is_pushed() {
+        assert_eq!([toward(0.0, 20.0, true), toward(0.0, -20.0, true), toward(-20.0, 0.0, true), toward(20.0, 0.0, true)], [DOWN, UP, BACK, FORWARD]);
+        // A slanted pull goes along the list. On an arrow, what counts is which one it is.
+        assert_eq!([toward(-22.0, 20.0, true), toward(22.0, -20.0, true), toward(-30.0, 12.0, true)], [DOWN, UP, BACK]);
+        assert_eq!([toward(-22.0, 20.0, false), toward(22.0, -20.0, false)], [BACK, FORWARD]);
+        // From one side to the other in one go, without ever being seen in the middle.
+        assert!(turned(DOWN, 0.0, -30.0) && turned(UP, 5.0, 30.0) && turned(BACK, 20.0, 0.0) && turned(FORWARD, -20.0, 3.0));
+        // Drifting aside on the way is no turn.
+        assert!(!turned(DOWN, 60.0, 30.0) && !turned(DOWN, -70.0, 2.0) && !turned(UP, 40.0, -12.0));
+    }
 }
