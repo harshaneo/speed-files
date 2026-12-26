@@ -47,6 +47,19 @@ pub fn text(name: &[u8]) -> String {
     String::from_utf16_lossy(&units)
 }
 
+/// One bit for each letter in a plain name. A name without all the letters of a word cannot hold that word, and this
+/// says so without looking at the name itself.
+pub fn letters(plain: &[u8]) -> u32 {
+    plain.iter().fold(0, |all, &b| {
+        all | 1 << match b {
+            b'a'..=b'z' => b - b'a',
+            b'0'..=b'9' => 26 + b % 4,
+            b'.' | b' ' | b'_' | b'-' => 30,
+            _ => 31,
+        }
+    })
+}
+
 /// Adds the plain form: small letters, no accents. "Résumé" and "RESUME" both become "resume".
 pub fn push_plain(name: &[u16], out: &mut Vec<u8>) {
     if name.iter().all(|&c| c < 0x80) {

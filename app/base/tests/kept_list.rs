@@ -83,10 +83,26 @@ macro_rules! keeping {
     };
 }
 
+/// The same list, as if the drive had no journal. Then every folder is looked at again.
+fn without_journals(kept: &Mutex<Option<Vec<u8>>>) {
+    let mut bytes = kept.lock().unwrap();
+    let list = speed_base::kept::unpack(bytes.as_ref().unwrap()).unwrap();
+    *bytes = Some(speed_base::kept::pack(&list.index, &list.places, &[], list.time));
+}
+
 #[test]
 fn what_changed_while_closed_is_put_right() {
     keeping!(KEPT);
-    let place = Place::new("kept");
+    closed_and_opened(Place::new("kept"), &KEPT, || KEEPING, true);
+}
+
+#[test]
+fn what_changed_while_closed_is_put_right_without_a_journal() {
+    keeping!(KEPT);
+    closed_and_opened(Place::new("kept-without"), &KEPT, || KEEPING, false);
+}
+
+fn closed_and_opened(place: Place, kept: &Mutex<Option<Vec<u8>>>, keeping: fn() -> Keeping, journals: bool) {
     for a in 0..20 {
         for b in 0..10 {
             place.put(&format!(r"folder {a}\sub {b}\file {b}.txt"), a + b);
@@ -97,13 +113,16 @@ fn what_changed_while_closed_is_put_right() {
     let me = std::env::var("USERNAME").unwrap();
     let rule = |args: &[&str]| assert!(Command::new("icacls").arg(&shut).args(args).output().unwrap().status.success());
 
-    let shelf = place.open(KEEPING);
+    let shelf = place.open(keeping());
     wait(&shelf);
     let before = place.fresh();
     assert!(whole(&shelf.index.read().unwrap()) == before);
-    wait_for_a_list(&KEPT);
-    assert!(whole(&speed_base::kept::unpack(&load().unwrap()).unwrap().index) == before);
+    wait_for_a_list(kept);
+    assert!(whole(&speed_base::kept::unpack(kept.lock().unwrap().as_ref().unwrap()).unwrap().index) == before);
     drop(shelf);
+    if !journals {
+        without_journals(kept);
+    }
 
     // All kinds of changes, while nobody is looking.
     let at = |name: &str| place.0.join(name);
@@ -121,7 +140,7 @@ fn what_changed_while_closed_is_put_right() {
     assert!(Command::new("attrib").arg("+s").arg(at(r"folder 8\sub 1\file 1.txt")).status().unwrap().success());
     rule(&["/deny", &format!("{me}:(RD)")]);
 
-    let shelf = place.open(KEEPING);
+    let shelf = place.open(keeping());
     // The folder on the screen is right long before the rest.
     shelf.look_at(vec![place.wide(r"new\deep")]);
     wait(&shelf);
@@ -132,6 +151,51 @@ fn what_changed_while_closed_is_put_right() {
     }
     assert_eq!(ours.len(), fresh.len());
     assert!(ours != before);
+}
+
+/// Windows says which folders changed, so a start does not have to look at the others.
+#[test]
+fn the_journal_says_what_changed() {
+    use speed_base::windows::{changed_since, reached};
+    let place = Place::new("journal");
+    (0..30).for_each(|n| place.put(&format!(r"{n}\a.txt"), n));
+    let letter = place.wide("")[0] as u8 as char;
+    let Some(from) = reached(letter) else { return println!("no journal on this drive") };
+    place.put(r"3\a.txt", 99);
+    place.put(r"4\new\b.txt", 1);
+    fs::remove_file(place.0.join(r"5\a.txt")).unwrap();
+    fs::rename(place.0.join("6"), place.0.join("60")).unwrap();
+    fs::remove_dir_all(place.0.join("7")).unwrap();
+    let changed = changed_since(letter, from, usize::MAX).expect("it should all be there");
+    let is_in = |name: &str| changed.contains(&place.wide(name));
+    for name in ["", "3", "4", r"4\new", "5", "60"] {
+        assert!(is_in(name), "{name}");
+    }
+    assert!(!["1", "2", "6", "7", "20"].iter().any(|n| is_in(n)));
+    // Nothing is said for sure about another journal, or about what it does not have.
+    assert!(changed_since(letter, speed_base::windows::Reached { journal: from.journal ^ 1, ..from }, usize::MAX).is_none());
+    assert!(changed_since(letter, speed_base::windows::Reached { next: u64::MAX, ..from }, usize::MAX).is_none());
+    assert!(changed_since(letter, from, 1).is_none());
+}
+
+#[test]
+fn a_file_with_holes_counts_for_the_room_it_takes() {
+    let place = Place::new("holes");
+    place.put("full.bin", 300_000);
+    let at = place.0.join("holes.bin");
+    fs::write(&at, [1; 1000]).unwrap();
+    assert!(Command::new("fsutil").args(["sparse", "setflag"]).arg(&at).status().unwrap().success());
+    fs::OpenOptions::new().write(true).open(&at).unwrap().set_len(1 << 33).unwrap();
+    // Nothing but a hole. It is not empty for that.
+    let hole = place.0.join("hole.bin");
+    fs::write(&hole, "").unwrap();
+    assert!(Command::new("fsutil").args(["sparse", "setflag"]).arg(&hole).status().unwrap().success());
+    fs::OpenOptions::new().write(true).open(&hole).unwrap().set_len(1 << 33).unwrap();
+    let all = place.fresh();
+    let size = |name: &str| all.iter().find(|(path, _)| path.ends_with(&name.encode_utf16().chain([92]).collect::<Vec<_>>()) || path.ends_with(&name.encode_utf16().collect::<Vec<_>>())).unwrap().1.0;
+    assert_eq!(size("full.bin"), 300_000);
+    assert!((1..1 << 20).contains(&size("holes.bin")), "{}", size("holes.bin"));
+    assert_eq!(size("hole.bin"), 1);
 }
 
 #[test]
@@ -179,6 +243,9 @@ fn changes_during_the_check_are_not_lost() {
     for round in 0..12 {
         // So that the check has something to do as well.
         place.put(&format!(r"{}\while closed {round}\x.txt", round * 3), round);
+        if round % 2 == 0 {
+            without_journals(&KEPT);
+        }
         let shelf = place.open(KEEPING);
         while shelf.age() == 0 {
             std::thread::yield_now();

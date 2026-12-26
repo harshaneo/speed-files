@@ -7,10 +7,10 @@ use crate::draw::{Colours, NEW, PLAIN, SMALL, Scene, TALL, ease, mix, number, pl
 use crate::glance::Glance;
 use crate::hands::Do;
 use crate::kinds::{self, Kind};
-use crate::page::{self, Body, Page, Place, Row, SINCE, SOUGHT, Sort, WHERE};
+use crate::page::{self, Body, HOW_FAR, Page, Place, Row, SINCE, SOUGHT, Sort, WHERE};
 use crate::read::{self, Reader, Text};
 use crate::{Act, Files, Pane, elsewhere, say, stick};
-use speed_base::index::{FOLDER, HIDDEN, Id, Index, LINK, ONLINE};
+use speed_base::index::{FOLDER, HIDDEN, Id, Index, LINK, READ, ONLINE};
 use speed_base::names;
 use speed_base::windows::{local, now};
 use speed_change::Path;
@@ -124,9 +124,14 @@ pub struct Card {
     read: Option<(Path, u64)>,
 }
 
+/// Counting what is in a folder stops here, so that no one waits for it.
+const DEEP: usize = 50_000;
+/// With more picked things than this, nobody counts what is in each of them.
+const PICKED: usize = 200;
+
 /// What is done most stands first, always in the same order.
 fn order(act: Do) -> Option<usize> {
-    let all = [Do::Move, Do::Copy, Do::Rename, Do::Delete, Do::OpenWith, Do::Unpack, Do::Pack, Do::InTab, Do::Show, Do::CopyPath, Do::Pin, Do::Unpin, Do::TakeOut];
+    let all = [Do::Move, Do::Copy, Do::Rename, Do::Delete, Do::OpenWith, Do::Unpack, Do::Pack, Do::InTab, Do::Biggest, Do::Show, Do::CopyPath, Do::Pin, Do::Unpin, Do::TakeOut];
     all.iter().position(|&a| a == act)
 }
 
@@ -184,6 +189,22 @@ impl Files {
         if several {
             card.title = say::many(pane.picked.len(), "thing");
             card.fact = if pane.picked_size > 0 { format!("{} together.", say::size(pane.picked_size)) } else { String::new() };
+            // With folders among them, it helps to know how much that really is.
+            if (2..=PICKED).contains(&pane.picked.len()) {
+                let ids: Vec<Id> = pane.picked.iter().filter_map(|p| its.lookup(p)).collect();
+                let (mut files, mut deep, mut cut) = (0, false, false);
+                for &id in &ids {
+                    if its.get(id).flags & (FOLDER | LINK) == FOLDER && its.get(id).is(READ) {
+                        let all = its.deep(id, page.hidden, DEEP);
+                        (files, deep, cut) = (files + all.0, true, cut || all.2);
+                    } else {
+                        files += 1;
+                    }
+                }
+                if deep && !cut && files > 0 && page.from().is_none() {
+                    card.fact = format!("{} in all. {}", say::many(files, "file"), card.fact).trim_end().into();
+                }
+            }
             card.lines = pane.picked.iter().take(NAMES).map(|p| plain(speed_change::name_of(p))).collect();
             card.rest = pane.picked.len().checked_sub(NAMES + 1).map(|n| format!("And {} more.", n + 1));
             if let [one] = &pane.picked.iter().take(2).collect::<Vec<_>>()[..] {
@@ -214,6 +235,13 @@ impl Files {
             let size = page::size(page, its, row);
             let kind = if e.is(FOLDER) { page::inside(page, its, row) } else { kinds::called(&name) };
             facts.push(if size.is_empty() { upper(&kind) } else { format!("{}, {size}", upper(&kind)) });
+            // How much is in it all the way down, if that is more than what one sees first.
+            if e.flags & (FOLDER | LINK) == FOLDER && page.from().is_none() {
+                let (files, folders, cut) = its.deep(row.id, page.hidden, DEEP);
+                if folders > 0 && files > 0 {
+                    facts.push(if cut { "Very many files in all".into() } else { format!("{} in all", say::many(files, "file")) });
+                }
+            }
             let when = say::when(e.time, today);
             if !when.is_empty() {
                 facts.push(format!("Changed {when}"));
@@ -455,6 +483,9 @@ fn buttons(pane: &Pane, i: usize) -> [Vec<(String, Act, bool)>; 2] {
         more.push((time.into(), Act::Sift(i, 1), filter.time.is_some()));
         if pane.finding() {
             more.push((WHERE[filter.inside as usize].1.into(), Act::Sift(i, 2), filter.inside));
+            if matches!(pane.place, Place::At(_)) && page.from().is_none() && crate::elsewhere::key(&pane.place).is_none() {
+                more.push((HOW_FAR[filter.here as usize].1.into(), Act::Sift(i, 3), filter.here));
+            }
         }
     }
     if pane.made_in().is_some() {
@@ -629,7 +660,7 @@ fn places(s: &mut Scene, pane: &Pane, i: usize, area: Rect, header: f32, cover: 
 /// How much is free, as a watch shows how long it will still run.
 fn gauge(s: &mut Scene, pane: &Pane, r: Rect) {
     let letter = match &pane.place {
-        Place::At(at) | Place::Zip(at, _) if at.get(1) == Some(&58) => at.first().copied(),
+        Place::At(at) | Place::Biggest(at) | Place::Zip(at, _) if at.get(1) == Some(&58) => at.first().copied(),
         _ => None,
     };
     let these: Vec<_> = pane.page.drives.iter().filter(|d| letter.is_none_or(|l| (d.letter as u16) == l)).collect();

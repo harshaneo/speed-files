@@ -178,6 +178,7 @@ fn called(place: &Place, pane: &Pane) -> String {
         _ if known.is_some() => text(known.map_or(&[], |k| &k[..])),
         Place::Home => "This PC".into(),
         Place::JustUsed => "Just used".into(),
+        Place::Biggest(_) => "Biggest files".into(),
         Place::At(path) => text(name_of(path)),
         Place::Zip(zip, inside) => text(name_of(if inside.is_empty() { zip } else { inside })),
     }

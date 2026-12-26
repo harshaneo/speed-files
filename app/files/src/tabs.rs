@@ -19,6 +19,7 @@ const SORTS: [(Sort, &str); 3] = [(Sort::Newest, "newest"), (Sort::Name, "name")
 pub fn pack(tabs: &[Tab], now: usize, stays: impl Fn(&[u16]) -> bool) -> Vec<u16> {
     let may = |pane: &Pane| match &pane.place {
         Place::At(at) => stays(at),
+        Place::Biggest(at) => at.is_empty() || stays(at),
         Place::Zip(..) => false,
         Place::Home | Place::JustUsed => true,
     };
@@ -38,6 +39,8 @@ pub fn pack(tabs: &[Tab], now: usize, stays: impl Fn(&[u16]) -> bool) -> Vec<u16
             let sort = SORTS.iter().find(|s| s.0 == pane.sort).map_or("newest", |s| s.1);
             let place = match &pane.place {
                 Place::At(at) if stays(at) => at.clone(),
+                // It opens as the folder it is about.
+                Place::Biggest(at) if !at.is_empty() && stays(at) => at.clone(),
                 Place::JustUsed => wide("used"),
                 _ => wide("home"),
             };

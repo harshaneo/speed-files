@@ -1,8 +1,9 @@
 //! The only file that talks to Windows, and the only one with `unsafe` in it. On our own OS this file is
 //! replaced and the rest stays.
 //!
-//! Every call declared here only asks for information. Folders are opened with the right to list them and no
-//! other right, so Windows itself refuses any change made through this file.
+//! Every call declared here only asks for information. Folders are opened with the right to list them, drives with
+//! the right to pass through, and nothing with any other right, so Windows itself refuses any change made through
+//! this file.
 #![allow(unsafe_code)]
 
 use std::ffi::c_void;
@@ -25,6 +26,7 @@ unsafe extern "system" {
     fn FoldStringW(flags: u32, from: *const u16, from_len: i32, to: *mut u16, to_len: i32) -> i32;
     fn ReadDirectoryChangesW(folder: Handle, buffer: *mut c_void, bytes: u32, deep: i32, what: u32, wrote: *mut u32, overlapped: *mut c_void, done: *const c_void) -> i32;
     fn DeviceIoControl(device: Handle, question: u32, input: *const c_void, input_len: u32, output: *mut c_void, output_len: u32, wrote: *mut u32, overlapped: *mut c_void) -> i32;
+    fn OpenFileById(drive: Handle, which: *const c_void, access: u32, share: u32, security: *const c_void, flags: u32) -> Handle;
     fn GetFinalPathNameByHandleW(file: Handle, path: *mut u16, len: u32, how: u32) -> u32;
     fn GetSystemTimeAsFileTime(time: *mut u64);
     fn GetCurrentThread() -> Handle;
@@ -62,6 +64,8 @@ const BAD_DATA: u32 = 13;
 pub const FOLDER: u32 = 0x10;
 pub const HIDDEN: u32 = 0x2;
 pub const SYSTEM: u32 = 0x4;
+/// A file with holes in it. It says how long it is, not how much room it takes.
+pub const HAS_HOLES: u32 = 0x200; // FILE_ATTRIBUTE_SPARSE_FILE
 pub const POINTS_ELSEWHERE: u32 = 0x400; // FILE_ATTRIBUTE_REPARSE_POINT
 pub const NOT_ON_THIS_PC: u32 = 0x1000 | 0x0004_0000 | 0x0040_0000; // offline, or fetched when opened
 /// Set in the tag of anything that is only another name for a place elsewhere: junctions and links.
@@ -71,6 +75,8 @@ pub const ANOTHER_NAME: u32 = 0x2000_0000;
 pub struct Found<'a> {
     pub name: &'a [u16],
     pub size: u64,
+    /// The room it takes on the drive.
+    pub room: u64,
     /// When it was last changed, in tenths of a microsecond since 1601.
     pub time: u64,
     pub attributes: u32,
@@ -145,7 +151,7 @@ fn take_apart(data: &[u8], name: &mut Vec<u16>, own: &mut u64, each: &mut impl F
         if name[..] == [46] {
             *own = n8(24)?; // the folder itself comes first, as "."
         } else if name[..] != [46, 46] {
-            each(Found { name, size: n8(40)?, time: n8(24)?, attributes: n4(56)?, tag: n4(64)? });
+            each(Found { name, size: n8(40)?, room: n8(48)?, time: n8(24)?, attributes: n4(56)?, tag: n4(64)? });
         }
         if next == 0 {
             return Some(());
@@ -290,6 +296,130 @@ impl Watch {
     }
 }
 
+/// How far the change journal of a drive has come. Windows writes down there what changed on the drive, also while no
+/// app of ours is open.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Reached {
+    /// The number of the journal. Another one means that it was started afresh. 0 if there is none.
+    pub journal: u64,
+    pub next: u64,
+}
+
+/// Opened with the right to pass through and nothing else. That is enough to ask for the journal, for anybody.
+fn open_drive(letter: char) -> Option<Open> {
+    const PASS_THROUGH: u32 = 0x20; // FILE_TRAVERSE
+    let path = [92, 92, 46, 92, letter as u16, 58, 0]; // \\.\C:
+    // SAFETY: `path` ends in 0.
+    let handle = unsafe { CreateFileW(path.as_ptr(), PASS_THROUGH, SHARE_ALL, null(), OPEN_EXISTING, 0, null_mut()) };
+    (handle != INVALID).then(|| Open(handle))
+}
+
+/// Where the journal of a drive starts, and how far it is. None if the drive has none.
+fn journal_of(drive: &Open) -> Option<(u64, Reached)> {
+    const QUERY: u32 = 0x0009_00F4; // FSCTL_QUERY_USN_JOURNAL
+    let (mut answer, mut wrote) = ([0u64; 10], 0);
+    // SAFETY: `answer` is ours and passed with its true length.
+    let ok = unsafe { DeviceIoControl(drive.0, QUERY, null(), 0, answer.as_mut_ptr().cast(), 80, &mut wrote, null_mut()) };
+    (ok != 0 && wrote >= 24).then_some((answer[1], Reached { journal: answer[0], next: answer[2] }))
+}
+
+pub fn reached(letter: char) -> Option<Reached> {
+    Some(journal_of(&open_drive(letter)?)?.1)
+}
+
+/// The folders of a drive in which anything changed since then, as plain paths. None if the journal cannot say it for
+/// sure, or if there are more than `most`.
+pub fn changed_since(letter: char, since: Reached, most: usize) -> Option<Vec<Vec<u16>>> {
+    const READ: u32 = 0x0009_03AB; // FSCTL_READ_UNPRIVILEGED_USN_JOURNAL
+    let drive = open_drive(letter)?;
+    let (first, now) = journal_of(&drive)?;
+    // Old pages are thrown away when it gets full.
+    if since.journal == 0 || now.journal != since.journal || since.next < first || since.next > now.next {
+        return None;
+    }
+    let (mut folders, mut at) = (std::collections::HashSet::new(), since.next);
+    let mut space = vec![0u64; 32768];
+    while at < now.next {
+        let mut ask = [0u8; 48];
+        ask[..8].copy_from_slice(&at.to_le_bytes());
+        ask[8..12].copy_from_slice(&u32::MAX.to_le_bytes()); // every kind of change
+        ask[32..40].copy_from_slice(&now.journal.to_le_bytes());
+        ask[40..42].copy_from_slice(&2u16.to_le_bytes());
+        ask[42..44].copy_from_slice(&2u16.to_le_bytes());
+        let mut wrote = 0;
+        // SAFETY: both are ours and passed with their true lengths.
+        let ok = unsafe { DeviceIoControl(drive.0, READ, ask.as_ptr().cast(), 48, space.as_mut_ptr().cast(), size_of_val(&*space) as u32, &mut wrote, null_mut()) };
+        if ok == 0 {
+            return None;
+        }
+        // SAFETY: any u64 is eight valid bytes, and the slice covers memory of ours.
+        let data = unsafe { std::slice::from_raw_parts(space.as_ptr().cast::<u8>(), size_of_val(&*space).min(wrote as usize)) };
+        let next = take_journal_apart(data, &mut folders)?;
+        if folders.len() > most {
+            return None;
+        }
+        if next <= at {
+            break;
+        }
+        at = next;
+    }
+    folders.into_iter().filter_map(|number| path_of(&drive, number).transpose()).collect::<Result<_, _>>().ok()
+}
+
+/// Gives where to read on, and adds the numbers of the folders in which something changed.
+fn take_journal_apart(data: &[u8], folders: &mut std::collections::HashSet<u64>) -> Option<u64> {
+    let n4 = |at: usize| Some(u32::from_le_bytes(data.get(at..at + 4)?.try_into().ok()?));
+    let n8 = |at: usize| Some(u64::from_le_bytes(data.get(at..at + 8)?.try_into().ok()?));
+    let next = n8(0)?;
+    let mut at = 8;
+    while at < data.len() {
+        let len = n4(at)? as usize;
+        if len < 60 || n4(at + 4)? & 0xFFFF != 2 {
+            return None;
+        }
+        folders.insert(n8(at + 16)?);
+        // A folder that came from somewhere else, or that was opened up to us, has to be looked into as well.
+        if n4(at + 52)? & FOLDER != 0 {
+            folders.insert(n8(at + 8)?);
+        }
+        at += len;
+    }
+    Some(next)
+}
+
+/// The plain path of a folder by its number. Ok(None) if it is not there any more, or not for us to see.
+fn path_of(drive: &Open, number: u64) -> Result<Option<Vec<u16>>, ()> {
+    let which = [24u64, number, 0]; // how long this is, and a plain number
+    // SAFETY: `which` has the size Windows expects. No rights are asked for: we only want to know where it is.
+    let handle = unsafe { OpenFileById(drive.0, which.as_ptr().cast(), 0, SHARE_ALL, null(), FOLDERS_TOO) };
+    if handle == INVALID {
+        return match last_error() {
+            2 | 3 | 5 | 87 => Ok(None), // 87 is what it says about a number that is not in use
+            _ => Err(()),
+        };
+    }
+    let path = final_path(&Open(handle)).ok_or(())?;
+    // Windows keeps things of its own beside the folders. They have no letter in front.
+    Ok((path.get(5) == Some(&58)).then(|| path[4..].strip_suffix(&[92]).unwrap_or(&path[4..]).to_vec()))
+}
+
+fn final_path(file: &Open) -> Option<Vec<u16>> {
+    let mut path = vec![0u16; 600];
+    for _ in 0..2 {
+        // SAFETY: the space is ours and passed with its true length.
+        let len = unsafe { GetFinalPathNameByHandleW(file.0, path.as_mut_ptr(), path.len() as u32, 0) } as usize;
+        if len == 0 {
+            return None;
+        }
+        if len < path.len() {
+            path.truncate(len);
+            return Some(path);
+        }
+        path.resize(len + 1, 0);
+    }
+    None
+}
+
 /// When a file or folder was last changed, also if we may not look inside. 0 if Windows does not say.
 pub fn date_of(path: &[u16]) -> u64 {
     use std::os::windows::{ffi::OsStringExt, fs::MetadataExt};
@@ -304,11 +434,9 @@ pub fn leads_to(link: &[u16]) -> Option<Vec<u16>> {
     if handle == INVALID {
         return None;
     }
-    let (file, mut found) = (Open(handle), vec![0u16; 32768]);
-    // SAFETY: the space is ours and passed with its true length.
-    let len = unsafe { GetFinalPathNameByHandleW(file.0, found.as_mut_ptr(), found.len() as u32, 0) } as usize;
+    let found = final_path(&Open(handle))?;
     // Without the \\?\ in front. A place in the network has more there, and is not in our index.
-    (len > 4 && len < found.len() && found.get(5) == Some(&58)).then(|| found[4..len].to_vec())
+    (found.get(5) == Some(&58)).then(|| found[4..].to_vec())
 }
 
 /// A moment on the clock and calendar of the person using the PC.

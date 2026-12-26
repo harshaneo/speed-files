@@ -34,6 +34,7 @@ impl Sift<'_> {
 }
 
 /// Every word typed must be somewhere in the name. Big and small letters and accents make no difference.
+/// A word with a `*` in it is what the whole name looks like: `*.jpg` ends with .jpg, and `IMG*` starts with IMG.
 pub fn find(index: &Index, typed: &str, most: usize) -> Hits {
     find_only(index, typed, most, Sift::default())
 }
@@ -62,8 +63,11 @@ pub fn find_only(index: &Index, typed: &str, most: usize, sift: Sift) -> Hits {
 
 fn look(index: &Index, part: &[Entry], from: Id, whole: &[u8], words: &[&[u8]], most: usize, sift: Sift) -> (usize, Vec<Rank>) {
     let (mut total, mut best, never) = (0, Vec::new(), sift.never());
+    let looks = words.iter().any(|w| w.contains(&b'*'));
+    let letters = names::letters(&words.concat().into_iter().filter(|&b| b != b'*').collect::<Vec<_>>());
+    let place = |name: &[u8], word: &[u8]| if looks && word.contains(&b'*') { looks_like(name, word).then_some(0) } else { place(name, word) };
     for (i, e) in part.iter().enumerate() {
-        if e.is(never) {
+        if e.letters & letters != letters || e.is(never) {
             continue;
         }
         let (id, name) = (from + i as Id, index.plain_of(e));
@@ -90,20 +94,48 @@ pub fn newest(index: &Index, most: usize, until: u64) -> Vec<Id> {
 }
 
 pub fn newest_only(index: &Index, most: usize, until: u64, sift: Sift) -> Vec<Id> {
-    let (mut best, never): (Vec<(Reverse<u64>, Id)>, u16) = (Vec::new(), sift.never() | QUIET | FOLDER | LINK);
+    files_with_most(index, most, sift, QUIET, |e| if e.time > until { None } else { Some(e.time) })
+}
+
+/// The biggest files, biggest first. What belongs to Windows and to apps counts too, because it takes room as well.
+pub fn biggest_only(index: &Index, most: usize, sift: Sift) -> Vec<Id> {
+    files_with_most(index, most, sift, 0, |e| if e.size == 0 { None } else { Some(e.size) })
+}
+
+fn files_with_most(index: &Index, most: usize, sift: Sift, but: u16, number: impl Fn(&Entry) -> Option<u64>) -> Vec<Id> {
+    let (mut best, never): (Vec<(Reverse<u64>, Id)>, u16) = (Vec::new(), sift.never() | but | FOLDER | LINK);
+    // Once there are enough, whatever is less than the last of them need not be looked at any further.
+    let mut least = 0;
     for (id, e) in index.entries().iter().enumerate() {
-        if e.is(never) || e.time > until || sift.only.is_some_and(|only| !only(id as Id, e)) {
+        if e.is(never) {
             continue;
         }
-        best.push((Reverse(e.time), id as Id));
+        let Some(number) = number(e).filter(|&n| n >= least) else { continue };
+        if sift.only.is_some_and(|only| !only(id as Id, e)) {
+            continue;
+        }
+        best.push((Reverse(number), id as Id));
         if best.len() >= most.max(1024) * 2 {
             best.select_nth_unstable(most);
             best.truncate(most);
+            least = best.iter().map(|b| b.0.0).min().unwrap_or(0);
         }
     }
     best.sort_unstable();
     best.truncate(most);
     best.into_iter().map(|b| b.1).collect()
+}
+
+/// Whether the whole name is like this, where every `*` stands for anything or nothing.
+fn looks_like(name: &[u8], word: &[u8]) -> bool {
+    let mut parts = word.split(|&b| b == b'*');
+    let Some(mut rest) = name.strip_prefix(parts.next().unwrap_or_default()) else { return false };
+    let Some(last) = parts.next_back() else { return rest.is_empty() };
+    for part in parts.filter(|p| !p.is_empty()) {
+        let Some(at) = place(rest, part) else { return false };
+        rest = &rest[at + part.len()..];
+    }
+    rest.ends_with(last)
 }
 
 /// Where `word` first is in `name`.
@@ -133,6 +165,16 @@ mod tests {
         let only = |id: Id, _: &Entry| index.name(id).ends_with(b".txt");
         let sifted = |hidden, only| find_only(&index, "plan", 9, Sift { hidden, only }).total;
         assert_eq!((sifted(false, Some(&only)), sifted(true, None)), (1, 5));
+        let sorted = |typed: &str| {
+            let mut all = names(typed, 9);
+            all.sort();
+            all
+        };
+        assert_eq!(sorted("*.xlsx"), ["PLÁN 2026.xlsx", "plan 2025.xlsx"]);
+        assert_eq!(sorted("plan*"), ["PLÁN 2026.xlsx", "Plan", "plan 2025.xlsx"]);
+        assert_eq!(sorted("*plan*.X* 2026"), ["PLÁN 2026.xlsx"]);
+        assert_eq!(sorted("plan*plan"), [""; 0]);
+        assert_eq!(sorted("*").len(), 7); // the drive as well
         let mut hidden = Listing::default();
         hidden.push(&"plan b.txt".encode_utf16().collect::<Vec<_>>(), 0, 5, crate::index::HIDDEN);
         index.add(2, &hidden);

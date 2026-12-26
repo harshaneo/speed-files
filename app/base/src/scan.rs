@@ -273,7 +273,15 @@ fn is_link(found: &Found) -> bool {
 }
 
 fn size(found: &Found) -> u64 {
-    if found.attributes & win::FOLDER != 0 || is_link(found) { 0 } else { found.size }
+    match () {
+        _ if found.attributes & win::FOLDER != 0 || is_link(found) => 0,
+        // What is kept online and fetched when opened has holes too, but it is as big as it says.
+        _ if found.attributes & win::NOT_ON_THIS_PC != 0 => found.size,
+        // It can say it is far bigger than the whole drive, while there is next to nothing in it. Never 0, or it
+        // would be called empty.
+        _ if found.attributes & win::HAS_HOLES != 0 => found.size.min(found.room.max(1)),
+        _ => found.size,
+    }
 }
 
 fn flags(found: &Found) -> u16 {

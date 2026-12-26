@@ -1,14 +1,17 @@
 //! The index of the whole PC, kept right in the background: it is filled once, and after that every change on a
 //! drive is looked at within a moment.
 //!
-//! An app can keep the list between starts. Then it is there at once the next time, and every folder is looked
-//! at again right away, those on the screen first.
+//! An app can keep the list between starts. Then it is there at once the next time, and what changed since is put
+//! right straight away, what is on the screen first. Windows keeps a journal of what changed on most drives, so only
+//! those folders are looked at. On a drive without one, every folder is. A while later all of them are looked at once
+//! more in peace, so that nothing wrong can stay.
 
 use crate::index::{FOLDER, Id, Index, Listing, QUIET, READ, TOP};
 use crate::kept::{self, Kept, Mark};
 use crate::scan::{check_all, read_again, read_all, read_up_to, read_way};
-use crate::windows::{Drive, Known, Reader, Watch, drives, known_folder, now};
-use std::collections::{HashMap, HashSet};
+use crate::names;
+use crate::windows::{Drive, Known, Reached, Reader, Watch, changed_since, drives, known_folder, now, reached};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -26,6 +29,17 @@ const LONG: Duration = Duration::from_secs(2);
 const OLD_AT_START: Duration = Duration::from_secs(3600);
 const OLD_WHILE_OPEN: Duration = Duration::from_secs(1800);
 const OLD_AT_THE_END: Duration = Duration::from_secs(60);
+
+/// With more changed folders than this, looking at all of them is as fast.
+const MANY: usize = 20_000;
+/// It takes a moment until we hear of a change. By now we surely have.
+const HEARD: Duration = Duration::from_secs(10);
+/// The look at everything that was not in the journal waits until the PC has nothing better to do, and stays small.
+const IN_PEACE: Duration = Duration::from_secs(20);
+const QUIET_HELPERS: usize = 2;
+
+/// How far the journals of all drives were at one moment.
+type Journals = Vec<(char, Reached)>;
 
 /// Where an app keeps the list between starts. The base itself writes nothing.
 pub struct Keeping {
@@ -52,6 +66,10 @@ pub struct Shelf {
     wake: Condvar,
     /// Held by whoever looks at folders again, so that no two do it at once.
     looking: Mutex<()>,
+    /// Everything in the journals up to here is in the list.
+    reached: Mutex<Journals>,
+    /// All folders are being looked at in peace. Things must keep their numbers until that is done.
+    quietly: AtomicBool,
 }
 
 #[derive(Default)]
@@ -84,6 +102,8 @@ impl Shelf {
             changed: Mutex::default(),
             wake: Condvar::new(),
             looking: Mutex::new(()),
+            reached: Mutex::default(),
+            quietly: AtomicBool::new(false),
         });
         let tell: Arc<dyn Fn() + Send + Sync> = Arc::new(tell);
         let keeper = shelf.clone();
@@ -119,7 +139,12 @@ impl Shelf {
             return;
         }
         let time = now();
-        let bytes = kept::pack(&self.index.read().unwrap(), &self.marks(), time);
+        let marks = self.marks();
+        let reached: Vec<Reached> = {
+            let all = self.reached.lock().unwrap();
+            marks.iter().map(|m| all.iter().find(|r| Some(r.0) == letter(&m.0)).map(|r| r.1).unwrap_or_default()).collect()
+        };
+        let bytes = kept::pack(&self.index.read().unwrap(), &marks, &reached, time);
         if (keeping.save)(&bytes) {
             *kept_at = time;
         }
@@ -132,6 +157,13 @@ impl Shelf {
             Some(places) => places.iter().map(|p| (p.trim_end_matches('\\').to_owned(), 0)).collect(),
             None => self.drives.read().unwrap().iter().filter(|d| !d.can_leave).map(|d| (format!("{}:", d.letter), d.serial)).collect(),
         }
+    }
+
+    /// How far the journals are now.
+    fn journals(&self) -> Journals {
+        let mut letters: Vec<char> = self.marks().iter().filter_map(|m| letter(&m.0)).collect();
+        letters.dedup();
+        letters.into_iter().filter_map(|l| Some((l, reached(l)?))).collect()
     }
 
     pub fn drives(&self) -> Vec<Drive> {
@@ -185,6 +217,9 @@ impl Shelf {
 
     fn keep(self: Arc<Shelf>, tell: Arc<dyn Fn() + Send + Sync>) {
         let kept = self.keeping.as_ref().and_then(|k| kept::unpack(&(k.load)()?));
+        // Before anything is read, so that whatever changes from now on is in the journals after this.
+        let start = self.journals();
+        let old: Vec<(String, Reached)> = kept.as_ref().map(|k| k.places.iter().map(|p| p.0.clone()).zip(k.reached.iter().copied()).collect()).unwrap_or_default();
         let check = kept.is_some_and(|kept| self.take_over(kept));
         if self.places.is_none() {
             self.first_things_first();
@@ -200,13 +235,20 @@ impl Shelf {
             seen.iter().for_each(|folder| read_up_to(&self.index, folder, true));
             tell();
         }
-        self.count(all, &tell, check);
+        let (sure, unsure) = if check { self.catch_up(all, &old, &tell) } else { (Vec::new(), all) };
+        self.count(unsure, &tell, check);
+        *self.reached.lock().unwrap() = start;
         self.keep_list(OLD_AT_START);
+        if !sure.is_empty() {
+            let (shelf, tell) = (self.clone(), tell.clone());
+            std::thread::spawn(move || shelf.look_in_peace(sure, &*tell));
+        }
 
         let (mut reader, mut listing) = (Reader::default(), Listing::default());
         let mut full_look = Instant::now();
+        let mut journals: VecDeque<(Instant, Journals)> = VecDeque::new();
         loop {
-            let (now, drives) = {
+            let (now, drives, all_of_it) = {
                 let mut changed = self.changed.lock().unwrap();
                 loop {
                     let seen = changed.watching.iter().any(|f| changed.folders.contains(f));
@@ -217,27 +259,41 @@ impl Shelf {
                     changed = self.wake.wait_timeout(changed, wait).unwrap().0;
                 }
                 let drives = std::mem::take(&mut changed.drives);
-                let now: Vec<Vec<u16>> = if full_look.elapsed() >= LATER {
+                let all_of_it = full_look.elapsed() >= LATER;
+                let now: Vec<Vec<u16>> = if all_of_it {
                     full_look = Instant::now();
                     changed.folders.drain().collect()
                 } else {
                     let seen = changed.watching.clone();
                     seen.into_iter().filter(|f| changed.folders.remove(f)).collect()
                 };
-                (now, drives)
+                (now, drives, all_of_it)
             };
+            let began = Instant::now();
             if drives {
                 self.count_drives(&tell);
+            }
+            // Every change up to HEARD ago is in what we look at now.
+            if all_of_it && journals.back().is_none_or(|j| j.0.elapsed() >= HEARD) {
+                journals.push_back((began, self.journals()));
             }
             let mut any = drives;
             let looking = self.looking.lock().unwrap();
             for path in now {
                 any |= read_again(&self.index, &path, &mut reader, &mut listing);
             }
-            if self.index.read().unwrap().is_messy() {
-                let mut index = self.index.write().unwrap();
-                index.tidy();
-                self.age.fetch_add(1, SeqCst);
+            while all_of_it && let Some(j) = journals.pop_front_if(|j| began - j.0 >= HEARD) {
+                *self.reached.lock().unwrap() = j.1;
+            }
+            if !self.quietly.load(SeqCst) && self.index.read().unwrap().is_messy() {
+                // Nobody else changes the list as long as we are looking, so the window only waits for the swap.
+                let fresh = self.index.read().unwrap().tidied().0;
+                let old = {
+                    let mut index = self.index.write().unwrap();
+                    self.age.fetch_add(1, SeqCst);
+                    std::mem::replace(&mut *index, fresh)
+                };
+                drop(old);
                 any = true;
             }
             drop(looking);
@@ -278,6 +334,63 @@ impl Shelf {
         *ours = index;
         self.age.fetch_add(1, SeqCst);
         true
+    }
+
+    /// Looks at what the journals say was changed since the list was kept. Gives the places that are right now, and
+    /// those whose folders all have to be looked at.
+    fn catch_up(&self, all: Vec<Id>, old: &[(String, Reached)], tell: &Arc<dyn Fn() + Send + Sync>) -> (Vec<Id>, Vec<Id>) {
+        let (mut sure, mut unsure, mut folders) = (Vec::new(), Vec::new(), Vec::new());
+        for id in all {
+            let name = {
+                let index = self.index.read().unwrap();
+                index.now(id).filter(|&id| index.get(id).is(READ)).map(|id| names::text(index.name(id)))
+            };
+            let changed = name.and_then(|name| changed_since(letter(&name)?, old.iter().find(|o| o.0 == name)?.1, MANY));
+            match changed {
+                Some(changed) => {
+                    sure.push(id);
+                    folders.extend(changed);
+                }
+                None => unsure.push(id),
+            }
+        }
+        // A folder before what is in it.
+        folders.sort_unstable_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
+        folders.dedup();
+        let (mut reader, mut listing, mut any) = (Reader::default(), Listing::default(), false);
+        for folder in &folders {
+            let _looking = self.looking.lock().unwrap();
+            any |= read_again(&self.index, folder, &mut reader, &mut listing);
+        }
+        if any {
+            tell();
+        }
+        (sure, unsure)
+    }
+
+    /// Looks at every folder of these places, slowly, in case a journal did not say everything.
+    fn look_in_peace(&self, places: Vec<Id>, tell: &(dyn Fn() + Send + Sync)) {
+        let names: Vec<Vec<u8>> = {
+            let index = self.index.read().unwrap();
+            places.into_iter().filter_map(|id| Some(index.name(index.now(id)?).to_vec())).collect()
+        };
+        std::thread::sleep(IN_PEACE);
+        {
+            let _looking = self.looking.lock().unwrap();
+            self.quietly.store(true, SeqCst);
+        }
+        // The numbers may be others by now.
+        let places = {
+            let index = self.index.read().unwrap();
+            index.inside(TOP).filter(|&id| names.iter().any(|n| n == index.name(id))).collect()
+        };
+        let changed = AtomicBool::new(false);
+        check_all(&self.index, places, QUIET_HELPERS, &changed);
+        if changed.load(SeqCst) {
+            self.index.write().unwrap().add_up();
+            tell();
+        }
+        self.quietly.store(false, SeqCst);
     }
 
     /// The person's own folders are found before the rest, so the first page is whole straight away.
@@ -397,6 +510,13 @@ impl Shelf {
             line.extend(index.inside(id).filter(|&id| index.get(id).flags & (FOLDER | crate::index::LINK) == FOLDER));
         }
     }
+}
+
+/// The letter of the drive a place is on.
+fn letter(place: &str) -> Option<char> {
+    let mut letters = place.chars();
+    let letter = letters.next().filter(char::is_ascii_alphabetic)?;
+    (letters.next() == Some(':')).then_some(letter.to_ascii_uppercase())
 }
 
 /// The top of the list, with these places in it.

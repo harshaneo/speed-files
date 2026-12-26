@@ -54,6 +54,8 @@ pub struct Entry {
     pub(crate) name_len: u16,
     pub(crate) plain_len: u16,
     pub flags: u16,
+    /// Which letters are in the plain name; see `names::letters`.
+    pub(crate) letters: u32,
 }
 
 impl Entry {
@@ -80,6 +82,14 @@ impl Listing {
         self.plain.clear();
     }
 
+    fn name_of(&self, e: &Entry) -> &[u8] {
+        &self.names[e.name_at as usize..][..e.name_len as usize]
+    }
+
+    fn plain_of(&self, e: &Entry) -> &[u8] {
+        &self.plain[e.plain_at as usize..][..e.plain_len as usize]
+    }
+
     pub fn push(&mut self, name: &[u16], size: u64, time: u64, flags: u16) {
         let (name_at, plain_at) = (self.names.len(), self.plain.len());
         names::push(name, &mut self.names);
@@ -96,6 +106,7 @@ impl Listing {
             name_len: (self.names.len() - name_at) as u16,
             plain_len: (self.plain.len() - plain_at) as u16,
             flags,
+            letters: names::letters(&self.plain[plain_at..]),
         });
     }
 }
@@ -136,25 +147,48 @@ impl Index {
 
     /// Puts what was found into the folder it was found in. None if there is no room for it (over 4 billion bytes of names).
     pub fn add(&mut self, folder: Id, found: &Listing) -> Option<Range<Id>> {
+        self.put(folder, found, &[])
+    }
+
+    /// The same. `stayed` gives the old numbers of what was there before: its name is kept already.
+    fn put(&mut self, folder: Id, found: &Listing, stayed: &[Option<Id>]) -> Option<Range<Id>> {
         let first = Id::try_from(self.entries.len()).ok()?;
         let end = Id::try_from(self.entries.len() + found.entries.len()).ok()?;
         let (names, plain) = (u32::try_from(self.names.len()).ok()?, u32::try_from(self.plain.len()).ok()?);
         u32::try_from(self.names.len() + found.names.len()).ok()?;
         u32::try_from(self.plain.len() + found.plain.len()).ok()?;
-        self.names.extend_from_slice(&found.names);
-        self.plain.extend_from_slice(&found.plain);
+        if stayed.is_empty() {
+            self.names.extend_from_slice(&found.names);
+            self.plain.extend_from_slice(&found.plain);
+        }
         let name_of = |e: &Entry| &found.names[e.name_at as usize..][..e.name_len as usize];
         // Tools put a file with this name in folders they can make again at any time.
         if found.entries.iter().any(|e| name_of(e) == b"CACHEDIR.TAG") {
             self.mark(folder, QUIET);
         }
         let from_above = self.get(folder).flags & PASSED_DOWN;
-        self.entries.extend(found.entries.iter().map(|e| {
+        let flags = |e: &Entry| {
             let name = name_of(e);
             let of_a_tool = e.is(FOLDER) && (name.starts_with(b".") || name == b"node_modules");
-            let own = if e.is(HIDDEN) { BURIED } else { 0 } | if of_a_tool { QUIET } else { 0 };
-            Entry { name_at: names + e.name_at, plain_at: plain + e.plain_at, parent: folder, flags: e.flags | from_above | own, ..*e }
-        }));
+            e.flags | from_above | if e.is(HIDDEN) { BURIED } else { 0 } | if of_a_tool { QUIET } else { 0 }
+        };
+        if stayed.is_empty() {
+            self.entries.extend(found.entries.iter().map(|e| Entry { name_at: names + e.name_at, plain_at: plain + e.plain_at, parent: folder, flags: flags(e), ..*e }));
+        } else {
+            self.entries.reserve(found.entries.len());
+            for (e, before) in found.entries.iter().zip(stayed) {
+                let (name_at, plain_at) = match before {
+                    Some(id) => (self.get(*id).name_at, self.get(*id).plain_at),
+                    None => {
+                        let at = (self.names.len() as u32, self.plain.len() as u32); // there is room, see above
+                        self.names.extend_from_slice(name_of(e));
+                        self.plain.extend_from_slice(found.plain_of(e));
+                        at
+                    }
+                };
+                self.entries.push(Entry { name_at, plain_at, parent: folder, flags: flags(e), ..*e });
+            }
+        }
         let into = &mut self.entries[folder as usize];
         (into.first, into.count) = (first, end - first);
         into.flags |= READ;
@@ -257,10 +291,9 @@ impl Index {
             return Some(change);
         }
 
-        let was: HashMap<&[u8], Id> = old.clone().map(|id| (self.name(id), id)).collect();
-        let stayed: Vec<Option<Id>> = found.entries.iter().map(|e| was.get(name_of(e)).copied().filter(|&id| same(id, e))).collect();
-        drop(was);
-        let new = self.add(folder, found)?;
+        let mut stayed = self.stayed(old.clone(), found);
+        stayed.iter_mut().zip(&found.entries).for_each(|(before, e)| *before = before.filter(|&id| same(id, e)));
+        let new = self.put(folder, found, &stayed)?;
         self.ordered &= old.is_empty();
         for (id, before) in new.zip(stayed) {
             let goes_deeper = self.get(id).flags & (FOLDER | LINK) == FOLDER;
@@ -301,6 +334,35 @@ impl Index {
         change.any = true;
         self.add_up_from(folder);
         Some(change)
+    }
+
+    /// For everything that was found, the thing that had the same name in the folder before.
+    fn stayed(&self, old: Range<Id>, found: &Listing) -> Vec<Option<Id>> {
+        // A drive gives a folder in nearly the same order every time. So walking along both finds almost all, and only
+        // the rest has to be looked up. No two things in a folder have the same name, so both ways find the same.
+        const AHEAD: u32 = 8;
+        let (mut stayed, mut new, mut passed) = (Vec::with_capacity(found.entries.len()), Vec::new(), Vec::new());
+        let mut at = old.start;
+        for (n, e) in found.entries.iter().enumerate() {
+            let name = found.name_of(e);
+            let before = (at..old.end.min(at + AHEAD)).find(|&id| self.name(id) == name);
+            match before {
+                Some(id) => {
+                    passed.extend(at..id);
+                    at = id + 1;
+                }
+                None => new.push(n),
+            }
+            stayed.push(before);
+        }
+        passed.extend(at..old.end);
+        if !new.is_empty() && !passed.is_empty() {
+            let was: HashMap<&[u8], Id> = passed.into_iter().map(|id| (self.name(id), id)).collect();
+            for n in new {
+                stayed[n] = was.get(found.name_of(&found.entries[n])).copied();
+            }
+        }
+        stayed
     }
 
     /// Adds up one folder again, and every folder it is in.
@@ -345,13 +407,20 @@ impl Index {
         }
     }
 
-    /// Worth cleaning up: more than a quarter is leftovers.
+    /// Worth cleaning up: more than a third is leftovers.
     pub fn is_messy(&self) -> bool {
-        self.gone * 4 > self.entries.len() && self.gone > 1000
+        self.gone * 3 > self.entries.len() && self.gone > 1000
     }
 
     /// Throws the leftovers out. Every thing gets a new number: the answer gives, for each old number, the new one.
     pub fn tidy(&mut self) -> Vec<Option<Id>> {
+        let (fresh, to) = self.tidied();
+        *self = fresh;
+        to
+    }
+
+    /// The same as a new list, so that this one can be looked at all the while.
+    pub fn tidied(&self) -> (Index, Vec<Option<Id>>) {
         let alive = self.entries.len() - self.gone;
         let mut to: Vec<Option<Id>> = vec![None; self.entries.len()];
         let mut fresh = Index { entries: Vec::with_capacity(alive), names: Vec::new(), plain: Vec::new(), gone: 0, ordered: true, turns: self.turns };
@@ -378,8 +447,7 @@ impl Index {
                 to[id as usize] = self.now(id).and_then(|id| to[id as usize]);
             }
         }
-        *self = fresh;
-        to
+        (fresh, to)
     }
 
     /// The thing with this name in a folder. Big and small letters may differ, as Windows allows.
@@ -432,6 +500,41 @@ impl Index {
     pub fn inside(&self, folder: Id) -> Range<Id> {
         let e = self.get(folder);
         if e.count == LEADS_ON { 0..0 } else { e.first..e.first + e.count }
+    }
+
+    /// Whether it is somewhere in this folder, however deep.
+    pub fn is_within(&self, mut id: Id, folder: Id) -> bool {
+        while id != TOP {
+            id = self.get(id).parent;
+            if id == folder {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// How many files and how many folders are in a folder, all the way down. It stops at `most`, and then says true.
+    /// Hidden ones only count if `hidden` says so.
+    pub fn deep(&self, folder: Id, hidden: bool, most: usize) -> (usize, usize, bool) {
+        let (mut line, mut files, mut folders) = (vec![folder], 0, 0);
+        while let Some(at) = line.pop() {
+            for id in self.inside(at) {
+                let e = self.get(id);
+                if !hidden && e.is(HIDDEN) {
+                    continue;
+                }
+                if e.flags & (FOLDER | LINK) == FOLDER {
+                    folders += 1;
+                    line.push(id);
+                } else {
+                    files += 1;
+                }
+            }
+            if files + folders >= most {
+                return (files, folders, true);
+            }
+        }
+        (files, folders, false)
     }
 
     /// The same, without what is hidden.

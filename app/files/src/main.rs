@@ -249,7 +249,8 @@ impl Pane {
                 }
             }
         }
-        self.page = page::make(shelf, index, view, &mut self.place, typed, by, self.filter, self.short);
+        let before_this = std::mem::take(&mut self.page);
+        self.page = page::make(shelf, index, view, &mut self.place, typed, by, self.filter, self.short, Some(&before_this));
         (self.made_short, self.stamp) = (self.short, self.stamp.wrapping_add(1));
         // The numbers only mean the same in the same list.
         let same = match (&own, &self.page.own) {
@@ -575,6 +576,9 @@ impl Files {
         pane.let_go();
         if pane.place == Place::JustUsed {
             pane.sort = Sort::Newest;
+        }
+        if let Place::Biggest(_) = pane.place {
+            pane.sort = Sort::Biggest;
         }
         pane.field = Field::default();
         pane.start();
@@ -1769,6 +1773,15 @@ mod tests {
                 let index = shelf.index.read().unwrap();
                 times += (pane.page.age != shelf.age()) as usize;
                 pane.refresh(&shelf, &index, &view, true);
+                // It was made from the page before. One that knows nothing of that must be the same.
+                let mut fresh = Pane::new(Place::At(at.clone()));
+                fresh.sort = pane.sort;
+                fresh.refresh(&shelf, &index, &view, false);
+                let order = |pane: &Pane| pane.page.rows.iter().map(|r| r.id).collect::<Vec<_>>();
+                assert!(order(&pane) == order(&fresh), "{:?}", pane.sort);
+                if n % 5 == 0 {
+                    pane.sort = [Sort::Name, Sort::Newest, Sort::Biggest][n / 5 % 3];
+                }
                 // In the hand is always the thing with the highest number, which is the first to be past the end.
                 let rows = &pane.page.rows;
                 (pane.held, pane.touched) = ((0..rows.len()).max_by_key(|&r| rows[r].id).unwrap(), true);
@@ -1778,6 +1791,46 @@ mod tests {
             n += 1;
             shelf.look_now(std::slice::from_ref(&at));
         }
+    }
+
+    #[test]
+    fn only_in_here_and_the_biggest() {
+        let room = std::env::temp_dir().join(format!("speed-files-test-here-{}", std::process::id()));
+        for (name, bytes) in [("Big/a.jpg", 3000), ("Big/deep/b.jpg", 9000), ("Big/deep/b.txt", 10), ("Else/c.jpg", 5000), ("Else/empty.jpg", 0)] {
+            std::fs::create_dir_all(room.join(name).parent().unwrap()).unwrap();
+            std::fs::write(room.join(name), vec![0; bytes]).unwrap();
+        }
+        let shelf = Shelf::open(Some(vec![room.to_str().unwrap().into()]), None, || {});
+        while shelf.is_counting() {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let index = shelf.index.read().unwrap();
+        let view = View { hidden: false, pins: Vec::new(), elsewhere: elsewhere::Elsewhere::new(|| {}), inside: inside::Inside::new(|| {}) };
+        let big = wide(room.join("Big").to_str().unwrap());
+        let show = |place: Place, typed: &str, filter: Filter| {
+            let mut pane = Pane::new(place);
+            (pane.filter, pane.sort) = (filter, Sort::Biggest);
+            pane.field.put(&wide(typed));
+            pane.refresh(&shelf, &index, &view, false);
+            let mut names: Vec<String> = pane.page.rows.iter().map(|r| String::from_utf16_lossy(&page::name(&index, r.id))).collect();
+            if !typed.is_empty() {
+                names.sort();
+            }
+            (names, pane.page)
+        };
+        let here = Filter { here: true, ..Filter::default() };
+        assert_eq!(show(Place::At(big.clone()), "*.jpg", Filter::default()).0, ["a.jpg", "b.jpg", "c.jpg", "empty.jpg"]);
+        assert_eq!(show(Place::At(big.clone()), "*.jpg", here).0, ["a.jpg", "b.jpg"]);
+        assert_eq!(show(Place::At(big.clone()), "c.jpg", here).0, [""; 0]);
+        assert_eq!(show(Place::Biggest(Vec::new()), "", Filter::default()).0, ["b.jpg", "c.jpg", "a.jpg", "b.txt"]);
+        let (names, page) = show(Place::Biggest(big.clone()), "", Filter::default());
+        assert_eq!(names, ["b.jpg", "a.jpg", "b.txt"]);
+        assert!(page.way.last().unwrap().1 == Place::At(big.clone()) && page.about.starts_with("The 3 files that take the most room in Big"), "{}", page.about);
+        assert_eq!(show(Place::Biggest(big.clone()), "", Filter { kind: Some(page::Sought::Paper), ..Filter::default() }).0, ["b.txt"]);
+        assert!(matches!(show(Place::Biggest(wide(r"Q:\gone")), "", Filter::default()).1.body, page::Body::Empty("This folder is not there any more.")));
+        assert_eq!(index.deep(index.lookup(&big).unwrap(), false, 100), (3, 1, false));
+        drop(index);
+        std::fs::remove_dir_all(&room).unwrap();
     }
 
     #[test]

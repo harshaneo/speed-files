@@ -32,6 +32,8 @@ Windows may warn you that the app comes from an unknown publisher, because it is
 
 There is no search box to look for. Start typing, and names from all your drives show up. It can also look for words inside text files and documents.
 
+A star stands for anything, so `*.jpg` finds your photos. If you are in a folder, you can change **Whole PC** to **Only in here**.
+
 ![Typing the word light shows seven things that were found, with the best match first](pictures/find.png)
 
 ### Look before you open
@@ -43,6 +45,8 @@ Photos, text, documents, slides and folders show in the frame on the right. You 
 ### Your drives, and the room that is left
 
 A gauge at the bottom left shows how much is free: on one drive, or on all of them together.
+
+To see what takes the most room, right-click a drive or a folder and choose **Biggest files**.
 
 ![The first page with four drives and the free space of each. A gauge shows that 3.4 of 7.1 TB is free.](pictures/drives.png)
 

@@ -18,6 +18,8 @@ pub struct Asked {
     pub typed: String,
     pub filter: Filter,
     pub hidden: bool,
+    /// Only what is somewhere in this folder.
+    pub within: Option<Path>,
 }
 
 #[derive(Default)]
@@ -93,11 +95,16 @@ impl Inside {
 fn worth(index: &Index, asked: &Asked) -> Vec<Path> {
     let never = if asked.hidden { GONE | FOLDER | ONLINE } else { BURIED | GONE | FOLDER | ONLINE };
     let since = asked.filter.since();
+    let within = asked.within.as_ref().map(|folder| index.lookup(folder));
+    if within == Some(None) {
+        return Vec::new(); // it is gone
+    }
+    let within = within.flatten();
     let mut ids: Vec<_> = (1..index.len() as u32)
         .filter(|&id| {
             let e = index.get(id);
             let name = std::str::from_utf8(index.name(id)).unwrap_or("");
-            !e.is(never) && e.size > 0 && e.size <= LARGEST && e.time >= since && how(name).is_some() && asked.filter.fits_kind(name, false)
+            !e.is(never) && e.size > 0 && e.size <= LARGEST && e.time >= since && how(name).is_some() && within.is_none_or(|folder| index.is_within(id, folder)) && asked.filter.fits_kind(name, false)
         })
         .collect();
     ids.sort_unstable_by_key(|&id| std::cmp::Reverse(index.get(id).time));
@@ -157,16 +164,18 @@ mod tests {
             listing.push(&wide(name), says.len() as u64, time, flags);
         }
         index.add(TOP + 1, &listing);
-        let find = |filter: Filter, hidden: bool| {
+        let find = |filter: Filter, hidden: bool, within: Option<Path>| {
             let work = Work::default();
-            go(&worth(&index, &Asked { typed: "BLUE whale".into(), filter, hidden }), "BLUE whale", &work, &|| {});
+            go(&worth(&index, &Asked { typed: "BLUE whale".into(), filter, hidden, within }), "BLUE whale", &work, &|| {});
             assert_eq!(work.read.load(Relaxed), work.all.load(Relaxed));
             work.found.into_inner().unwrap().iter().map(|p| String::from_utf16_lossy(speed_change::name_of(p))).collect::<Vec<_>>()
         };
-        assert_eq!(find(Filter::default(), false), ["new.md", "old.txt"]);
-        assert_eq!(find(Filter { time: Some(Since::Week), ..Filter::default() }, false), ["new.md"]);
-        assert_eq!(find(Filter { kind: Some(Sought::Photo), ..Filter::default() }, false), [""; 0]);
-        assert_eq!(find(Filter::default(), true).len(), 3);
+        assert_eq!(find(Filter::default(), false, None), ["new.md", "old.txt"]);
+        assert_eq!(find(Filter::default(), false, Some(wide(place.to_str().unwrap()))), ["new.md", "old.txt"]);
+        assert_eq!(find(Filter::default(), false, Some(wide(r"C:\not there"))), [""; 0]);
+        assert_eq!(find(Filter { time: Some(Since::Week), ..Filter::default() }, false, None), ["new.md"]);
+        assert_eq!(find(Filter { kind: Some(Sought::Photo), ..Filter::default() }, false, None), [""; 0]);
+        assert_eq!(find(Filter::default(), true, None).len(), 3);
         std::fs::remove_dir_all(&place).unwrap();
     }
 }

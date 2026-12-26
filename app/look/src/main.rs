@@ -1,18 +1,21 @@
 //! look speed [threads] [places]   times everything on the real drives
 //! look check places               compares what we found with a second, separate way of reading
 //! look kept                         times packing the list, unpacking it and checking it again
+//! look start                        times a start with the list from last time, and checks that it ends up right
 //!
 //! It shows numbers only, never the names of anyone's files.
 
-use speed_base::index::{CLOSED, FOLDER, Id, Index, LINK, TOP};
+use speed_base::index::{CLOSED, FOLDER, Id, Index, LINK, Listing, TOP};
 use speed_base::order::{By, sorted};
-use speed_base::scan::{Closed, check_all, scan};
+use speed_base::scan::{Closed, check_all, list, scan};
+use speed_base::shelf::{Keeping, Shelf};
 use speed_base::{find, kept, names, windows};
 use std::collections::{BTreeMap, HashMap};
 use std::os::windows::ffi::OsStringExt;
 use std::os::windows::fs::MetadataExt;
+use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -21,7 +24,8 @@ fn main() {
         ["speed", threads, ref places @ ..] => speed(threads.parse().expect("how many helpers"), places),
         ["check", ref places @ ..] if !places.is_empty() => check(places),
         ["kept"] => kept_list(),
-        _ => println!("look speed <helpers> [places]\nlook check <places>\nlook kept"),
+        ["start"] => start(),
+        _ => println!("look speed <helpers> [places]\nlook check <places>\nlook kept\nlook start"),
     }
 }
 
@@ -81,7 +85,7 @@ fn kept_list() {
     let letters: Vec<&str> = places.iter().map(|p| p.0.as_str()).collect();
     let (index, _) = scan(&letters, 8, &AtomicBool::new(false));
     let t = Instant::now();
-    let bytes = kept::pack(&index, &places, 1);
+    let bytes = kept::pack(&index, &places, &[], 1);
     println!("pack {} things: {}, {:.1} MB", index.len(), ms(t), bytes.len() as f64 / 1e6);
     for _ in 0..3 {
         let t = Instant::now();
@@ -96,6 +100,48 @@ fn kept_list() {
     let t = Instant::now();
     check_all(&again, start, 8, &changed);
     println!("check every folder again: {}, something was different: {}", ms(t), changed.load(std::sync::atomic::Ordering::Relaxed));
+}
+
+/// The list is only kept in memory.
+static KEPT: Mutex<Option<Vec<u8>>> = Mutex::new(None);
+
+fn start() {
+    let open = || {
+        let keeping = Keeping {
+            load: || KEPT.lock().unwrap().clone(),
+            save: |list| {
+                *KEPT.lock().unwrap() = Some(list.to_vec());
+                true
+            },
+        };
+        let (t, shelf) = (Instant::now(), Shelf::open(None, Some(keeping), || {}));
+        while shelf.is_counting() || shelf.is_checking() || shelf.index.read().unwrap().is_empty() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        (ms(t), shelf)
+    };
+    println!("the first time: {}", open().0);
+    while KEPT.lock().unwrap().is_none() {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    std::thread::sleep(Duration::from_secs(5)); // something always changes on a PC
+    for journals in [true, true, false] {
+        if !journals {
+            let list = kept::unpack(KEPT.lock().unwrap().as_ref().unwrap()).unwrap();
+            *KEPT.lock().unwrap() = Some(kept::pack(&list.index, &list.places, &[], list.time));
+        }
+        let (took, shelf) = open();
+        println!("again, {}: right after {took}", if journals { "with what the journals say" } else { "looking at every folder" });
+        // Then everything is looked at once more, and compared. A PC is never quite still, so a few may differ.
+        let again = shelf.index.read().unwrap().tidied().0;
+        let (mut reader, mut listing) = (windows::Reader::default(), Listing::default());
+        let folders: Vec<Id> = (1..again.len() as Id).filter(|&id| again.get(id).flags & (FOLDER | LINK | CLOSED) == FOLDER).collect();
+        let mut other = 0;
+        for &id in &folders {
+            other += (list(&again.path(id), &mut reader, &mut listing).is_ok() && !again.is_as_before(id, &listing)) as usize;
+        }
+        println!("  of {} folders, {other} are different by now", folders.len());
+    }
 }
 
 #[derive(Default, Debug)]
@@ -177,13 +223,13 @@ fn compare(index: &Index, folder: Id, o: &mut Outcome) {
         let folder = meta.file_attributes() & windows::FOLDER != 0;
         if folder != e.is(FOLDER) || meta.is_symlink() != e.is(LINK) {
             o.different_kind += 1;
-        } else if !folder && !meta.is_symlink() && meta.file_size() != e.size {
+        } else if !folder && !meta.is_symlink() && if meta.file_attributes() & (windows::HAS_HOLES | windows::NOT_ON_THIS_PC) == windows::HAS_HOLES { meta.file_size() < e.size } else { meta.file_size() != e.size } {
             o.different_size += 1;
         } else if meta.last_write_time() != e.time {
             o.different_time += 1;
         } else {
             o.same += 1;
-            o.bytes += if folder || meta.is_symlink() { 0 } else { meta.file_size() };
+            o.bytes += if folder || meta.is_symlink() { 0 } else { e.size };
         }
     }
     o.only_we_have += ours.len();

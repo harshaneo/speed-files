@@ -3,7 +3,7 @@
 
 use crate::elsewhere::{From, in_zip, is_far, is_phone, is_zip};
 use crate::field::Field;
-use crate::page::{Body, Place, SINCE, SOUGHT, Since, Sought, WHERE};
+use crate::page::{Body, HOW_FAR, Place, SINCE, SOUGHT, Since, Sought, WHERE};
 use crate::say;
 use crate::{Act, Files, Look, Pane, dial, page};
 use speed_base::index::{FOLDER, Id, Index, TOP};
@@ -54,6 +54,9 @@ pub enum Do {
     Kind(Option<Sought>),
     Time(Option<Since>),
     Inside(bool),
+    Here(bool),
+    /// The biggest files in it, however deep.
+    Biggest,
     /// Put what is being carried into the folder on the screen.
     Put,
     Undo,
@@ -613,6 +616,9 @@ impl Files {
             if (0..pane.page.rows.len()).any(|n| pane.can_pick(n)) {
                 add("Pick all", "Ctrl A", Do::PickAll);
             }
+            if from.is_none() && !pane.finding() && matches!(pane.place, Place::Home | Place::At(_)) {
+                add("Biggest files", "", Do::Biggest);
+            }
             if matches!(pane.place, Place::At(_) | Place::Zip(..)) {
                 add("Copy the address", "Ctrl Shift C", Do::CopyPath);
             }
@@ -632,6 +638,9 @@ impl Files {
         }
         if zip {
             add("Unpack", "", Do::Unpack);
+        }
+        if folder && from.is_none() {
+            add("Biggest files", "", Do::Biggest);
         }
         if one.is_some() && !folder && may {
             add("Open with", "", Do::OpenWith);
@@ -686,7 +695,8 @@ impl Files {
         let items: Vec<(String, &'static str, Do)> = match which {
             0 => SOUGHT.iter().filter(|s| (finding && !filter.inside) || s.0 != Some(Sought::Folder)).map(|s| line(s.1, filter.kind == s.0, Do::Kind(s.0))).collect(),
             1 => SINCE.iter().map(|s| line(s.1, filter.time == s.0, Do::Time(s.0))).collect(),
-            _ => WHERE.iter().map(|s| line(s.1, filter.inside == s.0, Do::Inside(s.0))).collect(),
+            2 => WHERE.iter().map(|s| line(s.1, filter.inside == s.0, Do::Inside(s.0))).collect(),
+            _ => HOW_FAR.iter().map(|s| line(s.1, filter.here == s.0, Do::Here(s.0))).collect(),
         };
         self.open_list(items, at);
     }
@@ -719,8 +729,20 @@ impl Files {
         self.keep_name();
         self.turn_to(pane);
         let Some(spot) = self.pane().page.spots.get(n) else { return };
-        let Place::At(path) = spot.place.clone() else { return };
+        let path = match spot.place.clone() {
+            Place::At(path) => path,
+            Place::Home => {
+                // An empty address is the whole PC.
+                let items = vec![("Biggest files".to_string(), "", Do::Biggest)];
+                self.hands.menu = Some(Menu { what: vec![Vec::new()], items, at, on: self.by_keys.then_some(0), since: Instant::now() });
+                return self.window.redraw();
+            }
+            _ => return,
+        };
         let mut items = vec![("Open".to_string(), "", Do::Open), ("Open in a tab".into(), "", Do::InTab)];
+        if self.shelf.index.read().unwrap().lookup(&path).is_some() {
+            items.push(("Biggest files".into(), "", Do::Biggest));
+        }
         if !is_phone(&path) {
             items.push(("Copy the address".into(), "", Do::CopyPath));
         }
@@ -970,6 +992,18 @@ impl Files {
                 self.me().filter.inside = inside;
                 self.sifted();
             }
+            Do::Here(here) => {
+                self.me().filter.here = here;
+                self.sifted();
+            }
+            Do::Biggest => {
+                let at = match (&what[..], &self.pane().place) {
+                    ([one], _) => one.clone(),
+                    (_, Place::At(at)) => at.clone(),
+                    _ => Vec::new(),
+                };
+                self.go(Place::Biggest(at));
+            }
             Do::Put => self.put(),
             Do::Undo => self.begin(Next::Undo),
             Do::Redo => self.begin(Next::Redo),
@@ -1014,7 +1048,7 @@ impl Files {
             return self.tell("Something is still being done. Wait for it, then try again.");
         }
         // Nobody may be in there, and least of all we.
-        let there = |place: &Place| matches!(place, Place::At(at) | Place::Zip(at, _) if at.starts_with(&[letter as u16, 58]));
+        let there = |place: &Place| matches!(place, Place::At(at) | Place::Biggest(at) | Place::Zip(at, _) if at.starts_with(&[letter as u16, 58]));
         for pane in self.tabs.iter_mut().flat_map(|t| t.panes.iter_mut().chain(t.spare.iter_mut())) {
             if there(&pane.place) {
                 pane.place = Place::Home;
@@ -1159,7 +1193,7 @@ impl Files {
         for (from, to) in moved.take(200) {
             for pane in self.tabs.iter_mut().flat_map(|t| t.panes.iter_mut().chain(t.spare.iter_mut())) {
                 for place in [&mut pane.place].into_iter().chain(pane.back.iter_mut().chain(pane.ahead.iter_mut()).map(|s| &mut s.place)) {
-                    if let Place::At(at) | Place::Zip(at, _) = place
+                    if let Place::At(at) | Place::Biggest(at) | Place::Zip(at, _) = place
                         && is_in(at, from)
                     {
                         *at = [&to[..], &at[from.len()..]].concat();

@@ -5,11 +5,12 @@
 
 use crate::index::{Entry, FOLDER, GONE, Id, Index, LINK, READ, TOP};
 use crate::names;
+use crate::windows::Reached;
 
 /// Has the number of this way of packing in it. It must go up when anything here changes, and also when `index`
 /// marks things in another way than before.
-const HEAD: &[u8; 16] = b"speed.exe list 1";
-const ENTRY: usize = 26;
+const HEAD: &[u8; 16] = b"speed.exe list 2";
+const ENTRY: usize = 30;
 /// In place of a length: the plain form is only the name in small letters.
 const SMALL: u16 = u16::MAX;
 
@@ -19,23 +20,31 @@ pub type Mark = (String, u32);
 pub struct Kept {
     pub index: Index,
     pub places: Vec<Mark>,
+    /// For each of the places, up to where its journal is in the list already.
+    pub reached: Vec<Reached>,
     /// When it was packed.
     pub time: u64,
 }
 
 /// Packs these places, as far as they were read. Leftovers stay behind, so it comes back tidy.
-pub fn pack(index: &Index, places: &[Mark], time: u64) -> Vec<u8> {
-    let kept: Vec<(Id, &Mark)> = index
+/// `reached` belongs to the places one by one, and may be shorter.
+pub fn pack(index: &Index, places: &[Mark], reached: &[Reached], time: u64) -> Vec<u8> {
+    let kept: Vec<(Id, &Mark, Reached)> = index
         .inside(TOP)
         .filter(|&id| index.get(id).is(READ))
-        .filter_map(|id| Some((id, places.iter().find(|p| p.0 == names::text(index.name(id)))?)))
+        .filter_map(|id| {
+            let at = places.iter().position(|p| p.0 == names::text(index.name(id)))?;
+            Some((id, &places[at], reached.get(at).copied().unwrap_or_default()))
+        })
         .collect();
     let mut out = HEAD.to_vec();
     out.reserve(index.len() * 64);
     out.extend(time.to_le_bytes());
     out.extend((kept.len() as u32).to_le_bytes());
-    for (_, (name, serial)) in &kept {
+    for (_, (name, serial), reached) in &kept {
         out.extend(serial.to_le_bytes());
+        out.extend(reached.journal.to_le_bytes());
+        out.extend(reached.next.to_le_bytes());
         out.extend((name.len() as u32).to_le_bytes());
         out.extend(name.as_bytes());
     }
@@ -62,6 +71,7 @@ pub fn pack(index: &Index, places: &[Mark], time: u64) -> Vec<u8> {
         out.extend(e.name_len.to_le_bytes());
         out.extend(if small { SMALL } else { e.plain_len }.to_le_bytes());
         out.extend(e.flags.to_le_bytes());
+        out.extend(e.letters.to_le_bytes());
         all_names.extend_from_slice(name);
         if !small {
             odd.extend_from_slice(plain);
@@ -86,9 +96,11 @@ pub fn unpack(bytes: &[u8]) -> Option<Kept> {
     }
     let mut rest = Rest(&body[HEAD.len()..]);
     let time = u64::from_le_bytes(rest.some()?);
-    let mut places = Vec::new();
+    let (mut places, mut reached) = (Vec::new(), Vec::new());
     for _ in 0..rest.number()? {
-        let (serial, len) = (rest.number()?, rest.number()?);
+        let serial = rest.number()?;
+        reached.push(Reached { journal: u64::from_le_bytes(rest.some()?), next: u64::from_le_bytes(rest.some()?) });
+        let len = rest.number()?;
         places.push((std::str::from_utf8(rest.take(len as usize)?).ok()?.to_owned(), serial));
     }
     let (count, names_len, odd_len) = (rest.number()? as usize, rest.number()? as usize, rest.number()? as usize);
@@ -107,6 +119,7 @@ pub fn unpack(bytes: &[u8]) -> Option<Kept> {
         let (size, time) = (u64::from_le_bytes(one.some()?), u64::from_le_bytes(one.some()?));
         let inside = one.number()?;
         let (name_len, plain_len, flags) = (u16::from_le_bytes(one.some()?), u16::from_le_bytes(one.some()?), u16::from_le_bytes(one.some()?));
+        let letters = one.number()?;
         let name = names.get(name_at..name_at + usize::from(name_len))?;
         // Every thing is in a folder that came before it.
         if id >= next || flags & GONE != 0 || (inside > 0 && flags & (FOLDER | LINK) != FOLDER) {
@@ -133,14 +146,14 @@ pub fn unpack(bytes: &[u8]) -> Option<Kept> {
             plain.extend_from_slice(odd.take(usize::from(plain_len))?);
         }
         let plain_len = u16::try_from(plain.len() - plain_at).ok()?;
-        entries.push(Entry { size, time, name_at: name_at as u32, plain_at: u32::try_from(plain_at).ok()?, parent: parent as Id, first: next as Id, count: inside, name_len, plain_len, flags });
+        entries.push(Entry { size, time, name_at: name_at as u32, plain_at: u32::try_from(plain_at).ok()?, parent: parent as Id, first: next as Id, count: inside, name_len, plain_len, flags, letters });
         name_at += usize::from(name_len);
         next += inside as usize;
         if next > count {
             return None;
         }
     }
-    (entries.len() == count && next == count && name_at == names.len() && odd.0.is_empty()).then_some(Kept { index: Index { entries, names, plain, gone: 0, ordered: true, turns: 0 }, places, time })
+    (entries.len() == count && next == count && name_at == names.len() && odd.0.is_empty()).then_some(Kept { index: Index { entries, names, plain, gone: 0, ordered: true, turns: 0 }, places, reached, time })
 }
 
 struct Rest<'a>(&'a [u8]);
@@ -215,18 +228,19 @@ mod tests {
     #[test]
     fn it_comes_back_the_same() {
         let index = made_up();
-        let kept = unpack(&pack(&index, &places(), 99)).unwrap();
-        assert_eq!((kept.time, &kept.places), (99, &places()));
+        let far = Reached { journal: 5, next: 1 << 40 };
+        let kept = unpack(&pack(&index, &places(), &[far], 99)).unwrap();
+        assert_eq!((kept.time, &kept.places, &kept.reached[..]), (99, &places(), &[far, Reached::default()][..]));
         assert_eq!(whole(&kept.index, 1), whole(&index, 1));
         assert_eq!(whole(&kept.index, 2), whole(&index, 3)); // the stick between them was not to be kept
         assert_eq!(kept.index.len(), 1 + 2 + 5 + 50 + 1); // and no leftovers
-        let nothing = unpack(&pack(&index, &[], 1)).unwrap();
+        let nothing = unpack(&pack(&index, &[], &[], 1)).unwrap();
         assert_eq!((nothing.index.len(), nothing.places.len()), (1, 0));
     }
 
     #[test]
     fn any_damage_is_noticed() {
-        let good = pack(&made_up(), &places(), 99);
+        let good = pack(&made_up(), &places(), &[], 99);
         assert!((0..good.len()).all(|end| unpack(&good[..end]).is_none()));
         assert!(unpack(&[&good[..], &[0]].concat()).is_none());
         for at in 0..good.len() {
@@ -241,7 +255,7 @@ mod tests {
     /// Even when the sum is right, wrong numbers are refused or at least harmless: every thing is reached exactly once.
     #[test]
     fn nonsense_with_a_right_sum_does_no_harm() {
-        let good = pack(&made_up(), &places(), 99);
+        let good = pack(&made_up(), &places(), &[], 99);
         let mut seed = 7u64;
         let mut used = 0;
         for at in 0..good.len() - 8 {

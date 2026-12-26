@@ -4,9 +4,9 @@ use crate::elsewhere::{self, Elsewhere, From, Key, Own};
 use crate::inside::{Asked, Inside, Look};
 use crate::kinds::Kind;
 use crate::{kinds, say};
-use speed_base::find::{Sift, find_only, newest_only};
+use speed_base::find::{Sift, biggest_only, find_only, newest_only};
 use speed_base::index::{CLOSED, Entry, FOLDER, HIDDEN, Id, Index, LINK, PARTIAL, READ, TOP};
-use speed_base::order::{By, sort};
+use speed_base::order::{By, Near, numbers, sort, sort_again};
 use speed_base::shelf::Shelf;
 use speed_base::windows::{Drive, DriveKind, Known, local, now};
 use speed_base::names;
@@ -17,6 +17,7 @@ use std::sync::Arc;
 /// Things in a folder up to this many stand together. With more, folders come first.
 const TOGETHER: usize = 24;
 const JUST_USED: usize = 200;
+const BIGGEST: usize = 200;
 /// How many just used files This PC shows: when all other places are on the dial, and when they have to share the list.
 const RECENT: [usize; 2] = [16, 6];
 /// As Windows counts time.
@@ -27,6 +28,8 @@ const MOST_FOUND: usize = 1000;
 pub enum Place {
     Home,
     JustUsed,
+    /// The biggest files in a drive or folder, however deep. With no path, those of the whole PC.
+    Biggest(Vec<u16>),
     /// A drive or folder, by its path. Paths stay right when everything else moves. A file becomes the folder it is in.
     /// Those that `elsewhere` calls far are on another PC or on a phone.
     At(Vec<u16>),
@@ -57,6 +60,7 @@ pub enum Since {
 pub const SOUGHT: [(Option<Sought>, &str); 8] = [(None, "Any kind"), (Some(Sought::Folder), "Folders"), (Some(Sought::Photo), "Photos"), (Some(Sought::Video), "Videos"), (Some(Sought::Music), "Music"), (Some(Sought::Paper), "Documents"), (Some(Sought::App), "Apps"), (Some(Sought::Zip), "Zips")];
 pub const SINCE: [(Option<Since>, &str); 5] = [(None, "Any time"), (Some(Since::Today), "Today"), (Some(Since::Week), "Last 7 days"), (Some(Since::Month), "Last 30 days"), (Some(Since::Year), "Last 12 months")];
 pub const WHERE: [(bool, &str); 2] = [(false, "In names"), (true, "Inside files")];
+pub const HOW_FAR: [(bool, &str); 2] = [(false, "Whole PC"), (true, "Only in here")];
 
 /// What else has to be true for a found thing.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -65,6 +69,8 @@ pub struct Filter {
     pub time: Option<Since>,
     /// Look for the words inside files, not in their names.
     pub inside: bool,
+    /// Only what is somewhere in the folder that was open.
+    pub here: bool,
 }
 
 impl Filter {
@@ -185,6 +191,10 @@ pub struct Page {
     pub hidden: bool,
     /// How many hidden things were left out.
     pub unseen: usize,
+    /// How its rows are sorted, if they are those of a folder.
+    by: Option<Sort>,
+    /// What each row was sorted by.
+    numbers: Vec<u64>,
     /// It has buttons for the kind, the time, and where to look.
     pub sifts: bool,
     /// An address was typed that only Enter goes to.
@@ -211,6 +221,8 @@ impl Default for Page {
             extras: Vec::new(),
             hidden: false,
             unseen: 0,
+            by: None,
+            numbers: Vec::new(),
             sifts: false,
             address: None,
             _look: None,
@@ -287,6 +299,7 @@ impl Maker<'_> {
         match (place, id) {
             (Place::Home, _) => wide("This PC"),
             (Place::JustUsed, _) => wide("Just used"),
+            (Place::Biggest(_), _) => wide("Biggest files"),
             (Place::At(_), Some(id)) => self.title(id),
             (Place::At(at), None) => name_of(at).to_vec(),
             (Place::Zip(zip, inside), _) => name_of(if inside.is_empty() { zip } else { inside }).to_vec(),
@@ -358,20 +371,33 @@ impl Maker<'_> {
         spots
     }
 
-    /// Everything in a folder, sorted and in groups.
-    fn fill(&self, page: &mut Page, mut ids: Vec<Id>, by: Sort) {
-        page.body = Body::List;
+    /// Everything in a folder, sorted and in groups. `was` is the page before, which often is nearly the same.
+    fn fill(&self, page: &mut Page, mut ids: Vec<Id>, by: Sort, was: Option<&Page>) {
+        (page.body, page.by) = (Body::List, Some(by));
         let mut first = Vec::new();
         if ids.len() > TOGETHER {
             (first, ids) = ids.into_iter().partition(|&id| self.index.get(id).is(FOLDER));
         }
-        first = self.sorted(first, by);
-        ids = self.sorted(ids, by);
+        let was = was.filter(|was| was.by == Some(by) && was.own.is_none() && was.age == page.age);
+        let order = match by {
+            Sort::Best | Sort::Newest => By::Newest,
+            Sort::Name => By::Name,
+            Sort::Biggest => By::Biggest,
+        };
+        let sorted = |ids: Vec<Id>| match was {
+            Some(was) => sort_again(self.index, ids, order, was.rows.iter().zip(&was.numbers).map(|(r, n)| (r.id, *n))),
+            None => sort(self.index, ids, order),
+        };
+        (first, ids) = (sorted(first), sorted(ids));
         if !first.is_empty() {
             page.groups.push(Group { name: "Folders".into(), from: 0 });
         }
         self.groups(&ids, by, first.len(), &mut page.groups);
-        page.rows = first.into_iter().chain(ids).map(|id| self.row(id)).collect();
+        first.extend(ids);
+        page.numbers = numbers(self.index, &first, order);
+        // They are all in one folder, so none is a drive or all are.
+        let drives = first.first().is_some_and(|&id| self.index.get(id).parent == TOP);
+        page.rows = first.into_iter().map(|id| Row { id, drive: if drives { self.drive(id) } else { None }, known: self.known_as(id), extra: None, recent: false }).collect();
     }
 
     /// Cuts sorted things into groups. The names of the groups follow what it is sorted by.
@@ -379,18 +405,27 @@ impl Maker<'_> {
         let today = local(now());
         let index = self.index;
         if by == Sort::Name {
-            let mut last = usize::MAX;
-            for (i, id) in ids.iter().enumerate() {
-                let first = std::str::from_utf8(index.plain(*id)).ok().and_then(|t| t.chars().next()).unwrap_or('0');
-                let group = match first {
+            const LIKE_THE_LAST: usize = 6;
+            let of = |id: Id| {
+                let name = index.plain(id);
+                match name.utf8_chunks().next().and_then(|t| t.valid().chars().next()).unwrap_or('0') {
                     'a'..='f' => 1,
                     'g'..='l' => 2,
                     'm'..='r' => 3,
                     's'..='z' => 4,
                     '\0'..='\u{7F}' => 0,
                     // Letters such as ø stand between the others, so they stay in the group they are in.
-                    '\u{80}'..='\u{24F}' if last != usize::MAX => last,
+                    '\u{80}'..='\u{24F}' => LIKE_THE_LAST,
                     _ => 5,
+                }
+            };
+            let near = Near::new(ids.iter().copied(), of);
+            let mut last = usize::MAX;
+            for (i, &id) in ids.iter().enumerate() {
+                let group = match near.as_ref().and_then(|near| near.get(id)).unwrap_or_else(|| of(id)) {
+                    LIKE_THE_LAST if last == usize::MAX => 5,
+                    LIKE_THE_LAST => last,
+                    group => group,
                 };
                 if group != last {
                     groups.push(Group { name: ["0 to 9", "A to F", "G to L", "M to R", "S to Z", "More letters"][group].into(), from: from + i });
@@ -564,7 +599,7 @@ fn far_page(shelf: &Shelf, index: &Index, view: &View, place: &mut Place, key: &
         });
         page.about = if hidden > 0 { page.about } else { String::new() };
     } else {
-        its.fill(&mut page, ids, by);
+        its.fill(&mut page, ids, by, None);
     }
     page.own = Some(own);
     page.drives = maker.drives;
@@ -589,14 +624,14 @@ fn extras(view: &View) -> (Vec<Extra>, Vec<Extra>) {
 
 /// Works out the page for a place. A place that is gone becomes the nearest folder that is still there.
 /// `typed` is what is being looked for, if anything, and `filter` what else has to be true for it. `short` says that the
-/// dial has no room for the places, so This PC lists them.
+/// dial has no room for the places, so This PC lists them. `was` is the page that was there before.
 #[expect(clippy::too_many_arguments)]
-pub fn make(shelf: &Arc<Shelf>, index: &Index, view: &View, place: &mut Place, typed: Option<&[u16]>, by: Sort, filter: Filter, short: bool) -> Page {
+pub fn make(shelf: &Arc<Shelf>, index: &Index, view: &View, place: &mut Place, typed: Option<&[u16]>, by: Sort, filter: Filter, short: bool, was: Option<&Page>) -> Page {
     let list_by = if by == Sort::Best { Sort::Newest } else { by };
     let far = elsewhere::key(place);
     if let (None, Some(key)) = (typed, &far) {
         return far_page(shelf, index, view, place, key, list_by).unwrap_or_else(|file| {
-            let page = make(shelf, index, view, place, typed, by, filter, short);
+            let page = make(shelf, index, view, place, typed, by, filter, short, None);
             Page { hold: Some(file), ..page }
         });
     }
@@ -604,9 +639,6 @@ pub fn make(shelf: &Arc<Shelf>, index: &Index, view: &View, place: &mut Place, t
     let (counting, checking) = (shelf.is_counting(), shelf.is_checking_long());
     let mut page = Page { age: shelf.age(), hidden: view.hidden, spots: maker.spots(view), ..Page::default() };
     let since = filter.since();
-    let only = |id: Id, e: &Entry| e.time >= since && filter.fits_kind(std::str::from_utf8(index.name(id)).unwrap_or(""), e.is(FOLDER));
-    let sift = Sift { hidden: view.hidden, only: if filter.kind.is_some() || since > 0 { Some(&only) } else { None } };
-
     let mut id = find_place(shelf, index, place);
     if let Some(file) = id.filter(|&id| !index.get(id).is(FOLDER)) {
         let up = index.get(file).parent;
@@ -614,6 +646,13 @@ pub fn make(shelf: &Arc<Shelf>, index: &Index, view: &View, place: &mut Place, t
         *place = Place::At(path(index, up));
         id = Some(up);
     }
+    // Where to look, if not everywhere.
+    let within = match &*place {
+        Place::Biggest(at) => index.lookup(at).filter(|_| !at.is_empty()),
+        _ => id.filter(|_| filter.here && typed.is_some()),
+    };
+    let only = |id: Id, e: &Entry| e.time >= since && within.is_none_or(|folder| index.is_within(id, folder)) && filter.fits_kind(std::str::from_utf8(index.name(id)).unwrap_or(""), e.is(FOLDER));
+    let sift = Sift { hidden: view.hidden, only: if filter.kind.is_some() || since > 0 || within.is_some() { Some(&only) } else { None } };
     page.title = maker.title_of(place, id);
     let home = (wide("This PC"), Place::Home);
     match (&*place, id) {
@@ -622,6 +661,10 @@ pub fn make(shelf: &Arc<Shelf>, index: &Index, view: &View, place: &mut Place, t
         (Place::Zip(..), _) => {}
         (Place::JustUsed, _) => {
             page.way = vec![home];
+        }
+        (Place::Biggest(at), _) => {
+            page.way = within.map_or_else(Vec::new, |id| maker.way(id));
+            page.way.push(within.map_or(home, |id| (maker.title(id), Place::At(at.clone()))));
         }
         (Place::At(_), Some(id)) => {
             page.way = maker.way(id);
@@ -644,7 +687,7 @@ pub fn make(shelf: &Arc<Shelf>, index: &Index, view: &View, place: &mut Place, t
         }
         (page.spread, page.sifts) = (true, true);
         if filter.inside {
-            let look = view.inside.get(shelf, Asked { typed: String::from_utf16_lossy(typed).trim().into(), filter, hidden: view.hidden });
+            let look = view.inside.get(shelf, Asked { typed: String::from_utf16_lossy(typed).trim().into(), filter, hidden: view.hidden, within: within.map(|id| path(index, id)) });
             let (read, all, over) = look.far();
             let mut ids: Vec<Id> = look.found().iter().filter_map(|path| index.lookup(path)).collect();
             page.about = format!("{} found. ", say::many(ids.len(), "file")) + &if over { format!("{} read. PDFs, and files over 20 MB, are left out.", say::many(all, "file")) } else { format!("Read {} of {}.", say::count(read), say::many(all, "file")) };
@@ -662,7 +705,7 @@ pub fn make(shelf: &Arc<Shelf>, index: &Index, view: &View, place: &mut Place, t
             return page;
         }
         let hits = find_only(index, &String::from_utf16_lossy(typed), MOST_FOUND, sift);
-        page.about = format!("{} found", say::many(hits.total, "thing"));
+        page.about = format!("{} found{}", say::many(hits.total, "thing"), if within.is_some() { " in here" } else { "" });
         if hits.total > hits.best.len() {
             page.about += &format!(". These are the best {}.", say::count(hits.best.len()));
         } else if counting {
@@ -674,6 +717,7 @@ pub fn make(shelf: &Arc<Shelf>, index: &Index, view: &View, place: &mut Place, t
             page.body = Body::Empty(match () {
                 _ if counting => "Nothing by that name so far. Still reading your drives.",
                 _ if checking => "Nothing by that name so far. Still checking what changed since last time.",
+                _ if within.is_some() && filter.kind.is_none() && since == 0 => "Nothing by that name in here. Try the whole PC.",
                 _ if sift.only.is_some() => "Nothing like that. Try any kind and any time.",
                 _ => "Nothing by that name. Try fewer letters.",
             });
@@ -721,6 +765,24 @@ pub fn make(shelf: &Arc<Shelf>, index: &Index, view: &View, place: &mut Place, t
             maker.groups(&ids, list_by, 0, &mut page.groups);
             page.rows = ids.into_iter().map(|id| maker.row(id)).collect();
         }
+    } else if let Place::Biggest(at) = &*place {
+        (page.spread, page.sifts) = (true, true);
+        let gone = within.is_none() && !at.is_empty();
+        let ids = if gone { Vec::new() } else { maker.sorted(biggest_only(index, BIGGEST, sift), list_by) };
+        if ids.is_empty() {
+            page.body = Body::Empty(match () {
+                _ if counting || shelf.is_checking() => "Reading your drives.",
+                _ if gone => "This folder is not there any more.",
+                _ if filter.kind.is_some() || since > 0 => "No files like that.",
+                _ => "No files in here.",
+            });
+        } else {
+            page.body = Body::List;
+            let all = ids.iter().map(|&id| index.get(id).size).sum();
+            page.about = format!("The {} that take the most room{}, {} together{}", say::many(ids.len(), "file"), within.map_or(String::new(), |id| format!(" in {}", String::from_utf16_lossy(&maker.title(id)))), say::size(all), if counting { ", as far as we have read" } else { "" });
+            maker.groups(&ids, list_by, 0, &mut page.groups);
+            page.rows = ids.into_iter().map(|id| maker.row(id)).collect();
+        }
     } else if let Some(id) = id {
         let e = index.get(id);
         let ids: Vec<Id> = if view.hidden { index.inside(id).collect() } else { index.shown(id).collect() };
@@ -736,7 +798,7 @@ pub fn make(shelf: &Arc<Shelf>, index: &Index, view: &View, place: &mut Place, t
             });
             page.about = if hidden > 0 { page.about } else { String::new() };
         } else {
-            maker.fill(&mut page, ids, list_by);
+            maker.fill(&mut page, ids, list_by, was);
         }
     }
     page.drives = maker.drives;

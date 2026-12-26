@@ -18,13 +18,114 @@ pub fn sorted(index: &Index, folder: Id, by: By) -> Vec<Id> {
 
 /// The same for any things, wherever they are.
 pub fn sort(index: &Index, mut ids: Vec<Id>, by: By) -> Vec<Id> {
-    let by_plain = |a: &Id, b: &Id| index.plain(*a).cmp(index.plain(*b)).then_with(|| index.name(*a).cmp(index.name(*b)));
-    match by {
-        By::Name => return by_name(index, ids),
-        By::Newest => ids.sort_unstable_by(|a, b| Reverse(index.get(*a).time).cmp(&Reverse(index.get(*b).time)).then_with(|| by_plain(a, b))),
-        By::Biggest => ids.sort_unstable_by(|a, b| Reverse(index.get(*a).size).cmp(&Reverse(index.get(*b).size)).then_with(|| by_plain(a, b))),
+    if by == By::Name {
+        return by_name(index, ids);
     }
+    // The numbers are kept at hand, so that most of the time nothing has to be looked up.
+    let mut all: Vec<(Reverse<u64>, Id)> = ids.iter().map(|&id| (Reverse(number(index, id, by)), id)).collect();
+    all.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| by_plain(index, a.1, b.1)));
+    ids.clear();
+    ids.extend(all.into_iter().map(|one| one.1));
     ids
+}
+
+fn by_plain(index: &Index, a: Id, b: Id) -> std::cmp::Ordering {
+    index.plain(a).cmp(index.plain(b)).then_with(|| index.name(a).cmp(index.name(b)))
+}
+
+/// What a thing is sorted by, if that is not its name.
+pub fn number(index: &Index, id: Id, by: By) -> u64 {
+    match by {
+        By::Name => 0,
+        By::Newest => index.get(id).time,
+        By::Biggest => index.get(id).size,
+    }
+}
+
+/// Something small about each of many things that stand close together in the index. It is worked out in the order
+/// they stand there, and asked for in any other: jumping around in the whole index takes many times as long.
+pub struct Near<T> {
+    low: Id,
+    all: Vec<T>,
+}
+
+impl<T: Copy> Near<T> {
+    /// None if they are too far apart, or if there are none. `of` is asked about what is between them too.
+    pub fn new(ids: impl Iterator<Item = Id>, of: impl Fn(Id) -> T) -> Option<Near<T>> {
+        let (mut low, mut high, mut many) = (Id::MAX, 0, 0);
+        ids.for_each(|id| (low, high, many) = (low.min(id), high.max(id), many + 1));
+        (many > 0 && (high - low) as usize <= many * 4 + 1000).then(|| Near { low, all: (low..=high).map(of).collect() })
+    }
+
+    /// None for what is not near the others.
+    pub fn get(&self, id: Id) -> Option<T> {
+        self.all.get(id.checked_sub(self.low)? as usize).copied()
+    }
+}
+
+/// What `number` says about each of them.
+pub fn numbers(index: &Index, ids: &[Id], by: By) -> Vec<u64> {
+    if by == By::Name {
+        return vec![0; ids.len()];
+    }
+    match Near::new(ids.iter().copied(), |id| number(index, id, by)) {
+        Some(near) => ids.iter().map(|&id| near.get(id).unwrap_or_default()).collect(),
+        None => ids.iter().map(|&id| number(index, id, by)).collect(),
+    }
+}
+
+/// The same answer as `sort`, but sooner if most of them were in this order before. `was` is that order: the numbers
+/// things had in the index then, and what `number` said about them. It may have other things in it too.
+pub fn sort_again(index: &Index, ids: Vec<Id>, by: By, was: impl Iterator<Item = (Id, u64)> + Clone) -> Vec<Id> {
+    let Some(now) = Near::new(was.clone().map(|w| w.0), |id| index.now(id)) else { return sort(index, ids, by) };
+    let Some(numbers) = Near::new(ids.iter().copied(), |id| number(index, id, by)) else { return sort(index, ids, by) };
+    let low = numbers.low;
+    let mut left = vec![false; numbers.all.len()];
+    ids.iter().for_each(|&id| left[(id - low) as usize] = true);
+    let mut old = Vec::with_capacity(ids.len());
+    // Names do not change. So whatever still has the same size or date is in the right order already, and only the
+    // rest needs a place.
+    old.extend(was.filter_map(|(id, was)| {
+        let id = now.get(id).flatten()?;
+        (numbers.get(id) == Some(was) && std::mem::take(&mut left[(id - low) as usize])).then_some(id)
+    }));
+    let new: Vec<Id> = ids.iter().copied().filter(|&id| left[(id - low) as usize]).collect();
+    if new.len() * 32 > ids.len() {
+        return sort(index, ids, by);
+    }
+    let (mut mine, mut theirs, mut wide, mut works) = (Vec::new(), Vec::new(), Vec::new(), true);
+    let mut key = |id: Id, into: &mut Vec<u8>| {
+        (into.clear(), wide.clear());
+        names::wide(index.name(id), &mut wide);
+        works &= windows::sort_key(&wide, into);
+    };
+    let places: Vec<(usize, Id)> = sort(index, new, by)
+        .into_iter()
+        .map(|id| {
+            if by != By::Name {
+                let mine = number(index, id, by);
+                let place = old.partition_point(|&other| Reverse(number(index, other, by)).cmp(&Reverse(mine)).then_with(|| by_plain(index, other, id)).is_lt());
+                return (place, id);
+            }
+            key(id, &mut mine);
+            let place = old.partition_point(|&other| {
+                key(other, &mut theirs);
+                theirs.cmp(&mine).then_with(|| index.name(other).cmp(index.name(id))).is_lt()
+            });
+            (place, id)
+        })
+        .collect();
+    if !works {
+        return sort(index, ids, by);
+    }
+    let (mut all, mut from) = (Vec::with_capacity(ids.len()), 0);
+    for (place, id) in places {
+        all.extend_from_slice(&old[from..place]);
+        all.push(id);
+        from = place;
+    }
+    all.extend_from_slice(&old[from..]);
+    all
 }
 
 /// One name's sort key. The first eight bytes are kept at hand, because they settle most comparisons.
@@ -108,6 +209,31 @@ mod tests {
         let index = folder(&[("b", 5, 1), ("a", 5, 9), ("c", 8, 9)]);
         assert_eq!(shown(&index, By::Newest), ["a", "c", "b"]);
         assert_eq!(shown(&index, By::Biggest), ["c", "a", "b"]);
+    }
+
+    #[test]
+    fn sorting_again_gives_the_same() {
+        let name = |i: u64| format!("{} {}", ["Photo", "É", "file", "e"][i as usize % 4], i * 7919 % 997);
+        let made = |from: u64, to: u64| (from..to).map(|i| (name(i), i * 31 % 50, i * 17 % 40)).collect::<Vec<_>>();
+        let listing = |things: &[(String, u64, u64)]| {
+            let mut found = Listing::default();
+            things.iter().for_each(|(n, s, t)| found.push(&n.encode_utf16().collect::<Vec<_>>(), *s, *t, 0));
+            found
+        };
+        // Some left, some came, and one got another size and date.
+        for (from, to) in [(0, 900), (3, 900), (0, 915), (10, 910), (0, 1), (700, 990)] {
+            let mut index = Index::new(&["C:"]);
+            index.add(1, &listing(&made(0, 900)));
+            let orders = [By::Name, By::Newest, By::Biggest].map(|by| (by, sorted(&index, 1, by).into_iter().map(|id| (id, number(&index, id, by))).collect::<Vec<_>>()));
+            let mut after = made(from, to);
+            let last = after.len() - 1;
+            (after[last].1, after[last].2) = (77, 77);
+            index.replace(1, &listing(&after)).unwrap();
+            for (by, was) in orders {
+                let again = sort_again(&index, index.inside(1).collect(), by, was.iter().copied());
+                assert_eq!(again, sorted(&index, 1, by), "{by:?} {from} {to}");
+            }
+        }
     }
 
     #[test]
