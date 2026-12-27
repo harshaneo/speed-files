@@ -9,7 +9,7 @@ use crate::kinds::{self, Kind};
 use crate::page::{self, Body, HOW_FAR, Place, SINCE, SIZES, SOUGHT, Sort, WHERE};
 use crate::shape::{INSET, Lay, Shape};
 use crate::{Act, Pane, one, say};
-use speed_base::index::HIDDEN;
+use speed_base::index::{FOLDER, HIDDEN};
 use speed_change::Path;
 use speed_window::{Colour, Font, Pictures, Rect, Role, Thing, Words, rect, wide};
 use std::ops::Range;
@@ -438,7 +438,9 @@ fn as_tile(s: &mut Scene, pane: &Pane, n: usize, r: Rect, name: &[u16], look: Lo
     let what = page::what(&pane.page, s.index, row);
     let size = if drive { String::new() } else { page::size(&pane.page, s.index, row) };
     let words = s.p.words(name, NAME, Some((most, 2)));
-    let below = if drive { 21.0 + 20.0 } else { [&what, &size].iter().filter(|t| !t.is_empty()).count() as f32 * 21.0 };
+    // What is not known yet keeps its room, so that nothing moves when it comes.
+    let later = pane.page.opening && row.extra.is_none() && s.index.get(row.id).is(FOLDER);
+    let below = if drive { 21.0 + 20.0 } else if later { 42.0 } else { [&what, &size].iter().filter(|t| !t.is_empty()).count() as f32 * 21.0 };
     let name_h = if naming { 30.0 } else { words.h };
     // Where the tile is too low for all of it, the size stands beside the kind.
     let mut y = r.y + ((r.h - name_h - below) / 2.0).max(3.0);

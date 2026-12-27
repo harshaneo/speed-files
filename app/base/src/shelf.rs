@@ -10,7 +10,7 @@ use crate::index::{FOLDER, Id, Index, Listing, QUIET, READ, TOP};
 use crate::kept::{self, Kept, Mark};
 use crate::scan::{check_all, read_again, read_all, read_up_to, read_way};
 use crate::names;
-use crate::windows::{Drive, Known, Reached, Reader, Watch, changed_since, drives, known_folder, now, reached};
+use crate::windows::{Drive, Known, Reached, Reader, Watch, changed_since, drives, go_first, known_folder, now, reached};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
@@ -46,6 +46,8 @@ pub struct Keeping {
     pub load: fn() -> Option<Vec<u8>>,
     /// Says whether it worked.
     pub save: fn(&[u8]) -> bool,
+    /// Folders the app shows from the first moment on. They are read while the list is still being unpacked.
+    pub first: Vec<Vec<u16>>,
 }
 
 pub struct Shelf {
@@ -53,6 +55,10 @@ pub struct Shelf {
     drives: RwLock<Vec<Drive>>,
     known: RwLock<HashMap<Known, Vec<u16>>>,
     counting: AtomicBool,
+    /// The list from last time is still being unpacked.
+    opening: AtomicBool,
+    /// Whether what the app shows first was read, and who waits for that.
+    first: (Mutex<bool>, Condvar),
     /// Since when the list from last time is being checked.
     checking: Mutex<Option<Instant>>,
     keeping: Option<Keeping>,
@@ -96,6 +102,8 @@ impl Shelf {
             drives: RwLock::new(drives),
             known: RwLock::default(),
             counting: AtomicBool::new(true),
+            opening: AtomicBool::new(keeping.is_some()),
+            first: (Mutex::new(keeping.is_none()), Condvar::new()),
             checking: Mutex::new(None),
             keeping,
             kept_at: Mutex::new(0),
@@ -116,6 +124,17 @@ impl Shelf {
     /// Still reading the drives for the first time, so sizes are still growing.
     pub fn is_counting(&self) -> bool {
         self.counting.load(SeqCst)
+    }
+
+    /// The list from last time will be there in a moment. Until then only a few folders are known, and no sizes.
+    pub fn is_opening(&self) -> bool {
+        self.opening.load(SeqCst)
+    }
+
+    /// Waits until the folders that are shown first are known, but not longer than this.
+    pub fn wait_for_first(&self, most: Duration) {
+        let done = self.first.0.lock().unwrap();
+        drop(self.first.1.wait_timeout_while(done, most, |done| !*done).unwrap());
     }
 
     /// The list is from last time, and not all of it has been checked yet. Folders on the screen are checked first.
@@ -224,14 +243,30 @@ impl Shelf {
     }
 
     fn keep(self: Arc<Shelf>, tell: Arc<dyn Fn() + Send + Sync>) {
-        let kept = self.keeping.as_ref().and_then(|k| kept::unpack(&(k.load)()?));
+        go_first(true);
         // Before anything is read, so that whatever changes from now on is in the journals after this.
         let start = self.journals();
+        if self.is_opening() {
+            let (shelf, tell) = (self.clone(), tell.clone());
+            std::thread::spawn(move || {
+                go_first(true);
+                shelf.show_first();
+                *shelf.first.0.lock().unwrap() = true;
+                shelf.first.1.notify_all();
+                tell();
+            });
+        }
+        let kept = self.keeping.as_ref().and_then(|k| kept::unpack(&(k.load)()?));
+        if kept.is_none() {
+            self.opening.store(false, SeqCst);
+        }
         let old: Vec<(String, Reached)> = kept.as_ref().map(|k| k.places.iter().map(|p| p.0.clone()).zip(k.reached.iter().copied()).collect()).unwrap_or_default();
         let check = kept.is_some_and(|kept| self.take_over(kept));
         if self.places.is_none() {
             self.first_things_first();
         }
+        self.opening.store(false, SeqCst);
+        go_first(false);
         tell();
         // Watching starts before reading, so that nothing which changes in between is missed.
         let all: Vec<Id> = self.index.read().unwrap().inside(TOP).collect();
@@ -338,7 +373,9 @@ impl Shelf {
             index.replace(TOP, &top(still.iter().map(|p| p.0.as_str())));
         }
         index.replace(TOP, &top(here.iter().map(String::as_str)));
-        index.tidy();
+        if index.gone > 0 {
+            index.tidy();
+        }
         index.add_up();
 
         let _looking = self.looking.lock().unwrap();
@@ -407,6 +444,30 @@ impl Shelf {
             tell();
         }
         self.quietly.store(false, SeqCst);
+    }
+
+    /// Reads what the app shows first, so that its first picture is whole. The list then takes the place of all this.
+    fn show_first(&self) {
+        // Another drive may have to wake up first, and the list would wait for it.
+        let awake = std::env::var("SystemDrive").ok().and_then(|d| letter(&d));
+        let known = KNOWN.iter().filter(|_| self.places.is_none()).filter_map(|&k| Some((Some(k), known_folder(k)?)));
+        let first = self.keeping.iter().flat_map(|k| k.first.iter().map(|p| (None, p.clone())));
+        for (which, path) in known.chain(first) {
+            if self.places.is_none() && (awake.is_none() || letter(&String::from_utf16_lossy(&path)) != awake) {
+                continue;
+            }
+            // Whoever holds this cannot have the list changed under it.
+            let _looking = self.looking.lock().unwrap();
+            if !self.is_opening() || self.is_checking() {
+                return;
+            }
+            if read_way(&self.index, &path, false).is_some() {
+                read_up_to(&self.index, &path, false);
+                if let Some(which) = which {
+                    self.known.write().unwrap().insert(which, path);
+                }
+            }
+        }
     }
 
     /// The person's own folders are found before the rest, so the first page is whole straight away.

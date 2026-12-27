@@ -632,6 +632,12 @@ pub fn let_others_first() {
     unsafe { SetThreadPriority(GetCurrentThread(), -1) };
 }
 
+/// This thread goes before others while somebody is waiting for it. Only for short work, and to be ended with `false`.
+pub fn go_first(yes: bool) {
+    // SAFETY: this only concerns the thread that asks. If Windows says no, it runs like the others.
+    unsafe { SetThreadPriority(GetCurrentThread(), yes as i32) };
+}
+
 /// Now, in tenths of a microsecond since 1601.
 pub fn now() -> u64 {
     let mut time = 0;

@@ -45,7 +45,7 @@ use speed_window::{App, Bell, Button, Contrast, Event, Fate, Heard, Held, Load, 
 use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use page::Row;
 use shape::{Lay, Shape};
 use tabs::Keeper;
@@ -487,6 +487,8 @@ struct Files {
     spaced: bool,
     /// The drives or the pages changed, so the pages have to be worked out again.
     stale: bool,
+    /// There was a first picture.
+    drawn: bool,
     /// What can be pressed, as it was drawn last. Later ones lie on top.
     spots: Vec<(Rect, Act)>,
     /// What there is to hear, and what each of it stands for.
@@ -530,10 +532,11 @@ impl Files {
         let look = kept_look();
         let wishes = kept::Wishes::load();
         let folded = wishes.folded;
+        let first = wishes.pins.iter().filter(|p| !elsewhere::is_far(p)).cloned().collect();
         let mut files = Files {
             window,
             view: View::new(wishes, move || bell.ring()),
-            shelf: Shelf::open(None, Some(Keeping { load: kept::load, save: kept::save }), move || bell.ring()),
+            shelf: Shelf::open(None, Some(Keeping { load: kept::load, save: kept::save, first }), move || bell.ring()),
             glance: glance::Glance::new(move || bell.ring()),
             pictures: Pictures::new(bell),
             tabs,
@@ -549,6 +552,7 @@ impl Files {
             big: None,
             spaced: false,
             stale: true,
+            drawn: false,
             spots: Vec::new(),
             aloud: Heard::default(),
             aloud_acts: Vec::new(),
@@ -1715,6 +1719,10 @@ fn edit_words(window: Window, field: &mut Field, k: u16, held: Held) -> bool {
 
 impl App for Files {
     fn draw(&mut self, paint: &mut Paint) -> bool {
+        if !std::mem::replace(&mut self.drawn, true) {
+            // The folders are nearly there, and would push everything down if they came after the first picture.
+            self.shelf.wait_for_first(Duration::from_millis(40));
+        }
         let more = self.paint(paint);
         // The page may have moved under a mouse that is resting.
         if !self.by_keys && self.pressed.is_none() && self.hands.drag.is_none() && self.mouse.0 >= 0.0 {

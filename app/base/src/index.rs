@@ -479,15 +479,19 @@ impl Index {
 
     /// The thing at a path such as `C:\Users\Me`, if we have it.
     pub fn lookup(&self, path: &[u16]) -> Option<Id> {
+        let (place, rest) = self.place_of(path)?;
+        rest.split(|&c| c == 92).filter(|part| !part.is_empty()).try_fold(place, |at, part| self.child(at, part))
+    }
+
+    /// The place at the top that a path begins with, and the rest of the path.
+    pub(crate) fn place_of<'a>(&self, path: &'a [u16]) -> Option<(Id, &'a [u16])> {
         // The places at the top may be whole paths themselves.
-        let place = self.inside(TOP).find(|&id| {
+        self.inside(TOP).find_map(|id| {
             let mut name = Vec::new();
             names::wide(self.name(id), &mut name);
-            path.starts_with(&name) && matches!(path.get(name.len()), None | Some(92))
-        })?;
-        let mut name = Vec::new();
-        names::wide(self.name(place), &mut name);
-        path[name.len()..].split(|&c| c == 92).filter(|part| !part.is_empty()).try_fold(place, |at, part| self.child(at, part))
+            let rest = path.strip_prefix(&name[..])?;
+            matches!(rest.first(), None | Some(92)).then_some((id, rest))
+        })
     }
 
     pub fn len(&self) -> usize {

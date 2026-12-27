@@ -238,6 +238,8 @@ pub struct Group {
 
 pub struct Page {
     pub body: Body,
+    /// The list was not there yet, so what is not known is left open.
+    pub opening: bool,
     pub title: Vec<u16>,
     /// The way back: This PC first.
     pub way: Vec<(Vec<u16>, Place)>,
@@ -281,6 +283,7 @@ pub struct Page {
 impl Default for Page {
     fn default() -> Page {
         Page {
+            opening: false,
             body: Body::Empty(""),
             title: wide("This PC"),
             way: Vec::new(),
@@ -780,7 +783,7 @@ pub fn make(shelf: &Arc<Shelf>, index: &Index, view: &View, place: &mut Place, t
     }
     let maker = Maker { index, drives: shelf.drives(), known: shelf.known(index) };
     let (counting, checking) = (shelf.is_counting(), shelf.is_checking_long());
-    let mut page = Page { age: shelf.age(), hidden: view.hidden, spots: maker.spots(view), ..Page::default() };
+    let mut page = Page { opening: shelf.is_opening(), age: shelf.age(), hidden: view.hidden, spots: maker.spots(view), ..Page::default() };
     let since = filter.since();
     let mut id = find_place(shelf, index, place);
     if let Some(file) = id.filter(|&id| !index.get(id).is(FOLDER)) {
@@ -914,7 +917,7 @@ pub fn make(shelf: &Arc<Shelf>, index: &Index, view: &View, place: &mut Place, t
         let free: u64 = maker.drives.iter().filter(|d| !any || stays(d)).map(|d| d.free).sum();
         page.about = match free / A_PHOTO {
             _ if maker.drives.is_empty() => String::new(),
-            _ if counting => "Reading your drives, so sizes still grow.".into(),
+            _ if counting && !page.opening => "Reading your drives, so sizes still grow.".into(),
             0..100 => format!("{} is free. That is nearly full.", say::size(free)),
             photos => format!("Room for about {} more photos. {} is free.", say::count(round_down(photos as usize)), say::size(free)),
         };
@@ -1201,6 +1204,7 @@ pub fn inside(page: &Page, index: &Index, row: Row) -> String {
         _ if e.is(LINK) => "leads elsewhere".into(),
         _ if e.is(CLOSED) => "closed to you".into(),
         _ if !e.is(READ) && page.own.is_some() => "Folder".into(),
+        _ if !e.is(READ) && page.opening => String::new(),
         _ if !e.is(READ) => "not read yet".into(),
         _ if page.hidden => say::many(index.inside(row.id).len(), "thing"),
         _ => match (index.shown(row.id).count(), index.inside(row.id).len()) {
@@ -1220,7 +1224,7 @@ pub fn size(page: &Page, index: &Index, row: Row) -> String {
         let d = &page.drives[drive];
         return say::size(d.total - d.free.min(d.total));
     }
-    if e.is(LINK) {
+    if e.is(LINK) || page.opening && e.is(FOLDER) {
         return String::new();
     }
     if e.size == 0 {

@@ -530,7 +530,7 @@ impl Files {
         (s.index, s.photos) = list(active);
         match strip {
             Some(said) => draw_strip(&mut s, said, end, w),
-            None => status(&mut s, &tab.panes[active], active, end, w, narrow, if shelf.is_counting() { "Reading your drives" } else if shelf.is_checking_long() { "Checking your drives" } else { "" }),
+            None => status(&mut s, &tab.panes[active], active, end, w, narrow, if shelf.is_opening() { "" } else if shelf.is_counting() { "Reading your drives" } else if shelf.is_checking_long() { "Checking your drives" } else { "" }),
         }
         // The name of this window, for the taskbar and for switching between windows.
         let title = &tab.panes[active].page.title;

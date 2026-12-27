@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -79,7 +79,7 @@ macro_rules! keeping {
             *$name.lock().unwrap() = Some(list.to_vec());
             true
         }
-        const KEEPING: Keeping = Keeping { load, save };
+        const KEEPING: Keeping = Keeping { load, save, first: Vec::new() };
     };
 }
 
@@ -277,4 +277,45 @@ fn changes_during_the_check_are_not_lost() {
     }
     println!("{together} changes made during a check");
     assert!(together > 20);
+}
+
+#[test]
+fn what_is_shown_first_is_there_before_the_list() {
+    static KEPT: Mutex<Option<Vec<u8>>> = Mutex::new(None);
+    static HOLD: AtomicBool = AtomicBool::new(false);
+    fn load() -> Option<Vec<u8>> {
+        while HOLD.load(SeqCst) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        KEPT.lock().unwrap().clone()
+    }
+    fn save(list: &[u8]) -> bool {
+        *KEPT.lock().unwrap() = Some(list.to_vec());
+        true
+    }
+    let place = Place::new("kept-first");
+    place.put(r"mine\deep\one.txt", 5);
+    place.put(r"mine\two.txt", 7);
+    place.put(r"other\three.txt", 9);
+    let keeping = || Keeping { load, save, first: vec![place.wide("mine"), place.wide("not there")] };
+    let shelf = place.open(keeping());
+    wait(&shelf);
+    wait_for_a_list(&KEPT);
+    drop(shelf);
+
+    fs::remove_file(place.0.join(r"mine\two.txt")).unwrap();
+    place.put(r"mine\new.txt", 11);
+    HOLD.store(true, SeqCst);
+    let shelf = place.open(keeping());
+    let from = Instant::now();
+    while shelf.index.read().unwrap().lookup(&place.wide(r"mine\new.txt")).is_none() {
+        assert!(from.elapsed() < Duration::from_secs(20), "never read");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(shelf.is_opening());
+    assert!(shelf.index.read().unwrap().lookup(&place.wide(r"other\three.txt")).is_none());
+    HOLD.store(false, SeqCst);
+    wait(&shelf);
+    assert!(!shelf.is_opening());
+    assert!(whole(&shelf.index.read().unwrap()) == place.fresh());
 }

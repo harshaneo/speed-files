@@ -205,9 +205,13 @@ pub fn list(path: &[u16], reader: &mut Reader, listing: &mut Listing) -> Result<
 /// With `check`, what we have may be old: where the path seems to end, that folder is looked at again.
 pub fn read_way(index: &RwLock<Index>, path: &[u16], check: bool) -> Option<Id> {
     let (mut reader, mut listing) = (Reader::default(), Listing::default());
-    let mut parts = path.split(|&c| c == 92).filter(|p| !p.is_empty());
-    let mut at = index.read().unwrap().child(TOP, parts.next()?)?;
-    for part in parts {
+    let split = path.iter().position(|&c| c == 92).unwrap_or(path.len());
+    let (mut at, rest) = {
+        let index = index.read().unwrap();
+        // A drive may also be written with a small letter.
+        index.place_of(path).or_else(|| Some((index.child(TOP, &path[..split])?, &path[split..])))?
+    };
+    for part in rest.split(|&c| c == 92).filter(|p| !p.is_empty()) {
         read_one(index, at, &mut reader, &mut listing);
         let next = |at: Id| {
             let index = index.read().unwrap();

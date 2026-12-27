@@ -108,6 +108,7 @@ static KEPT: Mutex<Option<Vec<u8>>> = Mutex::new(None);
 fn start() {
     let open = || {
         let keeping = Keeping {
+            first: Vec::new(),
             load: || KEPT.lock().unwrap().clone(),
             save: |list| {
                 *KEPT.lock().unwrap() = Some(list.to_vec());
