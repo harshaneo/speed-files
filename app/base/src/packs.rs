@@ -1,12 +1,14 @@
 //! One way to look into every kind of file that has others in it: zips, 7z files, and those that Windows itself can
 //! read, such as rar.
 
+use crate::lock::{self, Password, Vault};
 use crate::seven::{self, Seven};
 use crate::windows::Archive;
-use crate::zip::{Packed, Trouble, Zip, clean};
+use crate::zip::{Packed, Seal, Trouble, Zip, clean};
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// Whoever takes things out gets them one after the other: the start, the bytes, the end.
 pub trait Taker {
@@ -18,6 +20,7 @@ pub trait Taker {
 enum Kind {
     Zip,
     Seven(Seven),
+    Vault(Vault),
     /// Read by a part of Windows, from the start to the end each time.
     Other(PathBuf),
 }
@@ -26,6 +29,8 @@ pub struct Pack {
     pub all: Vec<Packed>,
     /// How many were left out, because their names lead out of it.
     pub odd: usize,
+    /// What it was opened with.
+    pub password: Option<Arc<Password>>,
     kind: Kind,
 }
 
@@ -36,36 +41,74 @@ pub fn can_look(name: &str) -> bool {
 }
 
 impl Pack {
-    /// What it is, it says at its start, whatever its name is.
+    /// With the password that was typed for it, if there was one.
     pub fn open(path: &Path) -> Result<Pack, Trouble> {
+        Pack::open_with(path, lock::password_of(path))
+    }
+
+    /// What it is, it says at its start, whatever its name is.
+    pub fn open_with(path: &Path, password: Option<Arc<Password>>) -> Result<Pack, Trouble> {
+        if lock::is_vault_at(path) {
+            let mut vault = Vault::open(path, password.as_ref().ok_or(Trouble::Locked)?)?;
+            return Ok(Pack { all: std::mem::take(&mut vault.all), odd: vault.odd, password, kind: Kind::Vault(vault) });
+        }
         let mut start = Vec::new();
         File::open(path)?.take(8).read_to_end(&mut start)?;
         if start.starts_with(&seven::START) {
-            let mut seven = Seven::open(path)?;
-            return Ok(Pack { all: std::mem::take(&mut seven.all), odd: seven.odd, kind: Kind::Seven(seven) });
+            let mut seven = Seven::open(path, password.as_ref())?;
+            return Ok(Pack { all: std::mem::take(&mut seven.all), odd: seven.odd, password, kind: Kind::Seven(seven) });
         }
         let other = start.starts_with(b"Rar!") || start.starts_with(b"MSCF") || start.starts_with(&[0x1F, 0x8B]) || start.starts_with(b"BZh");
         if !other {
             match Zip::open(path) {
-                Ok(zip) => return Ok(Pack { all: zip.all, odd: zip.odd, kind: Kind::Zip }),
+                Ok(zip) => return Ok(Pack { all: zip.all, odd: zip.odd, password, kind: Kind::Zip }),
                 // One without any mark at its start may still be a tar.
                 Err(Trouble::NotAZip) if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip")) => {}
                 Err(trouble) => return Err(trouble),
             }
         }
-        let mut archive = Archive::open(path)?;
+        let only_its_app = |trouble| if trouble == Trouble::Locked { Trouble::OnlyItsApp } else { trouble };
+        let mut archive = Archive::open(path).map_err(only_its_app)?;
         let (mut all, mut odd, mut n) = (Vec::new(), 0, 0);
-        while let Some(one) = archive.next()? {
+        while let Some(one) = archive.next().map_err(only_its_app)? {
             n += 1;
             if one.link {
                 continue;
             }
             match clean(&one.name) {
-                Some(path) => all.push(Packed { path, folder: one.folder, size: one.size, small: 0, time: one.time, locked: one.locked, lot: 0, how: 0, sum: 0, at: n - 1 }),
+                Some(path) => all.push(Packed { path, folder: one.folder, size: one.size, small: 0, time: one.time, locked: one.locked, lot: 0, how: 0, sum: 0, at: n - 1, seal: Seal::None }),
                 None => odd += 1,
             }
         }
-        Ok(Pack { all, odd, kind: Kind::Other(path.to_path_buf()) })
+        Ok(Pack { all, odd, password, kind: Kind::Other(path.to_path_buf()) })
+    }
+
+    /// Whether something in it cannot be taken out, because nobody typed a password yet.
+    pub fn is_shut(&self) -> bool {
+        self.password.is_none() && self.can_be_opened() && self.all.iter().any(|p| p.locked)
+    }
+
+    /// Windows cannot open a locked rar, with or without its password.
+    pub fn can_be_opened(&self) -> bool {
+        !matches!(self.kind, Kind::Other(_))
+    }
+
+    /// For a vault: the file on the drive that holds this one.
+    pub fn file_of(&self, one: &Packed) -> Option<&Path> {
+        if let Kind::Vault(vault) = &self.kind { vault.file_of(one) } else { None }
+    }
+
+    /// Whether this is the password. It takes a moment, so that nobody can try many of them.
+    pub fn check(path: &Path, password: &Arc<Password>) -> Result<(), Trouble> {
+        if path.is_dir() {
+            return Vault::check(path, password);
+        }
+        let pack = Pack::open_with(path, Some(password.clone()))?;
+        match &pack.kind {
+            Kind::Zip => crate::zip::check(path, &pack.all, password),
+            Kind::Seven(seven) => seven.check(&pack.all),
+            _ => Ok(()),
+        }
     }
 
     pub fn is_zip(&self) -> bool {
@@ -74,7 +117,11 @@ impl Pack {
 
     /// How much memory it takes to take out a lot.
     pub fn memory(&self, lot: usize) -> usize {
-        if let Kind::Seven(seven) = &self.kind { seven.memory(lot) } else { 0 }
+        match &self.kind {
+            Kind::Seven(seven) => seven.memory(lot),
+            // Each one was packed on its own, by us.
+            _ => 0,
+        }
     }
 
     /// Takes out things of the same lot. Only for those that are no zip.
@@ -84,6 +131,7 @@ impl Pack {
         match &self.kind {
             Kind::Zip => Err(Trouble::NotAZip),
             Kind::Seven(seven) => seven.take(lot, &things, to),
+            Kind::Vault(vault) => vault.take(lot, &things, self.password.as_ref().ok_or(Trouble::Locked)?, to),
             Kind::Other(path) => {
                 let mut archive = Archive::open(path)?;
                 let mut n = 0;
@@ -200,7 +248,12 @@ mod tests {
         }
         for one in std::fs::read_dir(at.join("packed")).unwrap().flatten() {
             let begun = std::time::Instant::now();
-            let said = match Pack::open(&one.path()) {
+            let password = std::env::var("SPEED_WORD").ok().map(|w| Password::new(&w.encode_utf16().collect::<Vec<_>>()));
+            if let Some(password) = &password {
+                let wrong = Password::new(&[104, 105]);
+                println!("{:<18} wrong password: {:?}, the right one: {:?} in {:?}", "", Pack::check(&one.path(), &wrong), Pack::check(&one.path(), password), begun.elapsed());
+            }
+            let said = match Pack::open_with(&one.path(), password) {
                 Err(trouble) => format!("cannot be opened: {trouble:?}"),
                 Ok(pack) if pack.is_zip() => "a zip".into(),
                 Ok(pack) => {

@@ -1,7 +1,8 @@
 //! Looks into 7z files and takes things out of them. Many files are packed as one long piece there, so they only come
 //! out one after the other. As with zips, nothing in it is trusted, and what comes out is counted and compared.
 
-use crate::zip::{Packed, Sum, Trouble, clean, inflate};
+use crate::lock::{Password, Unlocked};
+use crate::zip::{Packed, Seal, Sum, Trouble, clean, inflate};
 use std::fs::File;
 use std::io::{self, BufReader, Read};
 use std::os::windows::fs::FileExt;
@@ -64,6 +65,7 @@ pub struct Seven {
     /// Where each stream is, and how long.
     streams: Vec<(u64, u64)>,
     pieces: Vec<Piece>,
+    password: Option<Arc<Password>>,
 }
 
 const AES: u64 = 0x06F1_0701;
@@ -266,7 +268,8 @@ fn read_streams(list: &mut List) -> Result<(Vec<(u64, u64)>, Vec<Piece>), Troubl
 }
 
 impl Seven {
-    pub fn open(path: &Path) -> Result<Seven, Trouble> {
+    /// Without the password, only what is not locked can be seen.
+    pub fn open(path: &Path, password: Option<&Arc<Password>>) -> Result<Seven, Trouble> {
         let file = Arc::new(File::open(path)?);
         let long = file.metadata()?.len();
         let mut head = [0u8; 32];
@@ -276,7 +279,7 @@ impl Seven {
         }
         let n8 = |at: usize| u64::from_le_bytes(head[at..at + 8].try_into().unwrap());
         let (at, size, sum) = (n8(12), n8(20), u32::from_le_bytes(head[28..32].try_into().unwrap()));
-        let mut seven = Seven { file: file.clone(), all: Vec::new(), odd: 0, streams: Vec::new(), pieces: Vec::new() };
+        let mut seven = Seven { file: file.clone(), all: Vec::new(), odd: 0, streams: Vec::new(), pieces: Vec::new(), password: password.cloned() };
         if size == 0 {
             return Ok(seven);
         }
@@ -300,19 +303,24 @@ impl Seven {
                 0x17 => {
                     let (streams, pieces) = read_streams(&mut read)?;
                     let piece = pieces.first().ok_or(Trouble::Damaged)?;
-                    if piece.locked() {
+                    if piece.locked() && password.is_none() {
                         return Err(Trouble::Locked);
                     }
                     if piece.size() > MOST_LIST {
                         return damaged();
                     }
                     let mut new = Vec::new();
-                    unpack(&seven.file, &streams, piece, &mut |bytes| {
+                    let done = unpack(&seven.file, &streams, piece, password.map(|p| &**p), &mut |bytes| {
                         new.extend_from_slice(bytes);
                         Ok(())
-                    })?;
-                    if new.len() as u64 != piece.size() || piece.files[0].1.is_some_and(|sum| sum != sum_of(&new)) {
-                        return damaged();
+                    });
+                    if done.is_err() || new.len() as u64 != piece.size() || piece.files[0].1.is_some_and(|sum| sum != sum_of(&new)) {
+                        // With another password there comes something out too, but nothing that makes sense.
+                        return Err(match done {
+                            Err(trouble) if !matches!(trouble, Trouble::Damaged) => trouble,
+                            _ if piece.locked() => Trouble::Wrong,
+                            _ => Trouble::Damaged,
+                        });
                     }
                     list = new;
                 }
@@ -405,7 +413,7 @@ impl Seven {
                 continue;
             }
             match clean(&names[n]) {
-                Some(path) => self.all.push(Packed { path, folder, size, small: 0, time: times[n], locked, lot, how: sum.is_some() as u16, sum: sum.unwrap_or(0), at: at as u64 }),
+                Some(path) => self.all.push(Packed { path, folder, size, small: 0, time: times[n], locked, lot, how: sum.is_some() as u16, sum: sum.unwrap_or(0), at: at as u64, seal: Seal::None }),
                 None => self.odd += 1,
             }
         }
@@ -415,6 +423,34 @@ impl Seven {
     /// How much memory it takes to unpack a lot.
     pub fn memory(&self, lot: usize) -> usize {
         self.pieces.get(lot).map_or(0, |p| p.steps.iter().map(|s| dictionary(s).min(s.size.min(usize::MAX as u64) as usize)).sum())
+    }
+
+    /// Whether the password is right for what is in it. Mostly the list is locked too, and then it is known already.
+    pub fn check(&self, all: &[Packed]) -> Result<(), Trouble> {
+        let Some(first) = all.iter().filter(|p| p.locked).min_by_key(|p| self.pieces[p.lot].size()) else { return Ok(()) };
+        let (piece, mut size) = (&self.pieces[first.lot], 0u64);
+        let (mut sum, mut left, mut file) = (Sum::default(), piece.files[0].0, 0);
+        // The first files of it will do. Without the right password, there is hardly one byte that makes sense.
+        let done = unpack(&self.file, &self.streams, piece, self.password.as_deref(), &mut |mut bytes| {
+            size += bytes.len() as u64;
+            while left <= bytes.len() as u64 {
+                sum.add(&bytes[..left as usize]);
+                bytes = &bytes[left as usize..];
+                if piece.files[file].1.is_some_and(|said| said != sum.end()) {
+                    return damaged();
+                }
+                file += 1;
+                (sum, left) = (Sum::default(), piece.files.get(file).ok_or(Trouble::Stopped)?.0);
+            }
+            sum.add(bytes);
+            left -= bytes.len() as u64;
+            if size > 1 << 27 { Err(Trouble::Stopped) } else { Ok(()) }
+        });
+        match done {
+            Ok(()) | Err(Trouble::Stopped) => Ok(()),
+            Err(Trouble::Damaged) => Err(Trouble::Wrong),
+            Err(trouble) => Err(trouble),
+        }
     }
 
     /// Takes these out of a lot. They have to be in the order of the list.
@@ -427,7 +463,7 @@ impl Seven {
             }
             return Ok(());
         };
-        if piece.locked() {
+        if piece.locked() && self.password.is_none() {
             return Err(Trouble::Locked);
         }
         let mut things = things.iter().peekable();
@@ -467,7 +503,7 @@ impl Seven {
                 }
             }
         };
-        let done = unpack(&self.file, &self.streams, piece, &mut |bytes| if give(bytes, to)? { Ok(()) } else { Err(Trouble::Stopped) });
+        let done = unpack(&self.file, &self.streams, piece, self.password.as_deref(), &mut |bytes| if give(bytes, to)? { Ok(()) } else { Err(Trouble::Stopped) });
         // It is stopped on purpose when all that was wanted is out.
         match done {
             _ if things.peek().is_none() => Ok(()),
@@ -520,9 +556,9 @@ fn dictionary(step: &Step) -> usize {
 }
 
 /// Unpacks a whole piece. `out` may say that it has enough.
-fn unpack(file: &Arc<File>, streams: &[(u64, u64)], piece: &Piece, out: &mut dyn FnMut(&[u8]) -> Result<(), Trouble>) -> Result<(), Trouble> {
+fn unpack(file: &Arc<File>, streams: &[(u64, u64)], piece: &Piece, password: Option<&Password>, out: &mut dyn FnMut(&[u8]) -> Result<(), Trouble>) -> Result<(), Trouble> {
     let main = piece.main().ok_or(Trouble::Damaged)?;
-    let mut from = feed(file, streams, piece, main, 0)?;
+    let mut from = feed(file, streams, piece, password, main, 0)?;
     let mut left = piece.size();
     let mut space = vec![0; 1 << 18];
     while left > 0 {
@@ -538,7 +574,7 @@ fn unpack(file: &Arc<File>, streams: &[(u64, u64)], piece: &Piece, out: &mut dyn
 }
 
 /// What comes out of a step, with everything in front of it.
-fn feed(file: &Arc<File>, streams: &[(u64, u64)], piece: &Piece, n: usize, deep: usize) -> Result<Box<dyn Read + Send>, Trouble> {
+fn feed(file: &Arc<File>, streams: &[(u64, u64)], piece: &Piece, password: Option<&Password>, n: usize, deep: usize) -> Result<Box<dyn Read + Send>, Trouble> {
     let step = &piece.steps[n];
     if deep > 16 {
         return damaged();
@@ -550,7 +586,7 @@ fn feed(file: &Arc<File>, streams: &[(u64, u64)], piece: &Piece, n: usize, deep:
             if pair.1 >= piece.steps.len() {
                 return damaged();
             }
-            feed(file, streams, piece, pair.1, deep + 1)?
+            feed(file, streams, piece, password, pair.1, deep + 1)?
         } else {
             let which = piece.streams.iter().position(|&s| s == i).ok_or(Trouble::Damaged)?;
             let (at, left) = *streams.get(piece.first_stream + which).ok_or(Trouble::Damaged)?;
@@ -578,7 +614,7 @@ fn feed(file: &Arc<File>, streams: &[(u64, u64)], piece: &Piece, n: usize, deep:
             let (Ok(main), Ok(calls), Ok(jumps), Ok(says)) = (one(), one(), one(), one()) else { return damaged() };
             Box::new(Four::new([main, calls, jumps, says]))
         }
-        AES => return Err(Trouble::Locked),
+        AES => Box::new(Unlocked::new(one()?, &step.about, password.ok_or(Trouble::Locked)?, step.size)?),
         way => return Err(Trouble::Unknown(way as u16)),
     })
 }

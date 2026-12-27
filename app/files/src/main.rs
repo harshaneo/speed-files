@@ -40,6 +40,7 @@ mod pasted;
 mod read;
 mod rules;
 mod say;
+mod secret;
 mod shape;
 mod squares;
 mod stick;
@@ -137,6 +138,8 @@ enum Act {
     Rail,
     /// The name that is being changed.
     Name,
+    /// Where a password is typed.
+    Secret(usize),
     Minimise,
     Maximise,
     Close,
@@ -581,6 +584,7 @@ struct Files {
     /// What it does by itself, because the person said so once.
     tidying: tidy::Tidying,
     sticks: stick::Sticks,
+    secrets: secret::Secrets,
     shown: Option<talk::Shown>,
 }
 
@@ -642,12 +646,14 @@ impl Files {
             book: None,
             tidying: tidy::Tidying::new(),
             sticks: stick::Sticks::default(),
+            secrets: secret::Secrets::default(),
             shown: None,
         };
         files.view.diary.open(files.shelf.clone(), files.view.net.clone(), move || bell.ring());
         let bell = files.window.bell();
         files.view.net.open(files.shelf.clone(), move || bell.ring());
         if !guest {
+            secret::tidy_lent();
             files.view.growth.open(files.shelf.clone());
         }
         files.arrived();
@@ -718,6 +724,7 @@ impl Files {
     }
 
     fn go(&mut self, place: Place) {
+        let place = place.as_vault();
         let held = self.path_in_hand();
         let pane = self.me();
         if place == pane.place && !pane.finding() {
@@ -752,6 +759,7 @@ impl Files {
         pane.start();
         pane.wish = wish;
         self.arrived();
+        self.knock();
     }
 
     /// Back to where you were, or forward again.
@@ -925,7 +933,19 @@ impl Files {
     /// Other apps cannot look into a zip or a phone, so they get a copy of the file. True if it is such a file.
     fn run_copy(&mut self, path: &[u16]) -> bool {
         let own = matches!(&self.me().place, Place::Zip(zip, _) if is_in(path, zip));
-        let into = std::env::temp_dir().join("Speed Files opened").join(format!("{:x}", speed_base::windows::now()));
+        let mut lent = None;
+        if let Place::Zip(zip, _) = &self.pane().place
+            && own
+        {
+            let asks = self.pane().page.own.as_ref().is_some_and(|o| o.asks);
+            if asks {
+                let at = zip.clone();
+                self.ask_password(at, secret::Then::Open(path.to_vec()));
+                return true;
+            }
+            lent = secret::Lent::new(secret::new_lent(true), zip.clone(), path.get(zip.len() + 1..).unwrap_or_default());
+        }
+        let into = lent.as_ref().map_or_else(|| secret::new_lent(false), |l| l.dir().to_path_buf());
         let to = wide(&into.to_string_lossy());
         let job = if elsewhere::is_phone(path) {
             let Some(real) = self.view.elsewhere.real(path) else { return false };
@@ -939,7 +959,13 @@ impl Files {
             return false;
         };
         let name = String::from_utf16_lossy(name_of(path));
-        self.tell(format!("Opening a copy of {name}. What you change in it stays in the copy."));
+        self.tell(match &lent {
+            Some(lent) if lent.is_vault() => format!("Opening a copy of {name}. If you change it, it goes back into the vault when that is locked."),
+            Some(_) => format!("Opening a copy of {name}. It goes away when this is locked again."),
+            None => format!("Opening a copy of {name}. What you change in it stays in the copy."),
+        });
+        let mine = self.secrets.lent.clone();
+        self.vault_used();
         let (heard, bell) = (self.heard.clone(), self.window.bell());
         std::thread::spawn(move || {
             let _ = std::fs::create_dir_all(&into);
@@ -949,11 +975,14 @@ impl Files {
                 bell.ring();
             };
             match done.steps.first() {
-                Some(Step::Copied { to }) => run_file(to, move |worked| {
-                    if !worked {
-                        sorry(format!("Windows could not open {name}. There may be no app for it yet."));
-                    }
-                }),
+                Some(Step::Copied { to }) => {
+                    mine.lock().unwrap().extend(lent);
+                    run_file(to, move |worked| {
+                        if !worked {
+                            sorry(format!("Windows could not open {name}. There may be no app for it yet."));
+                        }
+                    })
+                }
                 _ => sorry(hands::trouble_with(&job, &done)),
             }
         });
@@ -962,8 +991,9 @@ impl Files {
 
     fn open_tab(&mut self, place: Place) {
         self.tab += 1;
-        self.tabs.insert(self.tab, Tab::new(place));
+        self.tabs.insert(self.tab, Tab::new(place.as_vault()));
         self.arrived();
+        self.knock();
     }
 
     fn show_tab(&mut self, tab: usize) {
@@ -1039,6 +1069,7 @@ impl Files {
         }
         match act {
             Act::Field(_) | Act::Bar(_) | Act::Slide(_) | Act::Panel | Act::Said | Act::Name | Act::Sheet | Act::Rail | Act::Frame => {}
+            Act::Secret(_) => (self.focus, self.caret_since) = (act, Instant::now()),
             // A press beside it closes what only tells something. A question wants an answer.
             Act::Around if self.hands.ask.is_some() => {}
             Act::Around => self.end_talk(),
@@ -1203,7 +1234,7 @@ impl Files {
                 (.., Some(book)) => book.pointer(self.mouse.0, self.mouse.1),
                 _ => Pointer::Arrow,
             },
-            Some(Act::Field(_) | Act::Address(_) | Act::Find(_) | Act::Name) => Pointer::Text,
+            Some(Act::Field(_) | Act::Address(_) | Act::Find(_) | Act::Name | Act::Secret(_)) => Pointer::Text,
             Some(Act::Pane(_) | Act::Panel | Act::Row(..) | Act::Said | Act::Menu | Act::Bar(_) | Act::Look(_) | Act::Slide(_) | Act::Sheet | Act::Around | Act::Rail | Act::Minimise | Act::Maximise | Act::Close) | None => Pointer::Arrow,
             _ => Pointer::Hand,
         });
@@ -1618,7 +1649,7 @@ impl Files {
         // Held down, these clear the words and stop there. Only the next press goes back or deletes a file.
         let again = matches!(k, key::BACKSPACE | key::DELETE) && std::mem::replace(&mut self.wiping, true);
         if self.is_talking() {
-            return self.talk_key(k, held.shift);
+            return self.talk_key(k, held);
         }
         if self.hands.menu.is_some() {
             self.by_keys = true;
@@ -1676,6 +1707,7 @@ impl Files {
             (key::ENTER, false) if held.alt => self.do_it(Do::Details),
             (key::ENTER, _) => match self.focus {
                 Act::Field(_) if self.tabs[self.tab].panes[self.at()].is_calm() => self.end_find(), // it is this place already
+                Act::Field(_) if empty && self.pane().page.own.as_ref().is_some_and(|o| o.asks && o.trouble.is_some()) => self.do_it(Do::Unlock),
                 Act::Field(pane) => {
                     if !empty {
                         // What was typed last may not have been drawn yet.
@@ -1825,6 +1857,9 @@ impl Files {
             return;
         }
         if self.is_talking() {
+            if self.talk_typed(&[c]) {
+                return;
+            }
             // Only the space bar means something here: it presses the button.
             if c == 32 && self.shown.is_some() {
                 self.act(self.focus, Held::default());
@@ -1924,6 +1959,7 @@ impl Files {
                 }
                 self.name_typed(&words);
             }
+            (Act::Secret(n), Touch::Fill(words)) => self.talk_filled(n, &words),
             (Act::Row(pane, row), Touch::Pick { on, only }) => {
                 let Some((path, _)) = self.path_of_row(pane, row) else { return };
                 if only && on {
@@ -2056,6 +2092,9 @@ impl App for Files {
     }
 
     fn event(&mut self, event: Event) {
+        if matches!(event, Event::Move { .. } | Event::Down { .. } | Event::Key { .. } | Event::Wheel { .. }) {
+            self.vault_used();
+        }
         self.drag_key(event);
         match event {
             Event::Move { x, y, held } => {
@@ -2215,6 +2254,8 @@ impl App for Files {
                 self.trim_heard();
                 self.book_heard();
                 self.others_heard();
+                self.talk_heard();
+                self.mind_vaults();
                 self.name_the_app();
                 self.tidy_up();
                 self.meet_sticks();
@@ -2298,7 +2339,7 @@ mod look_tests {
 /// or in one of its own.
 fn first_tabs(last: Option<(Vec<Tab>, usize)>, place: Option<Place>) -> (Vec<Tab>, usize) {
     let Some((mut tabs, now)) = last else { return (vec![Tab::new(place.unwrap_or(Place::Home))], 0) };
-    let Some(place) = place else { return (tabs, now) };
+    let Some(place) = place.map(Place::as_vault) else { return (tabs, now) };
     let here = |pane: &Pane| match (&pane.place, &place) {
         (Place::At(a), Place::At(b)) => is_in(a, b) && is_in(b, a),
         // Nobody asks for these from outside, and they are never kept.

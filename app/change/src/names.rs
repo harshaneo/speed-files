@@ -1,5 +1,7 @@
 //! Names for new things: numbers for taken ones, and which names Windows can use at all.
 
+use speed_base::lock::VAULT;
+
 /// The most letters a name may have, as Windows counts them.
 const MOST: usize = 255;
 /// Stands behind the name of everything that is not whole yet.
@@ -23,7 +25,9 @@ fn cut(name: &[u16], more: usize) -> &[u16] {
 /// Where the ending of a file starts, with its dot. The same as the length if it has none.
 pub fn ending_at(name: &[u16], folder: bool) -> usize {
     if folder {
-        return name.len();
+        // "My (2).vault" is still a vault, "My.vault (2)" would not be.
+        let stem = name.len().saturating_sub(VAULT.len());
+        return if stem > 0 && name[stem..].iter().zip(VAULT.bytes()).all(|(&c, v)| c | 32 == (v as u16) | 32) { stem } else { name.len() };
     }
     match name.iter().rposition(|&c| c == DOT) {
         // A dot in front hides a file on other systems and is no ending. Nobody has endings with spaces in them.

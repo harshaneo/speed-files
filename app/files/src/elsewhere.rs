@@ -6,6 +6,7 @@ use speed_base::index::{FOLDER, Id, Index, Listing, READ, TOP};
 use speed_base::scan::list;
 use speed_base::shell::{Seen, look_in, phones};
 use speed_base::windows::Reader;
+use speed_base::lock::{forget, is_vault, is_vault_at, password_of};
 use speed_base::packs::{Pack, can_look};
 use speed_base::zip::Trouble;
 use speed_change::{Path, join, name_of, parent};
@@ -50,8 +51,18 @@ pub struct Own {
     pub trouble: Option<&'static str>,
     /// Names in a zip that lead out of it, so they are left out.
     pub odd: usize,
-    /// Date and size of the zip. As long as they stay, there is nothing to read again.
-    stamp: Option<(u64, u64)>,
+    /// A folder in which every file is locked for itself, so things can also be put in and taken away.
+    pub vault: bool,
+    /// Somebody has to type a password first, for all of it or for some files in it.
+    pub asks: bool,
+    /// A password was typed, so it can be locked again.
+    pub unlocked: bool,
+    /// So many files lie in a vault without being locked. Another app put them there.
+    pub loose: usize,
+    /// For a vault: which locked file each thing is in.
+    pub holds: HashMap<Path, PathBuf>,
+    /// Date and size of the zip, and whether it is open. As long as they stay, there is nothing to read again.
+    stamp: Option<(u64, u64, bool)>,
 }
 
 struct Kept {
@@ -100,10 +111,21 @@ pub fn is_zip(name: &[u16]) -> bool {
     can_look(&String::from_utf16_lossy(name))
 }
 
+/// Whether this is a vault. Only what is called like one is looked at.
+pub fn is_vault_here(path: &[u16]) -> bool {
+    is_vault(&OsString::from_wide(name_of(path))) && is_vault_at(&real_path(path))
+}
+
+/// The vault a path leads to or goes through, and the way in it.
+pub fn in_vault(path: &[u16]) -> Option<(Path, Path)> {
+    let cuts = (0..=path.len()).filter(|&i| i > 0 && path.get(i).is_none_or(|&c| c == 92));
+    cuts.filter(|&i| is_vault_here(&path[..i])).map(|i| (path[..i].to_vec(), path.get(i + 1..).unwrap_or_default().to_vec())).next()
+}
+
 /// The zip a path goes through, and the way in it.
 pub fn in_zip(path: &[u16]) -> Option<(Path, Path)> {
     let cuts = (0..path.len()).filter(|&i| path[i] == 92 && i + 1 < path.len());
-    cuts.filter(|&i| is_zip(name_of(&path[..i]))).find(|&i| fs::metadata(real_path(&path[..i])).is_ok_and(|m| m.is_file())).map(|i| (path[..i].to_vec(), path[i + 1..].to_vec()))
+    cuts.filter(|&i| is_zip(name_of(&path[..i])) && fs::metadata(real_path(&path[..i])).is_ok_and(|m| m.is_file()) || is_vault_here(&path[..i])).next().map(|i| (path[..i].to_vec(), path[i + 1..].to_vec()))
 }
 
 /// The form Windows takes for names of any length.
@@ -114,7 +136,7 @@ fn long(path: &[u16]) -> Path {
     }
 }
 
-fn real_path(path: &[u16]) -> PathBuf {
+pub fn real_path(path: &[u16]) -> PathBuf {
     PathBuf::from(OsString::from_wide(&long(path)))
 }
 
@@ -147,7 +169,10 @@ impl Elsewhere {
             std::thread::spawn(move || {
                 let own = read(&key, before.as_deref(), &real).map(Arc::new).or(before);
                 if let Some(one) = all.lock().unwrap().iter_mut().find(|k| k.key == key) {
-                    (one.own, one.reading) = (own, false);
+                    // It may have been locked while it was read. Then nobody is to see this any more.
+                    let late = own.as_ref().is_some_and(|o| o.unlocked) && matches!(&key, Key::Zip(at) if password_of(&real_path(at)).is_none());
+                    (one.own, one.reading) = (own.filter(|_| !late), false);
+                    one.old |= late;
                 }
                 tell();
             });
@@ -159,6 +184,13 @@ impl Elsewhere {
     pub fn refresh(&self) {
         for one in self.kept.lock().unwrap().iter_mut() {
             one.old = true;
+        }
+    }
+
+    /// What was seen in this one is not to be seen any more.
+    pub fn drop(&self, zip: &[u16]) {
+        for one in self.kept.lock().unwrap().iter_mut().filter(|k| matches!(&k.key, Key::Zip(at) if at == zip)) {
+            (one.own, one.old) = (None, true);
         }
     }
 
@@ -177,13 +209,16 @@ impl Elsewhere {
 fn read(key: &Key, before: Option<&Own>, real: &Real) -> Option<Own> {
     match key {
         Key::Zip(path) => {
-            let stamp = fs::metadata(real_path(path)).ok().map(|m| (m.last_write_time(), m.file_size()));
+            let vault = is_vault_here(path);
+            let unlocked = password_of(&real_path(path)).is_some();
+            let mut loose = 0;
+            let stamp = if vault { stamp_of(&real_path(path), &mut loose).map(|s| (s.0, s.1, unlocked)) } else { fs::metadata(real_path(path)).ok().map(|m| (m.last_write_time(), m.file_size(), unlocked)) };
             if stamp.is_some() && before.is_some_and(|b| b.stamp == stamp) {
                 return None;
             }
             Some(match Pack::open(&real_path(path)) {
-                Ok(zip) => Own { stamp, ..read_zip(path, &zip) },
-                Err(trouble) => nothing(
+                Ok(zip) => Own { stamp, vault, unlocked: zip.password.is_some(), asks: zip.is_shut(), loose, ..read_zip(path, &zip) },
+                Err(trouble) => Own { stamp: stamp.filter(|_| trouble != Trouble::Wrong || !forget(&real_path(path))), vault, asks: matches!(trouble, Trouble::Locked | Trouble::Wrong), ..nothing(
                     path,
                     From::Zip,
                     match trouble {
@@ -191,20 +226,40 @@ fn read(key: &Key, before: Option<&Own>, real: &Real) -> Option<Own> {
                         Trouble::Drive(5) => "Windows does not let you look in here.",
                         Trouble::Drive(32 | 33) => "Another app is still working on this file.",
                         Trouble::Drive(_) => "This file could not be read.",
-                        Trouble::Locked => "This needs a password, and Speed Files cannot ask for one yet.",
+                        Trouble::Locked | Trouble::Wrong => "This is locked. Press Enter to type its password.",
+                        Trouble::OnlyItsApp => "This has a password, and only the app that made it can open it then.",
                         Trouble::Unknown(_) => "This is packed in a way that Speed Files does not know.",
+                        _ if vault => "This vault is damaged.",
                         _ => "This file is damaged, or it is not what its name says.",
                     },
-                ),
+                ) },
             })
         }
         Key::Folder(path) => Some(read_folder(path, real)),
     }
 }
 
+/// Changes whenever a file in this folder does, and counts what does not belong in a vault.
+fn stamp_of(path: &std::path::Path, loose: &mut usize) -> Option<(u64, u64)> {
+    let mut all = (0u64, 0u64);
+    for one in fs::read_dir(path).ok()?.flatten() {
+        let (name, about) = (one.file_name(), one.metadata().ok()?);
+        let low = name.to_string_lossy().to_lowercase();
+        *loose += !(low.ends_with(".7z") || low == "read me.txt" || low.contains("(not finished)")) as usize;
+        let mut hash = std::hash::DefaultHasher::new();
+        std::hash::Hash::hash(&(name, about.last_write_time(), about.file_size()), &mut hash);
+        all = (all.0.wrapping_add(std::hash::Hasher::finish(&hash)), all.1 + 1);
+    }
+    Some(all)
+}
+
+fn own(index: Index, at: Id, from: From) -> Own {
+    Own { index, at, from, trouble: None, odd: 0, vault: false, asks: false, unlocked: false, loose: 0, holds: HashMap::new(), stamp: None }
+}
+
 fn nothing(path: &[u16], from: From, trouble: &'static str) -> Own {
     let index = Index::new(&[&String::from_utf16_lossy(path)]);
-    Own { index, at: TOP + 1, from, trouble: Some(trouble), odd: 0, stamp: None }
+    Own { trouble: Some(trouble), ..own(index, TOP + 1, from) }
 }
 
 #[derive(Default)]
@@ -258,7 +313,8 @@ fn read_zip(path: &[u16], zip: &Pack) -> Own {
         }
     }
     index.add_up();
-    Own { index, at: TOP + 1, from: From::Zip, trouble: None, odd: zip.odd, stamp: None }
+    let holds = zip.all.iter().filter_map(|p| Some((wide(&p.path.join("\\")), zip.file_of(p)?.to_path_buf()))).collect();
+    Own { odd: zip.odd, holds, ..own(index, TOP + 1, From::Zip) }
 }
 
 /// Everything in one folder far away.
@@ -304,7 +360,7 @@ fn read_folder(path: &[u16], real: &Real) -> Own {
         index.add(TOP + 1, listing);
         index.mark(TOP + 1, READ);
         index.add_up();
-        Own { index, at: TOP + 1, from, trouble: None, odd: 0, stamp: None }
+        own(index, TOP + 1, from)
     };
     let error = match look(path, real, &mut listing) {
         Ok(()) => return put(path, &listing),
@@ -367,6 +423,39 @@ mod tests {
             assert_eq!((text(&one.index, one.at), one.index.get(one.at).size), (String::from_utf16_lossy(&file), 5));
         }
         assert!(read_folder(&join(&far, &wide("nothing")), &real).trouble.is_some());
+        fs::remove_dir_all(&place).unwrap();
+    }
+
+    #[test]
+    fn a_vault() {
+        use speed_base::lock::{Password, remember};
+        use speed_change::{Job, Old, Progress, Rules, run};
+        let place = std::env::temp_dir().join(format!("speed files vault page {}", std::process::id()));
+        fs::create_dir_all(place.join("Letters")).unwrap();
+        fs::write(place.join("Letters").join("one.txt"), "hello").unwrap();
+        let (here, password) = (wide(place.to_str().unwrap()), Password::new(&wide("four plain words")));
+        let vault = join(&here, &wide("Mine.vault"));
+        let done = run(&Job::Keep { what: vec![join(&here, &wide("Letters"))], vault: vault.clone(), at: Vec::new(), password: password.clone(), old: Old::Stay, over: false }, &Rules::of_this_pc(), &Progress::default());
+        assert!(done.troubles.is_empty(), "{:?}", done.troubles);
+        assert_eq!(Place::At(vault.clone()).as_vault(), Place::Zip(vault.clone(), Vec::new()));
+        assert_eq!(Place::At(here.clone()).as_vault(), Place::At(here.clone()));
+        let file = join(&vault, &wide(r"Letters\one.txt"));
+        assert_eq!(in_zip(&file), Some((vault.clone(), wide(r"Letters\one.txt"))));
+        assert_eq!(in_vault(&vault), Some((vault.clone(), Vec::new())));
+        assert_eq!(in_vault(&file).unwrap().1, wide(r"Letters\one.txt"));
+        assert_eq!((in_vault(&here), in_zip(&vault)), (None, None));
+        let (key, real) = (Key::Zip(vault.clone()), Real::default());
+        let shut = read(&key, None, &real).unwrap();
+        assert!(shut.vault && shut.asks && !shut.unlocked && shut.trouble.is_some() && shut.holds.is_empty());
+        assert!(read(&key, Some(&shut), &real).is_none(), "nothing changed");
+        remember(&real_path(&vault), password);
+        fs::write(real_path(&join(&vault, &wide("photo.jpg"))), "not locked").unwrap();
+        let open = read(&key, Some(&shut), &real).unwrap();
+        assert!(open.vault && !open.asks && open.unlocked && open.trouble.is_none());
+        assert_eq!((open.loose, open.odd, open.index.lookup(&file).is_some()), (1, 0, true));
+        assert_eq!(open.holds.keys().collect::<Vec<_>>(), [&wide(r"Letters\one.txt")]);
+        assert!(forget(&real_path(&vault)));
+        assert!(read(&key, Some(&open), &real).unwrap().holds.is_empty());
         fs::remove_dir_all(&place).unwrap();
     }
 }

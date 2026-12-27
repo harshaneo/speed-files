@@ -107,6 +107,16 @@ Right-click a video and choose **Cut a piece out**. Pull at the two ends under t
 
 You can also save only its sound as MP3. For a whole video or a song in another format, choose **Turn it into**, then **MP3**. All of this happens on your PC, and what you make is always a new file. Speed Files reads the videos that Windows can read.
 
+### Lock with a password, and a vault
+
+Right-click files or folders and choose **Lock with a password**. You get one locked file, and without the password nobody sees what is in it, not even the names. The ones without a lock stay, go to the recycle bin, or are deleted for good, as you choose.
+
+A **vault** is a folder that needs a password. Right-click and choose **Put in the vault**, or drag things in, and they get locked. It locks itself after 10 minutes without you, and when you close Speed Files. If you open a file from it, your app gets a copy. If you change it, it goes back into the vault when that is locked.
+
+**A forgotten password means the files are lost for good.** Nobody can open them then, not even we. Write it down and keep it somewhere safe. This is an alpha, so keep a second copy of what matters.
+
+The encryption is the one that is built into Windows (AES with 256 bits). What you lock are ordinary 7z files, so the free app 7-Zip opens them with your password too, also without Speed Files.
+
 ### Send to my phone
 
 Pick files, right-click and choose **Send to my phone**. Point the phone's camera at the square code, and the phone loads them over your Wi-Fi. It needs no app, and nothing goes through the internet. The phone gets only what you picked, and only while the window is open. It is not encrypted, so use it at home and not in a café.
@@ -167,7 +177,7 @@ Blue sky is the one in most pictures here. The others are Green field, Red eveni
 
 - **Everyday work.** Move, copy, rename, delete, and put things in a new folder. A long copy can be paused.
 - **Fast copying.** Many small files are copied side by side.
-- **Packed files.** Make zips, and open zip, 7z, rar, tar and cab like a folder.
+- **Packed files.** Make zips, and open zip, 7z, rar, tar and cab like a folder. 7z and zip files with a password open too.
 - **Folders from other apps.** If you want, they open in Speed Files too. It is off until you turn it on under **Look**.
 - **Open a terminal here,** right in the folder you see.
 - **As administrator.** For programs that need it. Windows asks you first, as always.
@@ -188,6 +198,7 @@ All files in these pictures are made up.
 - Deleting puts things in the recycle bin. Some places have none, such as shared folders. There it asks you first, with names and sizes, because deleting is then for good.
 - **Clean up** deletes old temporary files for good. Folders that programs left behind go to the recycle bin.
 - A move to another drive copies and checks first. Only then does the old file go.
+- What you lock is read back and compared before the one without a lock goes anywhere.
 
 ## What it keeps on your PC
 
@@ -207,7 +218,9 @@ It changes a setting of Windows only if you choose **Open folders from other app
 
 If you turned on the safety net, turn it off before you delete Speed Files. That takes away the hidden `Speed Files net` folders on your drives. Otherwise they stay, and files you delete keep their room.
 
-You can delete that folder at any time while the app is closed. Things you open out of a zip are put in `Speed Files opened` in your temp folder.
+You can delete that folder at any time while the app is closed. Things you open out of a zip or a vault are put in `Speed Files opened` in your temp folder. Copies from a vault go away when it is locked, unless another app still has them open.
+
+Passwords are never written down anywhere. Speed Files forgets them when it locks or closes. **Where did it go?** may still show the names of files from before you locked them.
 
 ## Keys
 
@@ -256,6 +269,7 @@ The crash file says where in the code it broke. It does not hold the names of yo
 - a rule for **When this is plugged in** with a real USB drive
 - **Send to my phone** with a real phone. We only fetched the files on the PC itself
 - videos straight from a phone, and HEVC, MKV, AVI and WMV videos. We cut and shrank only videos we made ourselves
+- very big vaults, vaults on a USB drive or in OneDrive, and changing a document from a vault in a real app such as Word. We changed it with a small program
 - HEIC and WebP photos, with Microsoft's extensions for them
 - **Clean up** where Windows asks for permission, and emptying the recycle bin with it
 - the virus check with Windows Defender, and with a real virus. With ESET NOD32 it found the harmless test file
@@ -267,7 +281,7 @@ The crash file says where in the code it broke. It does not hold the names of yo
 - the screen reader, by ear
 - the reasons for slow work when it is a USB drive, a phone, another PC or another app
 
-**It cannot do this yet:** open packed files or read documents that have a password, open 7z files made with PPMd, and find words on scanned pages.
+**It cannot do this yet:** open rar files that have a password, look for words in documents that have one, open 7z files made with PPMd, and show pictures, rename or move things inside a vault.
 
 If you try one of these, we would love to hear how it went.
 

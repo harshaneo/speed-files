@@ -945,7 +945,7 @@ type CloseKey = unsafe extern "system" fn(Handle) -> i32;
 
 /// What Windows can do with secrets.
 struct Secrets {
-    ways: [Handle; 5],
+    ways: [Handle; 7],
     hash: HashAll,
     key: MakeKey,
     lock: Turn,
@@ -965,7 +965,7 @@ fn secrets() -> Option<&'static Secrets> {
             let open: OpenWay = std::mem::transmute(library.find(b"BCryptOpenAlgorithmProvider\0")?);
             let set: SetValue = std::mem::transmute(library.find(b"BCryptSetProperty\0")?);
             let all = Secrets {
-                ways: [null_mut(); 5],
+                ways: [null_mut(); 7],
                 hash: std::mem::transmute::<*mut c_void, HashAll>(library.find(b"BCryptHash\0")?),
                 key: std::mem::transmute::<*mut c_void, MakeKey>(library.find(b"BCryptGenerateSymmetricKey\0")?),
                 lock: std::mem::transmute::<*mut c_void, Turn>(library.find(b"BCryptEncrypt\0")?),
@@ -976,15 +976,20 @@ fn secrets() -> Option<&'static Secrets> {
         };
         let mut all = all;
         let wide = |text: &str| text.encode_utf16().chain([0]).collect::<Vec<u16>>();
-        for (way, name) in all.ways.iter_mut().zip(["MD5", "SHA256", "SHA384", "SHA512", "AES"]) {
+        // The number is 8 for a hash that takes a key.
+        for (way, (name, how)) in all.ways.iter_mut().zip([("MD5", 0), ("SHA256", 0), ("SHA384", 0), ("SHA512", 0), ("AES", 0), ("AES", 0), ("SHA1", 8)]) {
             // SAFETY: there is room for the handle, and the name ends with a zero.
-            if unsafe { open(way, wide(name).as_ptr(), null(), 0) } != 0 {
+            if unsafe { open(way, wide(name).as_ptr(), null(), how) } != 0 {
                 return None;
             }
         }
-        let (what, how) = (wide("ChainingMode"), wide("ChainingModeCBC"));
-        // SAFETY: both texts end with a zero, and the length is that of the second one in bytes.
-        (unsafe { set(all.ways[4], what.as_ptr(), how.as_ptr().cast(), how.len() as u32 * 2, 0) } == 0).then_some(all)
+        let what = wide("ChainingMode");
+        let good = [(4, "ChainingModeCBC"), (5, "ChainingModeECB")].iter().all(|(way, how)| {
+            let how = wide(how);
+            // SAFETY: both texts end with a zero, and the length is that of the second one in bytes.
+            unsafe { set(all.ways[*way], what.as_ptr(), how.as_ptr().cast(), how.len() as u32 * 2, 0) == 0 }
+        });
+        good.then_some(all)
     })
     .as_ref()
 }
@@ -1020,13 +1025,22 @@ pub struct Hasher {
 
 impl Hasher {
     pub fn new(kind: u32) -> Option<Hasher> {
-        let all = secrets()?;
         let (way, long) = match kind {
             5 => (0, 16),
             256 => (1, 32),
             384 => (2, 48),
             _ => (3, 64),
         };
+        Hasher::open(way, long, &[])
+    }
+
+    /// Only who has the key gets the same number. It is SHA with 160 bits, as zips have it.
+    pub fn signed(key: &[u8]) -> Option<Hasher> {
+        Hasher::open(6, 20, key)
+    }
+
+    fn open(way: usize, long: usize, key: &[u8]) -> Option<Hasher> {
+        let all = secrets()?;
         let library = Library::open("bcrypt.dll");
         let mut own = null_mut();
         // SAFETY: these are the shapes that Windows gives for these functions. It makes the room for the work itself, and
@@ -1036,7 +1050,7 @@ impl Hasher {
             let add: AddToHash = std::mem::transmute(library.find(b"BCryptHashData\0")?);
             let end: EndHash = std::mem::transmute(library.find(b"BCryptFinishHash\0")?);
             let close: CloseHash = std::mem::transmute(library.find(b"BCryptDestroyHash\0")?);
-            (open(all.ways[way], &mut own, null_mut(), 0, null(), 0, 0) == 0).then_some(Hasher { own, long, add, end, close, _library: library })
+            (open(all.ways[way], &mut own, null_mut(), 0, if key.is_empty() { null() } else { key.as_ptr() }, key.len() as u32, 0) == 0).then_some(Hasher { own, long, add, end, close, _library: library })
         }
     }
 
@@ -1077,6 +1091,77 @@ pub fn aes(key: &[u8], start: &[u8; 16], data: &[u8], lock: bool) -> Option<Vec<
         let done = turn(own, data.as_ptr(), len, null(), start.as_mut_ptr(), 16, out.as_mut_ptr(), len, &mut wrote, 0);
         (all.close)(own);
         (done == 0 && wrote == len).then_some(out)
+    }
+}
+
+/// The same for something that comes piece by piece.
+pub struct Aes {
+    own: Handle,
+    /// What the next block starts with. None if every block stands for itself.
+    start: Option<[u8; 16]>,
+}
+// SAFETY: Windows lets any thread use a key, and this one is only used by whoever has it.
+unsafe impl Send for Aes {}
+
+impl Aes {
+    pub fn new(key: &[u8], start: &[u8; 16]) -> Option<Aes> {
+        Aes::open(4, key, Some(*start))
+    }
+
+    pub fn each(key: &[u8]) -> Option<Aes> {
+        Aes::open(5, key, None)
+    }
+
+    fn open(way: usize, key: &[u8], start: Option<[u8; 16]>) -> Option<Aes> {
+        let (all, mut own) = (secrets()?, null_mut());
+        // SAFETY: Windows makes the room for the key itself, and the length is that of the key.
+        (unsafe { (all.key)(all.ways[way], &mut own, null_mut(), 0, key.as_ptr(), key.len() as u32, 0) } == 0).then_some(Aes { own, start })
+    }
+
+    /// Turns whole blocks, where they are. The next ones go on from there.
+    pub fn turn(&mut self, data: &mut [u8], lock: bool) -> bool {
+        let Some(all) = secrets() else { return false };
+        let turn = if lock { all.lock } else { all.unlock };
+        data.len().is_multiple_of(16)
+            && data.chunks_mut(1 << 28).all(|some| {
+                let (at, long, mut wrote) = (some.as_mut_ptr(), some.len() as u32, 0);
+                let (start, room) = self.start.as_mut().map_or((null_mut(), 0), |s| (s.as_mut_ptr(), 16));
+                // SAFETY: the key is open. What goes in and what comes out may be the same place, and both are as long as
+                // it is said. Windows writes into the start what the next block goes on from.
+                unsafe { turn(self.own, at, long, null(), start, room, at, long, &mut wrote, 0) == 0 && wrote == long }
+            })
+    }
+}
+
+impl Drop for Aes {
+    fn drop(&mut self) {
+        if let Some(all) = secrets() {
+            // SAFETY: it was opened by us, and is closed once.
+            unsafe { (all.close)(self.own) };
+        }
+    }
+}
+
+type Stretch = unsafe extern "system" fn(Handle, *const u8, u32, *const u8, u32, u64, *mut u8, u32, u32) -> i32;
+type Random = unsafe extern "system" fn(Handle, *mut u8, u32, u32) -> i32;
+
+/// Makes a key out of a password, the way zips have it.
+pub fn stretch(password: &[u8], salt: &[u8], times: u64, long: usize) -> Option<Vec<u8>> {
+    let (all, library, mut out) = (secrets()?, Library::open("bcrypt.dll"), vec![0; long]);
+    // SAFETY: this is the shape that Windows gives for it, and all lengths are those of what they belong to.
+    unsafe {
+        let make: Stretch = std::mem::transmute(library.find(b"BCryptDeriveKeyPBKDF2\0")?);
+        (make(all.ways[6], password.as_ptr(), password.len() as u32, salt.as_ptr(), salt.len() as u32, times, out.as_mut_ptr(), long as u32, 0) == 0).then_some(out)
+    }
+}
+
+/// Numbers that nobody can guess. None if Windows has none, and then nothing may be locked.
+pub fn random<const N: usize>() -> Option<[u8; N]> {
+    let (library, mut out) = (Library::open("bcrypt.dll"), [0; N]);
+    // SAFETY: this is the shape that Windows gives for it. With a 2 at the end it takes its own source, and no handle.
+    unsafe {
+        let make: Random = std::mem::transmute(library.find(b"BCryptGenRandom\0")?);
+        (make(null_mut(), out.as_mut_ptr(), N as u32, 2) == 0).then_some(out)
     }
 }
 

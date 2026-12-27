@@ -12,16 +12,16 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 /// Pieces of this size are packed at the same time, each on its own thread.
-const PIECE: usize = 1 << 20;
+pub const PIECE: usize = 1 << 20;
 const BIG: u64 = 0xFFFF_FFFF;
 
 /// A name that is ours alone until the thing is whole.
-fn half_way(into: &Path, name: &[u16], taken: &[Order]) -> Path {
+pub fn half_way(into: &Path, name: &[u16], taken: &[Order]) -> Path {
     (1..).map(|n| join(into, &names::unfinished(name, n))).find(|half| !taken.iter().any(|o| o.half == *half) && fs::symlink_metadata(file(half)).is_err()).unwrap_or_default()
 }
 
 /// Gives what is whole its real name, or takes it away again if it did not become whole.
-fn name_it(half: &Path, into: &Path, name: &[u16], folder: bool, made: Result<(), Why>, done: &mut Done) -> Result<(), Why> {
+pub fn name_it(half: &Path, into: &Path, name: &[u16], folder: bool, made: Result<(), Why>, done: &mut Done) -> Result<(), Why> {
     let named = made.and_then(|()| with_free_name(into, name, folder, |to| patiently(|| win::rename(&long(half), &long(to)))));
     match named {
         Ok((to, numbered)) => {
@@ -81,12 +81,12 @@ pub fn pack(what: &[Path], into: &Path, name: &[u16], progress: &Progress, done:
 }
 
 /// A piece of a file on its way into the zip.
-struct Piece {
+pub struct Piece {
     /// Which file, and whether the piece starts and ends it.
-    of: usize,
-    first: bool,
-    last: bool,
-    data: Vec<u8>,
+    pub of: usize,
+    pub first: bool,
+    pub last: bool,
+    pub data: Vec<u8>,
 }
 
 fn write(all: &[(Path, Thing, Vec<u8>)], half: &Path, progress: &Progress) -> Result<(), Why> {
@@ -195,7 +195,7 @@ fn write(all: &[(Path, Thing, Vec<u8>)], half: &Path, progress: &Progress) -> Re
 }
 
 /// Numbers, each in so many bytes, the lowest byte first.
-fn put(out: &mut Vec<u8>, numbers: &[(u64, usize)]) {
+pub fn put(out: &mut Vec<u8>, numbers: &[(u64, usize)]) {
     numbers.iter().for_each(|(n, bytes)| out.extend(&n.to_le_bytes()[..*bytes]));
 }
 
@@ -263,10 +263,12 @@ fn listed(line: &Line, out: &mut Vec<u8>) {
 
 // ---------- Unpacking ----------
 
-fn reason(trouble: zip::Trouble) -> Why {
+pub fn reason(trouble: zip::Trouble) -> Why {
     match trouble {
         zip::Trouble::NotAZip | zip::Trouble::Damaged => Why::Damaged,
         zip::Trouble::Locked => Why::Locked,
+        zip::Trouble::Wrong => Why::WrongPassword,
+        zip::Trouble::OnlyItsApp => Why::OnlyItsApp,
         zip::Trouble::Unknown(_) => Why::OtherZip,
         zip::Trouble::Stopped => Why::Stopped,
         zip::Trouble::Drive(n) => why(n),
@@ -274,7 +276,7 @@ fn reason(trouble: zip::Trouble) -> Why {
 }
 
 /// One thing that is wanted, with everything in it.
-struct Order<'a> {
+pub struct Order<'a> {
     /// The way to it in the zip. Empty for all of it.
     pick: Vec<String>,
     things: Vec<&'a Packed>,
@@ -464,8 +466,8 @@ fn last_name(packed: &Packed) -> Path {
 }
 
 fn take_out(from: &Path, zip: &Pack, orders: &[Order], mark: Option<&[u8]>, progress: &Progress) -> Result<(), Why> {
-    if orders.iter().flat_map(|o| &o.things).any(|p| p.locked) {
-        return Err(Why::Locked);
+    if orders.iter().flat_map(|o| &o.things).any(|p| p.locked) && (!zip.can_be_opened() || zip.password.is_none()) {
+        return Err(if zip.can_be_opened() { Why::Locked } else { Why::OnlyItsApp });
     }
     let of = orders.iter().flat_map(|o| o.things.iter().map(move |p| (std::ptr::from_ref(*p).addr(), o))).collect();
     let places = Places { orders, of, mark };
@@ -497,7 +499,7 @@ fn take_out(from: &Path, zip: &Pack, orders: &[Order], mark: Option<&[u8]>, prog
     let one = |file: &File, p: &Packed| -> Result<(), Why> {
         progress.begin(&last_name(p));
         let mut new = places.start(p)?;
-        Zip::unpack_from(file, p, &mut new.out, &mut |bytes| {
+        Zip::unpack_from(file, p, zip.password.as_deref(), &mut new.out, &mut |bytes| {
             progress.done.fetch_add(bytes, Relaxed);
             progress.goes_on()
         })

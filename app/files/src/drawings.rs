@@ -92,6 +92,7 @@ pub mod sign {
     pub const UNZIP: Drawing = &[(0xCC8C3E, "M2 12h20v11H2z"), (GREEN, "M9.5 10V7H6l6-7 6 7h-3.5v3z")];
     pub const BACK: Drawing = &[(STEEL, "M3 11h18l-2 12H5z"), (GREEN, "M9.500 17V8H6l6-7 6 7h-3.500v9z")];
     pub const ADDRESS: Drawing = &[(BLUE, "M2 4h20v4H2zM2 10.5h20v4H2zM2 17h12v4H2z")];
+    pub const LOCK: Drawing = &[(SLATE, "M6 11V7.5a6 6 0 0 1 12 0V11h-3.5V7.5a2.5 2.5 0 0 0-5 0V11z"), (DEEP, "M3 10h18v13H3z"), (YELLOW, "M10.5 14h3v5h-3z")];
     pub const DELETE: Drawing = &[(RED, "M4 8h16l-2 15H6z"), (0xA31510, "M2 3h7V1h6v2h7v4H2z")];
     pub const FIND: Drawing = &[(BLUE, "M1 9.5a8.5 8.5 0 1 1 17 0a8.5 8.5 0 1 1-17 0zM5 9.5a4.5 4.5 0 1 1 9 0a4.5 4.5 0 1 1-9 0z"), (AMBER, "M13.5 16.5l3-3 7 7-3 3z")];
     pub const PICK: Drawing = &[(GREEN, "M1 13l4-4 5 5L20 4l4 4-14 14z")];

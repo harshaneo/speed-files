@@ -85,7 +85,7 @@ pub fn row_name(page: &Page, index: &Index, n: usize) -> Vec<u16> {
 pub fn icon_of_id(index: &Index, id: Id) -> Icon {
     let e = index.get(id);
     if e.is(FOLDER) {
-        return kinds::folder(None, e.is(LINK), e.is(CLOSED), !e.is(READ) || index.inside(id).len() > 0);
+        return kinds::folder(None, e.is(LINK), e.is(CLOSED) || page::is_vault_name(index.name(id)), !e.is(READ) || index.inside(id).len() > 0);
     }
     kinds::file(kinds::kind(std::str::from_utf8(index.name(id)).unwrap_or("")))
 }
@@ -116,6 +116,7 @@ pub fn icon_of_place(pane: &Pane, index: &Index) -> Icon {
         Place::Grown(_) => kinds::BIGGEST,
         Place::Label(n) => kinds::label(*n).icon,
         Place::Compare(..) => kinds::COMPARE,
+        Place::Zip(at, inside) if inside.is_empty() && speed_base::lock::is_vault(std::ffi::OsStr::new(&plain(name_of(at)))) => kinds::folder(None, false, true, true),
         Place::Zip(_, inside) if inside.is_empty() => kinds::file(Kind::Zip),
         Place::Zip(..) => kinds::folder(None, false, false, true),
         place => pane.page.spots.iter().find(|s| s.search.is_none() && s.place == *place).map_or_else(|| kinds::folder(None, false, false, pane.page.own.is_some() || matches!(place, Place::At(at) if index.lookup(at).is_some_and(|id| index.inside(id).len() > 0))), |s| s.icon),
@@ -338,6 +339,7 @@ impl Files {
             return card;
         }
         card.facts.push(("Kind", match &pane.place {
+            Place::Zip(_, inside) if inside.is_empty() && page.own.as_ref().is_some_and(|o| o.vault) => "Vault".into(),
             Place::Zip(zip, inside) if inside.is_empty() => kinds::called(&plain(name_of(zip))),
             _ => "Folder".into(),
         }));
@@ -396,10 +398,15 @@ impl Files {
                 ];
             }
             let two = self.tabs[self.tab].panes.len() == 2;
+            let shut = page.own.as_ref().filter(|o| matches!(pane.place, Place::Zip(..)) && (o.asks || o.unlocked));
             return vec![
                 find,
-                only(pane.place != Place::JustUsed, job(sign::USED, "See what you just used", Act::JustUsed)),
-                if matches!(pane.place, Place::Zip(..)) { job(sign::UNZIP, "Unpack all of it", here(Do::Unpack)) } else { only(pane.place != Place::Biggest(Vec::new()), job(sign::BIG, "See the biggest files", here(Do::Biggest))) },
+                match shut {
+                    Some(own) if own.asks => job(sign::LOCK, "Type the password", here(Do::Unlock)),
+                    Some(_) => job(sign::LOCK, "Lock it now", here(Do::LockUp)),
+                    None => only(pane.place != Place::JustUsed, job(sign::USED, "See what you just used", Act::JustUsed)),
+                },
+                if matches!(pane.place, Place::Zip(..)) { job(sign::UNZIP, if page.own.as_ref().is_some_and(|o| o.vault) { "Take all of it out" } else { "Unpack all of it" }, here(Do::Unpack)) } else { only(pane.place != Place::Biggest(Vec::new()), job(sign::BIG, "See the biggest files", here(Do::Biggest))) },
                 job(sign::ADDRESS, "Go to an address", Act::Address(i)),
                 job(sign::TAB, "Open another tab", Act::NewTab),
                 job(sign::SIDE, if two { "See one place only" } else { "See two places at once" }, Act::Sides),
@@ -438,7 +445,7 @@ impl Files {
                 Some(_) if page.spread => job(sign::FOLDER, "Show its folder", to(Do::Show)),
                 Some(_) => job(sign::ADDRESS, "Copy its address", to(Do::CopyPath)),
             },
-            only(may, job(sign::DELETE, &format!("Delete {it}"), to(Do::Delete))),
+            only(may || page.own.as_ref().is_some_and(|o| o.vault), job(sign::DELETE, &format!("Delete {it}"), to(Do::Delete))),
         ]
     }
 }

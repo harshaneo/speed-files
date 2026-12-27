@@ -1461,3 +1461,184 @@ fn only_what_is_new_is_brought() {
     assert_eq!(room.all(), before);
     assert_eq!(whys(&go(&Job::Bring { from: room.at("nowhere"), into: room.at("pc") }, false)), [Why::NotHere]);
 }
+
+/// The free app that others will open our locked files with. Without it on this PC, that part is not tested.
+fn seven_zip(room: &Room, how: &[&str]) -> Option<(bool, String)> {
+    let app = PathBuf::from(r"C:\Program Files\7-Zip\7z.exe");
+    let out = Command::new(app).current_dir(&room.0).args(how).output().ok()?;
+    Some((out.status.success(), String::from_utf8_lossy(&out.stdout).into_owned()))
+}
+
+fn stuff(room: &Room) -> BTreeMap<String, String> {
+    room.put("from/Plan für Zoë.txt", "a plan");
+    room.put("from/empty.txt", "");
+    room.folder("from/nothing here");
+    room.put("from/deep/down/long.txt", &"speed is a feature. ".repeat(200_000));
+    // Nothing gets smaller here, as in a film, and it is longer than a piece.
+    let mut n = 7u64;
+    let noise: Vec<u8> = (0..3_000_001).map(|_| { n = n.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1); (n >> 40) as u8 }).collect();
+    fs::write(room.file("from/film.mp4"), noise).unwrap();
+    (0..40).for_each(|i| room.put(&format!("from/many/{i}.txt"), &format!("number {i}")));
+    room.all().into_iter().filter(|(name, _)| name.starts_with("from\\")).map(|(name, what)| (name[5..].to_string(), what)).collect()
+}
+
+fn under(room: &Room, top: &str) -> BTreeMap<String, String> {
+    let top = format!("{top}\\");
+    room.all().into_iter().filter_map(|(name, what)| Some((name.strip_prefix(&top)?.to_string(), what))).collect()
+}
+
+#[test]
+fn locked_with_a_password() {
+    use speed_base::lock::{self, Password};
+    use speed_base::packs::Pack;
+    use speed_base::zip::Trouble;
+    let room = Room::new("lock");
+    let right = stuff(&room);
+    let word = Password::new(&wide("Straße 7 ü"));
+    let job = |old: Old, name: &str| Job::Lock { what: vec![room.at("from")], into: room.at(""), name: wide(name), password: word.clone(), old };
+    let begun = std::time::Instant::now();
+    let done = well(&job(Old::Stay, "safe.7z"), false);
+    println!("locked and read back in {:?}", begun.elapsed());
+    assert_eq!((done.steps.len(), under(&room, "from")), (1, right.clone()));
+    // Nobody sees a name in it, and nobody opens it without the right password.
+    let bytes = fs::read(room.file("safe.7z")).unwrap();
+    for name in ["film", "Plan"] {
+        let name: Vec<u8> = wide(name).iter().flat_map(|c| c.to_le_bytes()).collect();
+        assert!(!bytes.windows(name.len()).any(|w| w == name));
+    }
+    let at = room.file("safe.7z");
+    assert_eq!(Pack::open(&at).err(), Some(Trouble::Locked));
+    assert_eq!(Pack::check(&at, &Password::new(&wide("Strasse 7"))), Err(Trouble::Wrong));
+    assert_eq!(Pack::check(&at, &word), Ok(()));
+    room.folder("out");
+    let open = Job::Unpack { zip: room.at("safe.7z"), what: Vec::new(), into: room.at("out") };
+    assert_eq!(whys(&go(&open, false)), [Why::Locked]);
+    lock::remember(&at, word.clone());
+    well(&open, false);
+    assert_eq!(under(&room, r"out\from"), right);
+    assert!(lock::forget(&at) && !lock::forget(&at));
+    assert_eq!(whys(&go(&open, false)), [Why::Locked]);
+    // 7-Zip opens it too, and we open what it locks, in each of its ways.
+    if let Some((good, said)) = seven_zip(&room, &["x", "-pStraße 7 ü", "-osevened", "safe.7z"]) {
+        assert!(good, "{said}");
+        assert_eq!(under(&room, r"sevened\from"), right);
+        for (n, how) in [&["-t7z", "-mhe=on"][..], &["-t7z"], &["-t7z", "-ms=off", "-mx=0"], &["-tzip", "-mem=AES256"], &["-tzip", "-mem=AES128", "-mx=0"], &["-tzip", "-mem=ZipCrypto"]].iter().enumerate() {
+            let name = format!("theirs {n}.{}", &how[0][2..]);
+            // 7-Zip only takes plain letters for a zip.
+            let word = if n < 3 { word.clone() } else { Password::new(&wide("open 7")) };
+            assert!(seven_zip(&room, &[&["a", if n < 3 { "-pStraße 7 ü" } else { "-popen 7" }][..], how, &[&name, "from"]].concat()).unwrap().0);
+            let at = room.file(&name);
+            assert_eq!((Pack::check(&at, &Password::new(&wide("no"))), Pack::check(&at, &word)), (Err(Trouble::Wrong), Ok(())), "{how:?}");
+            let out = format!("out {n}");
+            room.folder(&out);
+            let open = Job::Unpack { zip: room.at(&name), what: Vec::new(), into: room.at(&out) };
+            assert_eq!(whys(&go(&open, false)), [Why::Locked], "{how:?}");
+            lock::remember(&at, word.clone());
+            well(&open, false);
+            assert_eq!(under(&room, &format!(r"{out}\from")), right, "{how:?}");
+        }
+    }
+    // Damaged anywhere: it says so, and never gives something that is not right.
+    let bad = room.file("bad.7z");
+    lock::remember(&bad, word.clone());
+    room.folder("bad");
+    for n in 0..12 {
+        let mut b = bytes.clone();
+        if n % 3 == 0 { b.truncate(bytes.len() * n / 12) } else { b[bytes.len() * n / 12] ^= 0x41 }
+        fs::write(&bad, b).unwrap();
+        let done = go(&Job::Unpack { zip: room.at("bad.7z"), what: Vec::new(), into: room.at("bad") }, false);
+        assert_eq!((done.steps.len(), done.troubles.len(), fs::read_dir(room.file("bad")).unwrap().count()), (0, 1, 0), "{n} {done:?}");
+    }
+    // One that is in use: nothing is locked, and nothing goes away.
+    let open = fs::OpenOptions::new().read(true).share_mode(0).open(room.file("from/many/7.txt")).unwrap();
+    let done = go(&job(Old::Gone, "no.7z"), false);
+    assert_eq!((whys(&done), done.steps.len(), room.file("no.7z").exists()), (vec![Why::InUse], 0, false));
+    drop(open);
+    assert_eq!(under(&room, "from"), right);
+    // Gone for good, and that cannot be undone, or nothing would be left at all.
+    let done = well(&job(Old::Gone, "safe.7z"), false);
+    assert_eq!((done.steps.len(), done.count, done.numbered), (0, 1, 1));
+    assert!(!room.file("from").exists() && Pack::check(&room.file("safe (2).7z"), &word) == Ok(()));
+    // Stopped: nothing of it stays.
+    let progress = Progress::default();
+    progress.stop.store(true, Relaxed);
+    let done = run(&Job::Lock { what: vec![room.at(r"out\from")], into: room.at(""), name: wide("stopped.7z"), password: word, old: Old::Gone }, &rules(false), &progress);
+    assert!(done.stopped && done.steps.is_empty() && under(&room, r"out\from") == right && !room.all().keys().any(|n| n.starts_with("stopped")));
+}
+
+#[test]
+fn into_a_vault_and_out_again() {
+    use speed_base::lock::{self, Password};
+    use speed_base::packs::Pack;
+    use speed_base::zip::Trouble;
+    let room = Room::new("vault");
+    let right = stuff(&room);
+    let word = Password::new(&wide("open sesame"));
+    let vault = room.at("Private.vault");
+    let keep = |what: Vec<Path>, at: &[&str], old: Old| Job::Keep { what, vault: vault.clone(), at: at.iter().map(|t| t.to_string()).collect(), password: word.clone(), old, over: false };
+    let names = |pack: &Pack| pack.all.iter().map(|p| p.path.join("/") + if p.folder { "/" } else { "" }).collect::<std::collections::BTreeSet<_>>();
+    let begun = std::time::Instant::now();
+    let done = well(&keep(vec![room.at("from")], &[], Old::Bin), false);
+    println!("put in in {:?}", begun.elapsed());
+    assert_eq!((done.vault.as_ref(), done.kept.len(), room.file("from").exists()), (Some(&vault), 1, false));
+    let at = room.file("Private.vault");
+    assert!(lock::is_vault_at(&at) && !lock::is_vault_at(&room.0));
+    // Nobody can tell what is in it.
+    assert!(room.all().iter().filter(|(n, _)| n.starts_with(r"Private.vault\")).all(|(n, _)| n.ends_with(r"\start.7z") || n.ends_with(r"\read me.txt") || lock::is_ours(std::path::Path::new(n).file_name().unwrap())));
+    assert_eq!((Pack::open(&at).err(), Pack::check(&at, &Password::new(&wide("open sesam"))), Pack::check(&at, &word)), (Some(Trouble::Locked), Err(Trouble::Wrong), Ok(())));
+    lock::remember(&at, word.clone());
+    let pack = Pack::open(&at).unwrap();
+    assert_eq!((pack.all.len(), pack.odd), (44 + 1, 0), "{:?}", names(&pack));
+    assert!(names(&pack).contains("from/nothing here/") && names(&pack).contains("from/deep/down/long.txt"));
+    // Out of it again, all or some.
+    room.folder("out");
+    well(&Job::Unpack { zip: vault.clone(), what: vec![wide("from")], into: room.at("out") }, false);
+    well(&Job::Unpack { zip: vault.clone(), what: vec![wide(r"from\many\7.txt")], into: room.at("out") }, false);
+    assert_eq!((under(&room, r"out\from"), room.text("out/7.txt")), (right.clone(), "number 7".into()));
+    // A name that is there already gets a number, also deeper in it.
+    room.put("7.txt", "another");
+    let done = well(&keep(vec![room.at("7.txt")], &["from", "many"], Old::Gone), false);
+    assert_eq!((done.numbered, done.steps.len(), room.file("7.txt").exists()), (1, 0, false));
+    let pack = Pack::open(&at).unwrap();
+    // What was changed outside takes the place of the old one, and that is all that goes.
+    room.put("7.txt", "changed");
+    let (before, holder) = (fs::read_dir(&at).unwrap().count(), pack.file_of(pack.all.iter().find(|p| p.path == ["from", "many", "7.txt"]).unwrap()).unwrap().to_path_buf());
+    let Job::Keep { what, vault: v, at: a, password, old, .. } = keep(vec![room.at("7.txt")], &["from", "many"], Old::Gone) else { unreachable!() };
+    let done = well(&Job::Keep { what, vault: v, at: a, password, old, over: true }, false);
+    assert_eq!((done.numbered, done.over, done.vault, done.steps.len(), holder.exists(), fs::read_dir(&at).unwrap().count()), (0, 1, None, 0, false, before));
+    let pack = Pack::open(&at).unwrap();
+    assert_eq!(pack.all.iter().filter(|p| p.path == ["from", "many", "7.txt"]).map(|p| p.size).collect::<Vec<_>>(), [7]);
+    let new = pack.all.iter().find(|p| p.path == ["from", "many", "7 (2).txt"]).unwrap();
+    // One broken file only loses itself.
+    let file = pack.file_of(new).unwrap().to_path_buf();
+    assert!(file.starts_with(&at));
+    fs::write(&file, "broken").unwrap();
+    let pack = Pack::open(&at).unwrap();
+    assert_eq!((pack.all.len(), pack.odd), (45, 1));
+    // The vault itself does not go into it, nor what it is in.
+    assert_eq!(whys(&go(&keep(vec![vault.clone(), room.at("")], &[], Old::Gone), false)), [Why::InsideItself; 2]);
+    // The first file is gone: any other can tell whether a password is right.
+    fs::remove_file(at.join("start.7z")).unwrap();
+    assert_eq!((Pack::check(&at, &Password::new(&wide("x"))), Pack::check(&at, &word)), (Err(Trouble::Wrong), Ok(())));
+    // One that changed or is in use stays, and what was put in with it does not stay in the vault half.
+    room.put("two/a.txt", "a");
+    room.put("two/b.txt", "b");
+    let open = fs::OpenOptions::new().read(true).share_mode(0).open(room.file("two/b.txt")).unwrap();
+    let before = fs::read_dir(&at).unwrap().count();
+    let done = go(&keep(vec![room.at("two")], &[], Old::Gone), false);
+    assert_eq!((whys(&done), fs::read_dir(&at).unwrap().count()), (vec![Why::InUse], before));
+    drop(open);
+    assert_eq!((room.text("two/a.txt"), room.text("two/b.txt")), ("a".into(), "b".into()));
+    // Undoing brings the old one back, and takes the new one out of the vault.
+    let done = well(&keep(vec![room.at("two")], &[], Old::Bin), false);
+    assert!(!room.file("two").exists());
+    let back = well(&Job::Undo { steps: done.steps }, false);
+    assert_eq!((room.text("two/a.txt"), fs::read_dir(&at).unwrap().count(), back.troubles.len()), ("a".into(), before, 0));
+    if let Some((good, said)) = seven_zip(&room, &["x", "-popen sesame", "-osevened", r"Private.vault\*.7z"]) {
+        assert!(!good && said.contains("Can't open as archive: 1"), "{said}"); // the broken one
+        let mut right = right;
+        right.insert(r"many\7.txt".into(), "changed".into());
+        assert_eq!(under(&room, r"sevened\from"), right);
+    }
+    lock::forget(&at);
+}

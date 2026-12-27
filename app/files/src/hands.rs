@@ -4,7 +4,8 @@
 use crate::cause::{Far, Through, Watching};
 use crate::compare::{Plan, Wish, names_of};
 use crate::diary::{Gone, Now};
-use crate::elsewhere::{From, in_zip, is_far, is_phone, is_zip};
+use crate::elsewhere::{From, in_vault, in_zip, is_far, is_phone, is_vault_here, is_zip, real_path};
+use crate::secret::Then;
 use crate::field::Field;
 use crate::clean::CLEAN;
 use crate::phone::SEND;
@@ -24,7 +25,7 @@ use crate::more::More;
 use crate::number::Number;
 use crate::origin::{How, Origin};
 use crate::virus::{self, Check};
-use speed_change::{Done, Folders, Had, History, Job, NameTrouble, Path, Progress, Rules, Step, Taken, Trouble, Way, Why, With, ending_at, has_bin, is_in, join, name_of, parent, run, take_out_drive, tops, trouble_with_name};
+use speed_change::{Done, Folders, Had, History, Job, NameTrouble, Old, Path, Progress, Rules, Step, Taken, Trouble, Way, Why, With, ending_at, has_bin, is_in, join, name_of, parent, run, take_out_drive, tops, trouble_with_name};
 use speed_window::{Copied, Event, Fate, Held, Load, Rect, Words, copy_files, copy_text, forget_files, has_files, has_picture, has_text, key, open_with, paste_files, paste_picture, paste_text, print_file, put_on_desktop, ask_admin, run_as_admin, start_of_text, wide};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
@@ -143,6 +144,12 @@ pub enum Do {
     PutWords,
     /// The menu of what is not needed every day.
     Rarely,
+    /// With a password: one new file, into a vault, a new vault here, and opening and closing what has one.
+    Lock,
+    Vault,
+    NewVault,
+    Unlock,
+    LockUp,
     /// Goes to the folder a thing is in.
     Show,
     /// Every press picks one more, until that is ended again.
@@ -540,7 +547,10 @@ pub fn reason(why: Why) -> String {
         Why::Drive => "it is a whole drive".into(),
         Why::Stopped => "you stopped it".into(),
         Why::Damaged => "it is damaged".into(),
-        Why::Locked => "it needs a password, and Speed Files cannot ask for one yet".into(),
+        Why::Locked => "it needs a password".into(),
+        Why::WrongPassword => "that is not its password".into(),
+        Why::OnlyItsApp => "it has a password, and only the app that made it can open it then".into(),
+        Why::NoLock => "the encryption in Windows does not work here".into(),
         Why::OtherZip => "it is packed in a way that Speed Files does not know".into(),
         Why::CannotTurn => "that cannot be done with it without making it worse. It works with most JPG and PNG photos".into(),
         Why::CannotRead => "this kind of picture cannot be read here, or it is broken".into(),
@@ -638,7 +648,10 @@ fn doing(job: &Job) -> String {
         Job::NewFile { .. } => "Making a file".into(),
         Job::Replace { .. } => "Replacing the old one".into(),
         Job::Pack { what, .. } => format!("Packing {}", called(what)),
-        Job::Unpack { zip, .. } => format!("Unpacking {}", place_name(zip)),
+        Job::Unpack { zip, .. } => format!("{} {}", if is_vault_here(zip) { "Taking things out of" } else { "Unpacking" }, place_name(zip)),
+        Job::Lock { what, .. } => format!("Locking {}", called(what)),
+        Job::Keep { what, vault, .. } if what.is_empty() => format!("Making {}", place_name(vault)),
+        Job::Keep { what, vault, .. } => format!("Locking {} in {}", called(what), place_name(vault)),
         Job::Fetch { what, into } => format!("Copying {} from the phone to {}", say::many(what.len(), "thing"), place_name(into)),
         Job::Send { what, .. } => format!("Copying {} to the phone", called(what)),
         Job::Move { what, into } => format!("Moving {} to {}", called(what), place_name(into)),
@@ -702,6 +715,21 @@ fn is_twin(job: &Job) -> bool {
     matches!(job, Job::Copy { what, into } if what.iter().all(|p| parent(p).is_some_and(|up| up == *into)))
 }
 
+/// Where the ones without a lock are now that they are locked too.
+fn old_ones(old: Old, many: usize, done: &Done) -> &'static str {
+    if done.troubles.iter().any(|t| t.why == Why::OldOneStays) {
+        return ""; // that is said at the end
+    }
+    match (old, many == 1) {
+        (Old::Stay, true) => " The one without a lock is still where it was.",
+        (Old::Stay, _) => " The ones without a lock are still where they were.",
+        (Old::Bin, true) => " The one without a lock is in the recycle bin.",
+        (Old::Bin, _) => " The ones without a lock are in the recycle bin.",
+        (Old::Gone, true) => " The one without a lock is deleted.",
+        (Old::Gone, _) => " The ones without a lock are deleted.",
+    }
+}
+
 /// What came of it, in words. Empty if the page itself shows it well enough.
 fn outcome(job: &Job, done: &Done) -> String {
     let news: Vec<&Path> = done.steps.iter().map(|s| match s { Step::Moved { to, .. } | Step::Copied { to } => to, Step::Binned { from, .. } => from, Step::Made { at } | Step::Removed { at } | Step::ReadOnly { at, .. } | Step::Hidden { at, .. } | Step::Turned { at, .. } => at }).collect();
@@ -735,6 +763,21 @@ fn outcome(job: &Job, done: &Done) -> String {
             });
         }
         Job::Pack { .. } if n > 0 => words.push(format!("{names} is ready.")),
+        Job::Lock { what, name, old, .. } if done.troubles.iter().all(|t| t.why == Why::OldOneStays) && !done.stopped => {
+            let made = done.steps.iter().find_map(|s| if let Step::Copied { to } = s { Some(text(name_of(to))) } else { None }).unwrap_or_else(|| text(name));
+            words.push(format!("{made} is ready, and locked.{}", old_ones(*old, what.len(), done)));
+        }
+        Job::Keep { what, .. } if what.is_empty() => words.extend(done.vault.as_ref().map(|v| format!("{} is ready. Drop things in, and they get locked.", place_name(v)))),
+        Job::Keep { vault, over: true, .. } if !done.kept.is_empty() => words.push(format!(
+            "What you changed in {} is in {} now.{}",
+            called(&done.kept),
+            place_name(vault),
+            if done.over > 0 { " The old one is in the recycle bin, still locked." } else { "" }
+        )),
+        Job::Keep { vault, old, .. } if !done.kept.is_empty() => {
+            let k = done.kept.len();
+            words.push(format!("{} {} now in {}.{}", called(&done.kept), if k == 1 { "is" } else { "are" }, place_name(done.vault.as_ref().unwrap_or(vault)), old_ones(*old, k, done)));
+        }
         Job::Unpack { into, .. } | Job::Fetch { into, .. } if n > 0 => words.push(format!("{names} {are} now in {}.", place_name(into))),
         Job::Send { .. } if done.count > 0 => words.push(format!("{} copied to the phone. What is here stays here.", say::many(done.count, "thing"))),
         Job::Rename { what, .. } if n > 0 => words.push(format!("{} is now called {names}.", text(name_of(what)))),
@@ -808,6 +851,7 @@ fn outcome(job: &Job, done: &Done) -> String {
     if done.stopped {
         words.push(match job {
             Job::Pack { .. } => "Stopped. No zip was made.".into(),
+            Job::Lock { .. } => "Stopped. No locked file was made.".into(),
             Job::Unpack { .. } | Job::Fetch { .. } | Job::Send { .. } => "Stopped. The rest was left out.".into(),
             _ if n == 0 && done.count == 0 && done.replaced.is_empty() => "Stopped. Everything is where it was.".into(),
             _ => "Stopped. The rest is where it was.".into(),
@@ -824,6 +868,8 @@ fn outcome(job: &Job, done: &Done) -> String {
             Job::RenameMany { .. } => not_done(&done.troubles, "renamed"),
             Job::Replace { .. } => not_done(&done.troubles, "replaced"),
             Job::Pack { .. } => format!("No zip was made: {}.", reason(done.troubles[0].why)),
+            Job::Lock { .. } if done.troubles[0].why != Why::OldOneStays => format!("No locked file was made, because of {}: {}.", text(name_of(&done.troubles[0].path)), reason(done.troubles[0].why)),
+            Job::Keep { .. } if done.troubles.iter().all(|t| t.why != Why::OldOneStays) => not_done(&done.troubles, "put in the vault"),
             Job::Unpack { .. } => not_done(&done.troubles, "unpacked"),
             Job::Fetch { .. } | Job::Send { .. } => not_done(&done.troubles, "copied"),
             Job::DeleteForGood { .. } => not_done(&done.troubles, "deleted"),
@@ -933,6 +979,12 @@ impl Pane {
         }
     }
 
+    /// The same, or a place in a vault that is open.
+    pub fn target(&self) -> Option<Path> {
+        let open = self.page.own.as_ref().is_some_and(|o| o.vault && o.trouble.is_none());
+        self.folder().or_else(|| self.address().filter(|_| open))
+    }
+
     /// The same, but only where new things can be made.
     pub fn made_in(&self) -> Option<Path> {
         self.folder().filter(|f| !is_phone(f))
@@ -951,7 +1003,7 @@ impl Pane {
 }
 
 impl Files {
-    fn pane(&self) -> &Pane {
+    pub fn pane(&self) -> &Pane {
         &self.tabs[self.tab].panes[self.at()]
     }
 
@@ -1007,9 +1059,10 @@ impl Files {
         self.do_to(act, what);
     }
 
-    /// The folder on the other side, when both are on the screen.
-    fn other_folder(&self) -> Option<Path> {
-        self.other_folder_of(self.at())
+    /// The folder on the other side, when both are on the screen. It may be an open vault.
+    fn other_target_of(&self, pane: usize) -> Option<Path> {
+        let tab = &self.tabs[self.tab];
+        (tab.panes.len() == 2).then(|| tab.panes[1 - pane].target()).flatten()
     }
 
     fn other_folder_of(&self, pane: usize) -> Option<Path> {
@@ -1268,8 +1321,15 @@ impl Files {
             if pane.made_in().is_some() {
                 add("New folder", "Ctrl Shift N", Do::NewFolder);
                 add("New file", "", Do::NewFile);
+                if from.is_none() {
+                    add("New vault", "", Do::NewVault);
+                }
             }
-            if pane.folder().is_some() && (self.hands.carry.is_some() || has_files()) {
+            let shut = pane.page.own.as_ref().filter(|_| matches!(pane.place, Place::Zip(..)));
+            if shut.is_some_and(|o| o.asks) {
+                add("Type the password", "", Do::Unlock);
+            }
+            if pane.target().is_some() && (self.hands.carry.is_some() || has_files()) {
                 add("Put it here", "Ctrl V", Do::Put);
             } else if pane.made_in().is_some() && has_picture() {
                 add("Put the copied picture here", "Ctrl V", Do::PutPicture);
@@ -1277,7 +1337,10 @@ impl Files {
                 add("Make a file of the copied text", "", Do::PutWords);
             }
             if matches!(pane.place, Place::Zip(..)) {
-                add("Unpack all of it", "", Do::Unpack);
+                add(if shut.is_some_and(|o| o.vault) { "Take all of it out" } else { "Unpack all of it" }, "", Do::Unpack);
+                if shut.is_some_and(|o| o.unlocked) {
+                    add("Lock it now", "", Do::LockUp);
+                }
             }
             if self.hands.history.can_undo() {
                 add("Undo", "Ctrl Z", Do::Undo);
@@ -1340,6 +1403,9 @@ impl Files {
         let one = if let [one] = what { Some(one) } else { None };
         let folder = one.is_some_and(|one| self.is_folder_in(index, i, one));
         let zip = one.is_some_and(|one| !folder && is_zip(name_of(one)) && matches!(from, None | Some(From::Net)));
+        if one.is_some_and(|p| speed_base::lock::password_of(&real_path(p)).is_some()) {
+            add("Lock it now", "", Do::LockUp);
+        }
         if one.is_some() && on_row {
             add(if zip { "Look in" } else { "Open" }, "Enter", Do::Open);
             if folder {
@@ -1373,18 +1439,27 @@ impl Files {
         if one.is_some_and(|p| !folder && ours && is_program(name_of(p))) {
             add("Run as administrator", "", Do::Admin);
         }
-        let to = self.other_folder_of(i).map(|f| format!(" to {}", place_name(&f))).unwrap_or_default();
+        let to = self.other_target_of(i).map(|f| format!(" to {}", place_name(&f))).unwrap_or_default();
         if may {
             add(&format!("Move{to}"), "Ctrl X", Do::Move);
         }
         if what.iter().all(|p| parent(p).is_some()) {
             add(&format!("Copy{to}"), "Ctrl C", Do::Copy);
         }
+        if pane.page.own.as_ref().is_some_and(|o| o.vault) {
+            add("Delete", "Del", Do::Delete);
+        }
         if may {
             add("Rename", "F2", Do::Rename);
             add("Delete", "Del", Do::Delete);
             if !zip {
                 add("Make a zip", "", Do::Pack);
+            }
+            if self.can_lock(what, &rules) {
+                add("Lock with a password", "", Do::Lock);
+                if from.is_none() {
+                    add("Put in the vault", "", Do::Vault);
+                }
             }
             add(SEND, "", Do::ToPhone);
             if pane.made_in().is_some() {
@@ -1901,7 +1976,7 @@ impl Files {
                 }
             }
             Do::Move | Do::Copy if what.is_empty() => {}
-            Do::Move | Do::Copy => match self.other_folder() {
+            Do::Move | Do::Copy => match self.other_target_of(self.at()) {
                 Some(into) => self.bring(what, into, act == Do::Copy),
                 None => {
                     self.me().let_go();
@@ -1910,6 +1985,7 @@ impl Files {
                     self.hands.carry = Some(Carry { what, copy });
                 }
             },
+            Do::Delete if !what.is_empty() && self.pane().page.own.as_ref().is_some_and(|o| o.vault) => self.delete_in_vault(&what),
             Do::Rename | Do::Delete if !what.is_empty() && self.only_copies() => {
                 self.tell(if self.pane().page.from() == Some(From::Zip) { "What is packed in there stays as it is. Copy it out first, then change it." } else { "Speed Files only looks and copies on a phone. It changes nothing there." });
             }
@@ -2244,14 +2320,35 @@ impl Files {
             }
             Do::Pack => {
                 let Some(into) = what.first().and_then(|p| parent(p)).map(<[u16]>::to_vec) else { return };
-                // One thing gives the zip its name, several get the name of their folder.
-                let name = match &what[..] {
-                    [one] => name_of(one)[..ending_at(name_of(one), self.is_folder(one))].to_vec(),
-                    _ if parent(&into).is_none() => wide("Packed"),
-                    _ => name_of(&into).to_vec(),
-                };
+                let name = self.packed_name(&what, &into);
                 self.me().let_go();
                 self.order(Job::Pack { what, into, name: [name, wide(".zip")].concat() });
+            }
+            Do::Lock => {
+                let Some(into) = what.first().and_then(|p| parent(p)).map(<[u16]>::to_vec) else { return };
+                let name = self.packed_name(&what, &into);
+                self.ask_lock(what, into, [name, wide(".7z")].concat());
+            }
+            Do::Vault => self.ask_vault(what),
+            Do::NewVault => {
+                if let Some(into) = self.pane().made_in() {
+                    self.new_vault_in(Vec::new(), into);
+                }
+            }
+            Do::Unlock => {
+                if let Place::Zip(at, _) = &self.pane().place {
+                    self.ask_password(at.clone(), Then::Nothing);
+                }
+            }
+            Do::LockUp => {
+                let at = match (&self.pane().place, what.into_iter().next()) {
+                    (Place::Zip(at, _), _) => Some(at.clone()),
+                    (_, one) => one,
+                };
+                if let Some(at) = at {
+                    self.lock_up(Some(&at));
+                    self.tell(format!("{} is locked.", place_name(&at)));
+                }
             }
             Do::Gather => {
                 if let Some(into) = self.pane().made_in().filter(|_| !what.is_empty()) {
@@ -2279,7 +2376,7 @@ impl Files {
                 if let Some(zip) = zip
                     && let Some(into) = parent(&zip).map(<[u16]>::to_vec)
                 {
-                    self.order(Job::Unpack { zip, what: Vec::new(), into });
+                    self.unpack(Job::Unpack { zip, what: Vec::new(), into });
                 }
             }
             Do::Show => {
@@ -2533,6 +2630,24 @@ impl Files {
         self.window.redraw();
     }
 
+    /// One thing gives the zip its name, several get the name of their folder.
+    fn packed_name(&self, what: &[Path], into: &[u16]) -> Path {
+        match what {
+            [one] => name_of(one)[..ending_at(name_of(one), self.is_folder(one))].to_vec(),
+            _ if parent(into).is_none() => wide("Packed"),
+            _ => name_of(into).to_vec(),
+        }
+    }
+
+    /// If it is known already that a password is needed, that is asked first.
+    fn unpack(&mut self, job: Job) {
+        let asks = self.pane().page.own.as_ref().is_some_and(|o| o.asks);
+        match (&job, &self.pane().place) {
+            (Job::Unpack { zip, .. }, Place::Zip(at, _)) if asks && zip == at => self.ask_password(zip.clone(), Then::Do(job)),
+            _ => self.order(job),
+        }
+    }
+
     /// From here things only come as copies: out of a zip, or from a phone.
     fn only_copies(&self) -> bool {
         matches!(self.pane().page.from(), Some(From::Zip | From::Phone))
@@ -2590,6 +2705,10 @@ impl Files {
 
     /// Puts things into a folder, whichever of the two comes from a zip, a phone or another PC.
     fn bring(&mut self, what: Vec<Path>, into: Path, copy: bool) {
+        // Whatever goes into a vault gets locked. In its folder it would lie open.
+        if let Some((vault, inside)) = in_vault(&into) {
+            return self.put_in_vault(what, vault, inside, copy);
+        }
         let phone = what.iter().any(|p| is_phone(p));
         let zip = what.first().filter(|_| !phone).and_then(|p| in_zip(p)).map(|z| z.0);
         if is_phone(&into) {
@@ -2605,7 +2724,7 @@ impl Files {
             self.order(Job::Fetch { what, into });
         } else if let Some(zip) = zip {
             let what = what.iter().filter(|p| is_in(p, &zip) && p.len() > zip.len()).map(|p| p[zip.len() + 1..].to_vec()).collect::<Vec<_>>();
-            self.order(Job::Unpack { zip, what, into });
+            self.unpack(Job::Unpack { zip, what, into });
         } else {
             self.order(if copy { Job::Copy { what, into } } else { Job::Move { what, into } });
         }
@@ -2629,7 +2748,7 @@ impl Files {
 
     /// Puts what is carried, or else the files on the clipboard, into the folder on the screen.
     pub fn put(&mut self) {
-        let Some(into) = self.pane().folder() else {
+        let Some(into) = self.pane().target() else {
             return self.tell("Open a folder first, then put it there.");
         };
         if let Some(Carry { what, copy }) = self.hands.carry.take() {
@@ -2704,8 +2823,17 @@ impl Files {
         let watching = Watching::start(self.goes_through(&job), move || Far { bytes: of.done.load(Relaxed), files: of.files.load(Relaxed), paused: of.pause.load(Relaxed) });
         self.hands.busy = Some(Busy { progress: progress.clone(), words: doing(&job), since: Instant::now(), wide: Cell::new(0.0), pace: RefCell::default(), watching });
         let (shelf, results, bell): (Arc<Shelf>, _, _) = (self.shelf.clone(), self.hands.results.clone(), self.window.bell());
+        let net = self.view.net.clone();
         std::thread::spawn(move || {
+            // Whoever wants the old ones gone for good means the safety net too.
+            let gone = match &job {
+                Job::Lock { what, old: Old::Gone, .. } | Job::Keep { what, old: Old::Gone, .. } if net.is_on() => crate::secret::numbers(what),
+                _ => Vec::new(),
+            };
             let done = run(&job, &Rules::of_this_pc(), &progress);
+            if !gone.is_empty() {
+                net.let_go_of(&gone);
+            }
             // The list knows before the person is told, so both change in the same moment.
             shelf.look_now(&touched(&job, &done));
             results.lock().unwrap().push((job, done));
@@ -2719,7 +2847,7 @@ impl Files {
         let mut places: Vec<&[u16]> = Vec::new();
         let mut phone = false;
         match job {
-            Job::Move { what, into } | Job::Copy { what, into } | Job::Gather { what, into, .. } | Job::Pack { what, into, .. } | Job::Shortcut { what, into } => places.extend(what.iter().chain([into]).map(|p| &p[..])),
+            Job::Move { what, into } | Job::Copy { what, into } | Job::Gather { what, into, .. } | Job::Pack { what, into, .. } | Job::Lock { what, into, .. } | Job::Keep { what, vault: into, .. } | Job::Shortcut { what, into } => places.extend(what.iter().chain([into]).map(|p| &p[..])),
             Job::Unpack { zip, into, .. } => places.extend([&zip[..], into]),
             Job::Fetch { into, .. } => (places, phone) = (vec![&into[..]], true),
             Job::Send { what, .. } => (places, phone) = (what.iter().map(|p| &p[..]).collect(), true),
@@ -2789,6 +2917,8 @@ impl Files {
             Job::Copy { .. } | Job::Fetch { .. } | Job::Send { .. } | Job::Bring { .. } => "copied",
             Job::Delete { .. } | Job::DeleteForGood { .. } => "deleted",
             Job::Pack { .. } => "packed",
+            Job::Lock { .. } => "locked",
+            Job::Keep { .. } => "put in the vault",
             Job::Unpack { .. } => "unpacked",
             Job::RenameMany { .. } => "renamed",
             Job::Turn { way, .. } => if way.is_flip() { "flipped" } else { "turned" },
@@ -2904,7 +3034,10 @@ impl Files {
                 (_, true) => format!("They are still here: {why}. Deleted for good, only the safety net can bring them back, for {} days.", crate::net::DAYS),
                 _ => format!("They are still here: {why}. Deleted for good, nothing can bring them back."),
             };
-            let counted = Counted::new(&self.shelf.index.read().unwrap(), what.iter().cloned());
+            let mut counted = Counted::new(&self.shelf.index.read().unwrap(), what.iter().cloned());
+            if let Some(names) = self.names_in_vault(&what) {
+                counted.call(|file| names.iter().find(|n| n.0 == file).map(|n| n.1.clone()));
+            }
             self.hands.ask = Some(Ask::ForGood(what, words, counted));
         }
         let arrived: Vec<Path> = done.steps.iter().filter_map(|s| match s { Step::Moved { to: at, .. } | Step::Copied { to: at } | Step::Made { at } => Some(at.clone()), Step::Binned { .. } | Step::Removed { .. } | Step::ReadOnly { .. } | Step::Hidden { .. } | Step::Turned { .. } => None }).collect();
@@ -2916,6 +3049,15 @@ impl Files {
         }
         self.glance.forget();
         self.said = outcome(job, &done);
+        if let Job::Delete { what } | Job::DeleteForGood { what } = job
+            && !self.said.is_empty()
+            && done.troubles.is_empty()
+            && let Some(names) = self.names_in_vault(what)
+        {
+            let (it, is) = if let [(_, one)] = &names[..] { (one.clone(), "is") } else { (say::many(names.len(), "thing"), "are") };
+            let bin = matches!(job, Job::Delete { .. });
+            self.said = if bin { format!("{it} {is} out of the vault and in the recycle bin, still locked.") } else { format!("{it} {is} gone for good.") };
+        }
         self.remember(job, &done, stuck);
         self.hands.taken = if is_twin(job) { Vec::new() } else { done.taken.clone() };
         // Undone can be done again, and the other way round. What did not work can be tried once more.
@@ -2925,6 +3067,7 @@ impl Files {
             _ => (!done.steps.is_empty() || !done.left.is_empty()).then_some(Do::Undo),
         };
         self.hands.history.keep(job, &done);
+        self.after_locking(job, &done);
         if matches!(job, Job::Copy { .. } | Job::Unpack { .. } | Job::Fetch { .. } | Job::Send { .. } | Job::Match { .. }) {
             self.me().let_go();
         }
@@ -3151,14 +3294,14 @@ impl Files {
             Some(Act::Check(pane, row)) => Some(Act::Row(pane, row)),
             other => other,
         };
-        let whole = |pane: usize| panes.get(pane).and_then(Pane::folder).map(|f| (f, Act::Pane(pane)));
+        let whole = |pane: usize| panes.get(pane).and_then(Pane::target).map(|f| (f, Act::Pane(pane)));
         let to = match spot {
             Some(Act::Place(pane, n)) => match panes[pane].page.spots.get(n).filter(|s| s.search.is_none()).map(|s| &s.place) {
                 Some(Place::At(at)) if !(is_far(at) && !at[2..].contains(&92)) && !drag.what.contains(at) => Some((at.clone(), Act::Place(pane, n))),
                 _ => None,
             },
             Some(Act::Row(pane, row)) => match self.path_of_row(pane, row) {
-                Some((path, true)) if !drag.what.contains(&path) && !matches!(panes[pane].page.from(), Some(From::Zip)) => Some((path, Act::Row(pane, row))),
+                Some((path, true)) if !drag.what.contains(&path) && (panes[pane].page.from() != Some(From::Zip) || panes[pane].target().is_some()) => Some((path, Act::Row(pane, row))),
                 _ => whole(pane),
             },
             Some(Act::Way(pane, step)) => match panes[pane].page.way.get(step) {
@@ -3268,6 +3411,11 @@ impl Files {
 
     pub fn may_close_now(&mut self) -> bool {
         if self.hands.busy.is_none() {
+            // What another app changed goes back into the vault first.
+            if self.mind_lent(true) {
+                self.hands.closing = true;
+                return false;
+            }
             return true;
         }
         self.hands.ask = Some(Ask::Close);
@@ -3338,7 +3486,7 @@ impl Files {
         let pane = self.pane();
         if let Some(carry) = &hands.carry {
             let words = format!("{} {}. Go to where it belongs.", if carry.copy { "Copying" } else { "Moving" }, called(&carry.what));
-            let here = pane.folder().map(|f| format!("{} to {}", if carry.copy { "Copy" } else { "Move" }, place_name(&f)));
+            let here = pane.target().map(|f| format!("{} to {}", if carry.copy { "Copy" } else { "Move" }, place_name(&f)));
             let mut buttons: Vec<(String, Act)> = here.into_iter().map(|h| (h, act(Do::Put))).collect();
             buttons.push(("Cancel".into(), act(Do::Cancel)));
             return Some(Strip { words, buttons, part: None });

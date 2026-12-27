@@ -570,6 +570,7 @@ mod tests {
 
     fn words(parts: &[Part]) -> String {
         parts.iter().map(|p| match p {
+            Part::Secret { .. } => unreachable!(),
             Part::Choice { .. } | Part::Squares { .. } => String::new(),
             Part::Head(t) | Part::Words(t) | Part::Soft(t) => t.clone(),
             Part::Fact(a, b) => format!("{a}: {b}"),

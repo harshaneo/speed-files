@@ -7,6 +7,7 @@
 pub mod find;
 pub mod index;
 pub mod kept;
+pub mod lock;
 pub mod lost;
 pub mod names;
 mod office;

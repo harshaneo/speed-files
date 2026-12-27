@@ -405,6 +405,7 @@ impl Files {
             }
         }
         self.tabs = tabs;
+        self.answer_knock();
         if std::mem::take(&mut self.stale) {
             self.keep_tabs(false);
         }

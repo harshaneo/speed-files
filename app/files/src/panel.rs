@@ -21,7 +21,9 @@ fn here(pane: &Pane) -> Option<usize> {
         return pane.page.spots.iter().position(|spot| spot.search.as_ref().is_some_and(|s| s.is_like(&asked)));
     }
     let is = |place: &Place| pane.page.spots.iter().position(|spot| spot.search.is_none() && spot.place == *place);
-    is(&pane.place).or_else(|| pane.page.way.iter().rev().filter(|w| w.1 != Place::Home).find_map(|w| is(&w.1)))
+    // A vault stands there as the folder it is.
+    let vault = if let Place::Zip(at, _) = &pane.place { is(&Place::At(at.clone())) } else { None };
+    is(&pane.place).or(vault).or_else(|| pane.page.way.iter().rev().filter(|w| w.1 != Place::Home).find_map(|w| is(&w.1)))
 }
 
 pub fn draw(s: &mut Scene, pane: &Pane, i: usize, r: Rect, folded: [bool; 2], (scroll, most): &mut (f32, f32)) {

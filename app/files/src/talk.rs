@@ -5,6 +5,7 @@
 
 use crate::cause::{Cause, Far, Through, Watching};
 use crate::diary::Now;
+use crate::field::Field;
 use crate::draw::{EDGE, PLAIN, SMALL, Scene, TALL, ease, number, scroll_bar};
 use crate::hands::{Ask, Do, text};
 use crate::know::{self, Known, State};
@@ -12,11 +13,11 @@ use crate::number::{Number, in_groups};
 use crate::origin::Origin;
 use crate::virus::Check;
 use crate::page::{Place, drive_name};
-use crate::{Act, Files, key, say, twice};
+use crate::{Act, Files, Held, edit_words, key, page, say, twice};
 use speed_base::index::{FOLDER, Index};
 use speed_base::windows::{DriveKind, own};
 use speed_change::{Path, Step, Trouble, Why, name_of, parent};
-use speed_window::{Colour, Font, Rect, Role, Thing, rect, wide};
+use speed_window::{Colour, Font, Rect, Role, Thing, paste_text, rect, wide};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -36,6 +37,8 @@ pub enum Part {
     Thing { name: String, note: String, amount: String, bar: Option<f32> },
     /// A line that can be pressed. With `on` it is a choice that is made or not.
     Choice { on: Option<bool>, one: bool, name: String, note: String, amount: String, bar: Option<f32>, act: Act },
+    /// Where a password is typed: its number, what it is called, and what stands in it, which mostly are only dots.
+    Secret { n: usize, called: &'static str, field: Field },
     /// Black and white squares, so many in a row, and the words under them. A phone reads them.
     Squares { side: usize, dark: Vec<bool>, says: String },
 }
@@ -63,6 +66,14 @@ pub trait Dialog {
     fn sheet(&self, files: &Files) -> Option<Sheet>;
     /// The line or the button with this number was pressed. True closes the dialog.
     fn press(&mut self, n: usize, files: &mut Files) -> bool;
+    /// What is typed into, with this number.
+    fn field(&mut self, _: usize) -> Option<&mut Field> {
+        None
+    }
+    /// Something in the background is done. True closes the dialog.
+    fn heard(&mut self, _: &mut Files) -> bool {
+        false
+    }
 }
 
 /// A whole dialog.
@@ -137,6 +148,13 @@ impl Counted {
         Counted { some: all, all: many, size }
     }
 
+    /// Gives them other names than their files have.
+    pub fn call(&mut self, name: impl Fn(&str) -> Option<String>) {
+        for one in &mut self.some {
+            one.0 = name(&one.0).unwrap_or(std::mem::take(&mut one.0));
+        }
+    }
+
     fn parts(&self) -> Vec<Part> {
         let size = |n: u64| if n == 0 { "empty".into() } else { say::size(n) };
         let mut parts: Vec<Part> = self.some.iter().map(|(name, n)| Part::Thing { name: name.clone(), note: String::new(), amount: size(*n), bar: None }).collect();
@@ -183,7 +201,10 @@ pub fn why_and_help(why: Why, who: &[String]) -> (String, String) {
         Why::Changed => ("It changed while it was being copied".into(), "An app was still writing it. Wait until that is done, then try again."),
         Why::OldOneStays => ("The old one is still there".into(), "The new one is safe in its new place. Close what has the old one open, then delete it."),
         Why::Damaged => ("Damaged".into(), "The file itself is broken. Get it once more from where it came from."),
-        Why::Locked => ("It needs a password".into(), "Speed Files cannot ask for one yet. The app that packed it can open it."),
+        Why::Locked => ("It needs a password".into(), "Open it here, type the password, and try again."),
+        Why::WrongPassword => ("The password is not the right one".into(), "It may have been locked with another password than the rest."),
+        Why::OnlyItsApp => ("Only its own app opens it with a password".into(), "Files like RAR use a lock that Speed Files does not have. The app that packed it can open it."),
+        Why::NoLock => ("Windows' own encryption does not work here".into(), "Speed Files locks nothing without it. Nothing was changed."),
         Why::OtherZip => ("Packed in a way Speed Files does not know".into(), "The app that packed it can open it."),
         Why::Taken => ("Something else has that name".into(), "Give one of the two another name first."),
         Why::BadName => ("Windows cannot use that name".into(), "A name cannot hold any of these: \\ / : * ? \" < > |"),
@@ -280,6 +301,47 @@ impl Files {
             }
         }
         self.window.redraw();
+    }
+
+    /// The dialog may have waited for something that is known now.
+    pub fn talk_heard(&mut self) {
+        if let Some(Talk::Own(mut own)) = self.talk.take_if(|t| matches!(t, Talk::Own(_)))
+            && !own.heard(self)
+            && self.talk.is_none()
+        {
+            self.talk = Some(Talk::Own(own));
+        }
+    }
+
+    /// The words that are typed into now, in a dialog.
+    fn talk_field(&mut self) -> Option<&mut Field> {
+        match (&mut self.talk, self.focus) {
+            (Some(Talk::Own(own)), Act::Secret(n)) if self.hands.ask.is_none() => own.field(n),
+            _ => None,
+        }
+    }
+
+    /// Letters for a dialog. True if it has a place for them.
+    pub fn talk_typed(&mut self, words: &[u16]) -> bool {
+        (self.caret_since, self.by_keys) = (Instant::now(), true);
+        let field = self.talk_field();
+        let is = field.is_some();
+        if let Some(field) = field {
+            field.put(words);
+            field.shorten();
+        }
+        self.window.redraw();
+        is
+    }
+
+    /// All of it anew, from a program that reads the screen.
+    pub fn talk_filled(&mut self, n: usize, words: &[u16]) {
+        self.focus = Act::Secret(n);
+        if let Some(field) = self.talk_field() {
+            field.mark_all();
+            field.put(words);
+            field.shorten();
+        }
     }
 
     /// Measures what the drives and we do, from now on.
@@ -591,8 +653,13 @@ impl Files {
                 }
             }
             Some(sheet) => {
-                let first = sheet.buttons[0].1;
-                let lines = || sheet.parts.iter().filter_map(|p| if let Part::Choice { act, .. } = p { Some(*act) } else { None });
+                let lines = || sheet.parts.iter().filter_map(|p| match p {
+                    Part::Choice { act, .. } => Some(*act),
+                    Part::Secret { n, .. } => Some(Act::Secret(*n)),
+                    _ => None,
+                });
+                // Whoever has to type something can start right away.
+                let first = lines().find(|act| matches!(act, Act::Secret(_))).unwrap_or(sheet.buttons[0].1);
                 let buttons: Vec<Act> = lines().chain(sheet.buttons.iter().map(|b| b.1)).collect();
                 if self.shown.as_ref().is_none_or(|s| s.which != sheet.which) {
                     let was = self.shown.take().map_or(self.focus, |s| s.was);
@@ -610,9 +677,47 @@ impl Files {
         }
     }
 
-    pub fn talk_key(&mut self, k: u16, shift: bool) {
+    pub fn talk_key(&mut self, k: u16, held: Held) {
         self.by_keys = true;
         self.window.redraw();
+        let window = self.window;
+        if let Some(field) = self.talk_field() {
+            // Nothing of a password goes to the clipboard, where other apps could read it.
+            match (k, held.ctrl) {
+                (0x56, true) => {
+                    let words = paste_text(window);
+                    field.put(page::first_line(&words));
+                    field.shorten();
+                }
+                (key::LEFT | key::RIGHT | key::HOME | key::END | key::BACKSPACE | key::DELETE, _) | (0x41, true) => {
+                    edit_words(window, field, k, held);
+                }
+                (key::ENTER, _) => return self.talk_enter(),
+                (key::UP | key::DOWN | key::TAB | key::ESCAPE, _) => return self.talk_go(k, held.shift),
+                _ => {}
+            }
+            self.caret_since = Instant::now();
+            return;
+        }
+        self.talk_go(k, held.shift);
+    }
+
+    /// Enter in a password goes to the next one, or does what the dialog is for.
+    fn talk_enter(&mut self) {
+        let Some(shown) = &mut self.shown else { return };
+        shown.follow = true;
+        let at = shown.buttons.iter().position(|b| *b == self.focus).unwrap_or(0);
+        match shown.buttons.get(at + 1) {
+            Some(&next @ Act::Secret(_)) => self.focus = next,
+            _ => {
+                if let Some(&last) = shown.buttons.last() {
+                    self.act(last, Held::default());
+                }
+            }
+        }
+    }
+
+    fn talk_go(&mut self, k: u16, shift: bool) {
         let Some(shown) = &mut self.shown else { return };
         let n = shown.buttons.len();
         let step = |back: bool| {
@@ -801,6 +906,7 @@ fn piece(s: &mut Scene, part: &Part, x: f32, y: f32, w: f32, first: bool, draw: 
             tall
         }
         Part::Choice { .. } => choice(s, part, x, y, w, draw),
+        Part::Secret { n, called, field } => secret(s, *n, called, field, x, y, w, if first { 0.0 } else { 14.0 }, draw),
         Part::Squares { side, dark, says } => squares(s, *side, dark, says, x, y, w, draw),
     }
 }
@@ -863,6 +969,33 @@ fn choice(s: &mut Scene, part: &Part, x: f32, y: f32, w: f32, draw: bool) -> f32
     tall
 }
 
+/// A place to type a password.
+#[expect(clippy::too_many_arguments)]
+fn secret(s: &mut Scene, n: usize, called: &str, field: &Field, x: f32, y: f32, w: f32, above: f32, draw: bool) -> f32 {
+    let title = s.p.words(&wide(called), SMALL, Some((w, 1)));
+    let tall = 42.0;
+    if draw {
+        let act = Act::Secret(n);
+        let here = s.keys == act;
+        s.p.write(&title, x, y + above, s.c.soft);
+        let r = rect(x, (y + above + title.h + 4.0).round(), w, tall);
+        s.p.fill(r, s.c.paper);
+        s.p.frame(r, if here { 3.0 } else { 2.0 }, if here { s.c.hand } else { s.c.soft });
+        let words = s.p.words(field.text(), PLAIN, None);
+        // A long one moves along, so the place where you type is always in view.
+        let past = (words.caret(field.caret()).0 - (r.w - 28.0)).max(0.0);
+        s.p.clip(rect(r.x + 8.0, r.y, r.w - 16.0, r.h));
+        let (pen, ground) = (std::mem::replace(&mut s.pen, s.c.paper_ink), s.c.paper);
+        s.typing(&words, field, r.x + 12.0 - past, r.y + (r.h - words.h) / 2.0, PLAIN.size, ground, here, r.x + 10.0);
+        s.pen = pen;
+        s.p.unclip();
+        s.spot(r, act);
+        // What is typed is never read aloud.
+        s.hear(r, Some(act), number((act, called)), Thing { role: Role::Field, name: called.into(), ..Thing::default() });
+    }
+    above + title.h + 4.0 + tall
+}
+
 /// How tall the squares are drawn. A phone reads them best on white, with white around them.
 fn squares(s: &mut Scene, side: usize, dark: &[bool], says: &str, x: f32, y: f32, w: f32, draw: bool) -> f32 {
     let one = (260.0 / (side + 8) as f32).floor().max(3.0);
@@ -922,7 +1055,7 @@ pub fn draw(s: &mut Scene, sheet: &Sheet, shown: &mut Shown, w: f32, h: f32) {
         let mut at = 0.0;
         for (n, part) in sheet.parts.iter().enumerate() {
             let tall = piece(s, part, 0.0, 0.0, inner, n == 0, false);
-            if matches!(part, Part::Choice { act, .. } if s.focus == Some(*act)) {
+            if matches!(part, Part::Choice { act, .. } if s.focus == Some(*act)) || matches!(part, Part::Secret { n, .. } if s.keys == Act::Secret(*n)) {
                 shown.scroll = shown.scroll.min(at).max(at + tall + 8.0 - view.h);
             }
             at += tall;

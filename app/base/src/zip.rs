@@ -1,7 +1,8 @@
 //! Looks into zip files and takes things out of them. Everything in a zip may come from a stranger, so nothing in it
 //! is trusted: names cannot lead out of the zip, numbers are checked, and what comes out is counted and compared.
 
-use crate::windows::from_local;
+use crate::lock::Password;
+use crate::windows::{Aes, Hasher, from_local, stretch};
 use std::fs::File;
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -23,6 +24,19 @@ pub struct Packed {
     pub(crate) how: u16,
     pub(crate) sum: u32,
     pub(crate) at: u64,
+    pub(crate) seal: Seal,
+}
+
+/// How a thing in a zip is locked.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Seal {
+    None,
+    /// The way of the first zips, which is weak. This byte shows whether the password is right.
+    Old(u8),
+    /// How long the key is, from 1 to 3, and whether there is a check number of what is in it as well.
+    Aes(u8, bool),
+    /// Something else that nobody uses.
+    Odd,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,6 +44,10 @@ pub enum Trouble {
     NotAZip,
     Damaged,
     Locked,
+    /// This is not the password.
+    Wrong,
+    /// It has a password, and Windows opens this kind only without one.
+    OnlyItsApp,
     /// Packed in a way we cannot read. The number says which.
     Unknown(u16),
     Stopped,
@@ -118,12 +136,12 @@ impl Zip {
     /// Writes one thing out, whole and checked, or says why not. `more` hears how many bytes were written, and answers
     /// whether to go on.
     pub fn unpack(&self, packed: &Packed, to: &mut dyn Write, more: &mut dyn FnMut(u64) -> bool) -> Result<(), Trouble> {
-        Zip::unpack_from(&self.file, packed, to, more)
+        Zip::unpack_from(&self.file, packed, None, to, more)
     }
 
     /// The same from a file that was opened on its own, so that several things can come out at once.
-    pub fn unpack_from(mut file: &File, packed: &Packed, to: &mut dyn Write, more: &mut dyn FnMut(u64) -> bool) -> Result<(), Trouble> {
-        if packed.locked {
+    pub fn unpack_from(mut file: &File, packed: &Packed, password: Option<&Password>, to: &mut dyn Write, more: &mut dyn FnMut(u64) -> bool) -> Result<(), Trouble> {
+        if packed.locked && password.is_none() {
             return Err(Trouble::Locked);
         }
         file.seek(SeekFrom::Start(packed.at))?;
@@ -132,7 +150,9 @@ impl Zip {
         let (Some(LOCAL), Some(name), Some(extra)) = (n4(&head, 0), n2(&head, 26), n2(&head, 28)) else { return Err(Trouble::Damaged) };
         file.seek(SeekFrom::Start(packed.at + 30 + name as u64 + extra as u64))?;
         let mut out = Counted { to, sum: Sum::default(), left: packed.size, more };
-        let mut from = BufReader::with_capacity(1 << 17, file.take(packed.small));
+        let form = password.map(Password::form).unwrap_or_default();
+        let mut unsealed = Unsealed::new(file, packed, &form)?;
+        let mut from = BufReader::with_capacity(1 << 17, &mut unsealed);
         match packed.how {
             0 => {
                 let mut space = vec![0; 1 << 17];
@@ -147,8 +167,144 @@ impl Zip {
             8 => inflate(from, &mut |bytes| out.write(bytes))?,
             how => return Err(Trouble::Unknown(how)),
         }
-        if out.left != 0 || out.sum.end() != packed.sum { Err(Trouble::Damaged) } else { Ok(()) }
+        let (left, sum) = (out.left, out.sum.end());
+        let whole = unsealed.end()?;
+        if left != 0 || !whole || (sum != packed.sum && !matches!(packed.seal, Seal::Aes(_, false))) { Err(Trouble::Damaged) } else { Ok(()) }
     }
+}
+
+// ---------- Locked things in a zip. They are only ever opened, never made. ----------
+
+/// Gives what is really in there. Things that are not locked go through as they are.
+struct Unsealed<'a> {
+    from: io::Take<&'a File>,
+    way: Open,
+}
+
+enum Open {
+    Plain,
+    Old([u32; 3]),
+    /// The key, the number of the next block, what is left of the last one, and the hash of all that went by.
+    Aes { aes: Aes, next: u128, held: Vec<u8>, given: usize, sum: Hasher },
+}
+
+fn old_step(keys: &mut [u32; 3], byte: u8) {
+    let crc = |c: u32, b: u8| (c >> 8) ^ LOOK[0][((c ^ b as u32) & 255) as usize];
+    keys[0] = crc(keys[0], byte);
+    keys[1] = keys[1].wrapping_add(keys[0] & 255).wrapping_mul(134_775_813).wrapping_add(1);
+    keys[2] = crc(keys[2], (keys[1] >> 24) as u8);
+}
+
+fn old_open(keys: &mut [u32; 3], byte: &mut u8) {
+    let t = (keys[2] | 2) & 0xFFFF;
+    *byte ^= (t.wrapping_mul(t ^ 1) >> 8) as u8;
+    old_step(keys, *byte);
+}
+
+impl<'a> Unsealed<'a> {
+    /// The file stands where the thing starts.
+    fn new(mut file: &'a File, packed: &Packed, password: &[u8]) -> Result<Unsealed<'a>, Trouble> {
+        let mut left = packed.small;
+        let way = match packed.seal {
+            Seal::None => Open::Plain,
+            Seal::Old(check) => {
+                left = left.checked_sub(12).ok_or(Trouble::Damaged)?;
+                let mut keys = [0x1234_5678, 0x2345_6789, 0x3456_7890];
+                password.iter().for_each(|&b| old_step(&mut keys, b));
+                let mut head = [0; 12];
+                file.read_exact(&mut head)?;
+                head.iter_mut().for_each(|b| old_open(&mut keys, b));
+                if head[11] != check {
+                    return Err(Trouble::Wrong);
+                }
+                Open::Old(keys)
+            }
+            Seal::Aes(strength, _) => {
+                let (key, salt) = (8 + 8 * strength as usize, 4 + 4 * strength as usize);
+                left = left.checked_sub(salt as u64 + 12).ok_or(Trouble::Damaged)?;
+                let mut head = vec![0; salt + 2];
+                file.read_exact(&mut head)?;
+                let keys = stretch(password, &head[..salt], 1000, key * 2 + 2).ok_or(Trouble::Unknown(99))?;
+                if keys[key * 2..] != head[salt..] {
+                    return Err(Trouble::Wrong);
+                }
+                let (Some(aes), Some(sum)) = (Aes::each(&keys[..key]), Hasher::signed(&keys[key..key * 2])) else { return Err(Trouble::Unknown(99)) };
+                Open::Aes { aes, next: 1, held: Vec::new(), given: 0, sum }
+            }
+            Seal::Odd => return Err(Trouble::Unknown(99)),
+        };
+        Ok(Unsealed { from: file.take(left), way })
+    }
+
+    /// After all of it was read: whether nobody changed anything.
+    fn end(mut self) -> Result<bool, Trouble> {
+        io::copy(&mut self, &mut io::sink())?;
+        let Open::Aes { sum, .. } = self.way else { return Ok(true) };
+        let mut said = [0; 10];
+        self.from.into_inner().read_exact(&mut said)?;
+        Ok(sum.end().is_some_and(|sum| sum[..10] == said))
+    }
+}
+
+impl Read for Unsealed<'_> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let n = self.from.read(out)?;
+        let out = &mut out[..n];
+        match &mut self.way {
+            Open::Plain => {}
+            Open::Old(keys) => out.iter_mut().for_each(|b| old_open(keys, b)),
+            Open::Aes { aes, next, held, given, sum } => {
+                if !sum.add(out) {
+                    return Err(io::Error::other("no hash"));
+                }
+                // Every block has a number, and the locked number is laid over it.
+                let mut at = 0;
+                while at < n {
+                    if *given == held.len() {
+                        *held = (0..(n - at).div_ceil(16) as u128).flat_map(|i| (*next + i).to_le_bytes()).collect();
+                        *next += held.len() as u128 / 16;
+                        *given = 0;
+                        if !aes.turn(held, true) {
+                            return Err(io::Error::other("no key"));
+                        }
+                    }
+                    let some = (n - at).min(held.len() - *given);
+                    out[at..at + some].iter_mut().zip(&held[*given..]).for_each(|(b, k)| *b ^= k);
+                    at += some;
+                    *given += some;
+                }
+            }
+        }
+        Ok(n)
+    }
+}
+
+/// Tries a password on a zip, in each way it can be written down.
+pub(crate) fn check(path: &Path, all: &[Packed], password: &Password) -> Result<(), Trouble> {
+    let mut locked: Vec<&Packed> = all.iter().filter(|p| p.locked && !p.folder).collect();
+    locked.sort_unstable_by_key(|p| p.small);
+    let Some(&first) = locked.first() else { return Ok(()) };
+    let file = File::open(path)?;
+    for n in 0..password.bytes().len() {
+        password.set_form(n);
+        // For old ones a single byte says whether it is right, so one of 256 wrong passwords would pass. The check number
+        // is better. Nobody waits for more than a few megabytes, and then a few things together have to do.
+        let good = if first.size < 1 << 26 {
+            Zip::unpack_from(&file, first, Some(password), &mut io::sink(), &mut |_| true)
+        } else {
+            locked.iter().take(6).try_for_each(|p| match Zip::unpack_from(&file, p, Some(password), &mut io::sink(), &mut |_| false) {
+                Err(Trouble::Stopped) => Ok(()),
+                other => other,
+            })
+        };
+        match good {
+            Err(Trouble::Wrong) => {}
+            Err(Trouble::Damaged) if matches!(first.seal, Seal::Old(_)) => {}
+            other => return other,
+        }
+    }
+    password.set_form(0);
+    Err(Trouble::Wrong)
 }
 
 struct Counted<'a> {
@@ -173,7 +329,7 @@ fn listed(b: &[u8], shift: u64) -> Option<(Option<Packed>, usize)> {
     if n4(b, 0)? != LISTED {
         return None;
     }
-    let (flags, how) = (n2(b, 8)?, n2(b, 10)?);
+    let (flags, mut how) = (n2(b, 8)?, n2(b, 10)?);
     let (name_len, extra_len, remark_len) = (n2(b, 28)? as usize, n2(b, 30)? as usize, n2(b, 32)? as usize);
     let raw = b.get(46..46 + name_len)?;
     let mut extra = b.get(46 + name_len..46 + name_len + extra_len)?;
@@ -181,6 +337,11 @@ fn listed(b: &[u8], shift: u64) -> Option<(Option<Packed>, usize)> {
     b.get(..len)?;
     let (sum, mut small, mut size, mut at) = (n4(b, 16)?, n4(b, 20)? as u64, n4(b, 24)? as u64, n4(b, 42)? as u64);
     let (clock, date) = (n2(b, 12)?, n2(b, 14)?);
+    let mut seal = match flags & 0x41 {
+        1 if how != 99 => Seal::Old(if flags & 8 != 0 { (clock >> 8) as u8 } else { (sum >> 24) as u8 }),
+        n if n & 1 == 0 => Seal::None,
+        _ => Seal::Odd,
+    };
     let mut time = from_local([(date >> 9) + 1980, date >> 5 & 15, date & 31, clock >> 11, clock >> 5 & 63, (clock & 31) * 2]);
     while let (Some(kind), Some(bytes)) = (n2(extra, 0), n2(extra, 2)) {
         let Some(data) = extra.get(4..4 + bytes as usize) else { break };
@@ -200,6 +361,11 @@ fn listed(b: &[u8], shift: u64) -> Option<(Option<Packed>, usize)> {
                     time = (seconds as i32 as i64 + 11_644_473_600) as u64 * 10_000_000;
                 }
             }
+            0x9901 if how == 99 && flags & 0x41 == 1 => {
+                if let (Some(version), Some(&strength @ 1..=3), Some(real)) = (n2(data, 0), data.get(4), n2(data, 5)) {
+                    (seal, how) = (Seal::Aes(strength, version == 1), real);
+                }
+            }
             _ => {}
         }
         extra = &extra[4 + bytes as usize..];
@@ -210,7 +376,7 @@ fn listed(b: &[u8], shift: u64) -> Option<(Option<Packed>, usize)> {
         Err(_) => raw.iter().map(|&b| if b < 128 { b as char } else { OLD_LETTERS[b as usize - 128] }).collect(),
     };
     let folder = text.ends_with(['/', '\\']);
-    let path = clean(&text).map(|path| Packed { path, folder, size: if folder { 0 } else { size }, small, time, locked: flags & 1 == 1, lot: 0, how, sum, at: at.saturating_add(shift) });
+    let path = clean(&text).map(|path| Packed { path, folder, size: if folder { 0 } else { size }, small, time, locked: flags & 1 == 1, lot: 0, how, sum, at: at.saturating_add(shift), seal });
     Some((path, len))
 }
 
@@ -229,6 +395,11 @@ pub(crate) fn clean(name: &str) -> Option<Vec<String>> {
         parts.push(if good.is_empty() { "_".into() } else { good.to_string() });
     }
     (!parts.is_empty()).then_some(parts)
+}
+
+/// How the first PCs wrote a letter down.
+pub(crate) fn old_letter(c: char) -> Option<u8> {
+    if c.is_ascii() { Some(c as u8) } else { OLD_LETTERS.iter().position(|&o| o == c).map(|n| n as u8 + 128) }
 }
 
 /// The letters of the first PCs, that old zips still use for names.

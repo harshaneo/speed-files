@@ -1,6 +1,6 @@
 //! The words being typed over the title.
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq)]
 pub struct Field {
     text: Vec<u16>,
     /// The caret, and the other end of what is marked. The same if nothing is.
@@ -9,8 +9,40 @@ pub struct Field {
 }
 
 const SPACE: u16 = 32;
+/// More than this is no password that anybody types.
+const LONGEST: usize = 256;
+
+/// It may hold a password.
+impl std::fmt::Debug for Field {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("Field")
+    }
+}
 
 impl Field {
+    /// For a password: it never moves in the memory while it is typed, so no piece of it stays behind anywhere.
+    pub fn secret() -> Field {
+        Field { text: Vec::with_capacity(LONGEST * 4), at: 0, from: 0 }
+    }
+
+    /// The same with a dot for each letter.
+    pub fn dots(&self) -> Field {
+        Field { text: vec![0x25CF; self.text.len()], ..*self }
+    }
+
+    /// Takes away what does not belong in a password that is too long.
+    pub fn shorten(&mut self) {
+        self.text.truncate(LONGEST);
+        (self.at, self.from) = (self.at.min(LONGEST), self.from.min(LONGEST));
+    }
+
+    pub fn wipe(&mut self) {
+        self.text.iter_mut().for_each(|c| *c = 0);
+        std::hint::black_box(&self.text);
+        self.text.clear();
+        (self.at, self.from) = (0, 0);
+    }
+
     pub fn text(&self) -> &[u16] {
         &self.text
     }

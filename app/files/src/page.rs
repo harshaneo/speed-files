@@ -60,6 +60,16 @@ pub enum Place {
     Zip(Vec<u16>, Vec<u16>),
 }
 
+impl Place {
+    /// A vault is a folder, but what lies in it means nothing to anybody. So it is always looked into like a zip.
+    pub fn as_vault(self) -> Place {
+        match self {
+            Place::At(at) if elsewhere::is_vault_here(&at) => Place::Zip(at, Vec::new()),
+            place => place,
+        }
+    }
+}
+
 /// The kinds of things people look for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Sought {
@@ -554,7 +564,7 @@ impl Maker<'_> {
         let full = |id: Id| self.index.inside(id).len() > 0;
         let mut spots = vec![Spot { name: wide("This PC"), place: Place::Home, icon: kinds::THIS_PC, search: None }];
         spots.extend(self.known.iter().map(|k| at(k.1, kinds::folder(Some(k.0), false, false, full(k.1)))));
-        spots.extend(self.pins(view).map(|id| at(id, kinds::folder(None, false, false, full(id)))));
+        spots.extend(self.pins(view).map(|id| at(id, kinds::folder(None, false, is_vault_name(self.index.name(id)), full(id)))));
         let (far, phones) = extras(view);
         let extra = |e: Extra| Spot { name: e.name, place: e.place, icon: e.icon, search: None };
         spots.extend(far.into_iter().map(extra));
@@ -820,6 +830,11 @@ fn address_page(maker: &Maker, page: &mut Page, view: &View, at: Path, ends: boo
     page.rows = exact.into_iter().chain(maker.sorted(more, Sort::Name)).map(|id| maker.row(id)).collect();
 }
 
+/// Whether something in the list is called like a vault.
+pub fn is_vault_name(name: &[u8]) -> bool {
+    name.len() > 6 && name[name.len() - 6..].eq_ignore_ascii_case(b".vault")
+}
+
 /// The page of a place outside of the list. None if the place was a file: then it is now the folder that file is in.
 fn far_page(shelf: &Shelf, index: &Index, view: &View, place: &mut Place, key: &Key, by: Sort) -> Result<Page, Path> {
     let maker = Maker { index, drives: shelf.drives(), known: shelf.known(index) };
@@ -875,11 +890,15 @@ fn far_page(shelf: &Shelf, index: &Index, view: &View, place: &mut Place, key: &
     // Only in a zip did anybody add up what is in the folders.
     page.about = folder_about(ids.len(), hidden, e.size, folders && own.from != From::Zip, false);
     if own.odd > 0 {
-        page.about += &format!(". {} left out, because their names lead out of it", say::count(own.odd));
+        page.about += &format!(". {} left out, because {}", say::count(own.odd), if own.vault { "they have another password, or are damaged" } else { "their names lead out of it" });
+    }
+    if own.loose > 0 {
+        page.about += &format!(". {} in this folder without a lock", if own.loose == 1 { "One file lies".into() } else { format!("{} files lie", say::count(own.loose)) });
     }
     if ids.is_empty() {
         page.body = Body::Empty(match own.from {
             _ if hidden > 0 => "Everything in here is hidden.",
+            From::Zip if own.vault => "Nothing in here yet. Drop things here, and they get locked.",
             From::Zip if at == own.at => "There is nothing in it.",
             From::Net if matches!(key, Key::Folder(at) if !at[2..].contains(&92)) => "This PC shares no folders.",
             _ => "Nothing in here yet.",
@@ -1435,6 +1454,8 @@ pub fn inside(page: &Page, index: &Index, row: Row) -> String {
     match () {
         _ if e.is(LINK) => "leads elsewhere".into(),
         _ if e.is(CLOSED) => "closed to you".into(),
+        // How many files it is made of is not how many things are in it.
+        _ if is_vault_name(index.name(row.id)) => "Vault".into(),
         _ if !e.is(READ) && page.own.is_some() => "Folder".into(),
         _ if !e.is(READ) && page.opening => String::new(),
         _ if !e.is(READ) => "not read yet".into(),

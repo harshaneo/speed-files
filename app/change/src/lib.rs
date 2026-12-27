@@ -20,6 +20,7 @@ mod deflate;
 mod folders;
 mod history;
 mod jpeg;
+mod locks;
 pub mod names;
 pub mod net;
 pub mod notes;
@@ -32,11 +33,13 @@ mod zips;
 pub use bring::{News, whats_new};
 pub use folders::Folders;
 pub use history::History;
+pub use locks::Old;
 pub use windows::take_out_drive;
 pub use names::{MARK, NameTrouble, ending_at, numbered, trouble_with_name};
 pub use photos::{Cut, Way};
 pub use png::Dots;
 
+use speed_base::lock::Password;
 use speed_base::windows::{Known, known_folder, leads_to};
 use std::collections::VecDeque;
 use std::ffi::OsString;
@@ -78,6 +81,11 @@ pub enum Job {
     Pack { what: Vec<Path>, into: Path, name: Vec<u16> },
     /// Out of a zip. `what` are the ways to them in it, and none means all of it.
     Unpack { zip: Path, what: Vec<Path>, into: Path },
+    /// Into a new file that only opens with the password.
+    Lock { what: Vec<Path>, into: Path, name: Vec<u16>, password: Arc<Password>, old: Old },
+    /// Into a vault, at this place in it. If there is none yet, it is made first. `over`: a file with the same name in
+    /// it goes to the recycle bin, still locked. Where there is no bin, both stay.
+    Keep { what: Vec<Path>, vault: Path, at: Vec<String>, password: Arc<Password>, old: Old, over: bool },
     /// From a phone: how Windows knows each, and its name.
     Fetch { what: Vec<(Path, Vec<u16>)>, into: Path },
     /// To a phone, or a folder in one. Phones have no recycle bin, so this cannot be undone.
@@ -231,6 +239,12 @@ pub enum Why {
     Damaged,
     /// Needs a password.
     Locked,
+    /// This is not its password.
+    WrongPassword,
+    /// It has a password, and is of a kind that only its own app opens then.
+    OnlyItsApp,
+    /// Windows' own encryption does not work here.
+    NoLock,
     /// Packed in a way we do not know.
     OtherZip,
     /// Only JPEG and PNG can be turned, flipped and cut without getting worse.
@@ -277,6 +291,12 @@ pub struct Done {
     pub left: Vec<Step>,
     /// For `Undo` and `Redo`: where something should have gone, and where it is because that name was taken.
     pub elsewhere: Vec<(Path, Path)>,
+    /// For `Keep`: what is in the vault now.
+    pub kept: Vec<Path>,
+    /// How many took the place of an old one there.
+    pub over: usize,
+    /// A vault that was made, under the name it really got.
+    pub vault: Option<Path>,
     /// What each copy was made of, and where the copy is.
     pub came: Vec<(Path, Path)>,
 }
@@ -619,6 +639,19 @@ pub fn run(job: &Job, rules: &Rules, progress: &Progress) -> Done {
             Err(Why::Stopped) => done.stopped = true,
             Err(why) => done.troubles.push(Trouble { path: join(into, name), why }),
         },
+        Job::Lock { what, into, name, password, old } => locks::lock(what, into, name, password, *old, rules, progress, &mut done),
+        Job::Keep { what, vault, at, password, old, over } => {
+            let there = fs::symlink_metadata(file(vault)).is_ok();
+            match if there { Ok(vault.clone()) } else { locks::new_vault(&parent(vault).unwrap_or_default().to_vec(), name_of(vault), password, &mut done) } {
+                Ok(vault) => {
+                    if !what.is_empty() {
+                        locks::keep(what, &vault, at, password, *old, *over, rules, progress, &mut done);
+                    }
+                    done.vault = Some(vault).filter(|_| !there);
+                }
+                Err(why) => done.troubles.push(Trouble { path: vault.clone(), why }),
+            }
+        }
         Job::Unpack { zip, what, into } => zips::unpack(zip, what, into, progress, &mut done),
         Job::Fetch { what, into } => fetch(what, into, progress, &mut done),
         Job::Send { what, into } => {

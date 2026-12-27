@@ -124,6 +124,17 @@ impl Net {
         }
     }
 
+    /// Lets go of these files at once, if nothing else leads to them any more: by drive and number.
+    pub fn let_go_of(&self, files: &[(u16, u64)]) {
+        let files: HashSet<&(u16, u64)> = files.iter().collect();
+        for one in self.0.ones.read().unwrap().iter().filter(|o| files.contains(&(o.path.first().map_or(0, |c| c | 32), o.number))) {
+            if names(&one.link) == Some(1) {
+                let_go(&one.link);
+            }
+        }
+        self.look();
+    }
+
     /// Lets go of all that is gone.
     pub fn empty(&self) {
         self.wish(Wish::Empty);

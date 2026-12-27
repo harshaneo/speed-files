@@ -180,7 +180,8 @@ impl Index {
         let from_above = self.get(folder).flags & PASSED_DOWN;
         let flags = |e: &Entry| {
             let name = name_of(e);
-            let of_a_tool = e.is(FOLDER) && (name.starts_with(b".") || name == b"node_modules");
+            // What is in a vault has names that say nothing, so nobody wants to find it.
+            let of_a_tool = e.is(FOLDER) && (name.starts_with(b".") || name == b"node_modules" || name.ends_with(crate::lock::VAULT.as_bytes()));
             e.flags | from_above | if e.is(HIDDEN) { BURIED } else { 0 } | if of_a_tool { QUIET } else { 0 }
         };
         if stayed.is_empty() {
@@ -610,12 +611,12 @@ mod tests {
     fn what_tools_made_is_quiet() {
         let (mut index, mut found) = (Index::new(&["C:"]), Listing::default());
         let push = |found: &mut Listing, name: &str, flags| found.push(&name.encode_utf16().collect::<Vec<_>>(), 1, 1, flags);
-        [(".git", FOLDER), ("node_modules", FOLDER), ("target", FOLDER), ("Photos", FOLDER), (".notes", 0)].iter().for_each(|(n, f)| push(&mut found, n, *f));
+        [(".git", FOLDER), ("node_modules", FOLDER), ("target", FOLDER), ("Photos", FOLDER), (".notes", 0), ("My.vault", FOLDER)].iter().for_each(|(n, f)| push(&mut found, n, *f));
         index.add(1, &found);
         found.clear();
         ["CACHEDIR.TAG", "made.o"].iter().for_each(|n| push(&mut found, n, 0));
         let made = index.add(4, &found).unwrap();
-        assert_eq!((2..7).filter(|&id| index.get(id).is(QUIET)).collect::<Vec<_>>(), [2, 3, 4]);
+        assert_eq!((2..8).filter(|&id| index.get(id).is(QUIET)).collect::<Vec<_>>(), [2, 3, 4, 7]);
         assert!(made.clone().all(|id| index.get(id).is(QUIET)));
     }
 
