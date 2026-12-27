@@ -6,7 +6,7 @@
 mod shape;
 mod windows;
 
-pub use windows::{Bell, Contrast, Paint, Picture, Pictures, Pointer, Want, Window, Words, contrast_wanted, extras_of, facts_of, let_in_front, run_as_admin, copy_files, copy_text, dark_wanted, fonts_from, forget_files, has_files, motion_wanted, open_window, open_with, paste_files, paste_text, run_file, when_it_breaks};
+pub use windows::{Bell, Contrast, Paint, Picture, Pictures, Pointer, Want, Window, Words, contrast_wanted, extras_of, facts_of, let_in_front, run_as_admin, copy_files, copy_text, dark_wanted, fonts_from, forget_files, has_files, has_text, motion_wanted, open_window, open_with, paste_files, paste_text, run_file, start_of_text, when_it_breaks};
 
 /// Something that Windows or another app adds to a right click.
 #[derive(Clone, Debug, PartialEq)]
@@ -276,11 +276,14 @@ pub mod key {
     pub const UP: u16 = 0x26;
     pub const RIGHT: u16 = 0x27;
     pub const DOWN: u16 = 0x28;
+    pub const INSERT: u16 = 0x2D;
     pub const DELETE: u16 = 0x2E;
     pub const CTRL: u16 = 0x11;
     /// The one with a small list on it.
     pub const MENU: u16 = 0x5D;
     pub const F2: u16 = 0x71;
+    pub const F3: u16 = 0x72;
+    pub const F4: u16 = 0x73;
     pub const F10: u16 = 0x79;
     pub const F5: u16 = 0x74;
     pub const F6: u16 = 0x75;

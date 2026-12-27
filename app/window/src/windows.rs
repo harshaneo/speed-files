@@ -1722,39 +1722,54 @@ pub fn motion_wanted() -> bool {
 const TEXT: u32 = 13;
 const FILES: u32 = 15;
 
-/// Puts data on the clipboard, in one or more forms.
-fn offer(window: Window, forms: &[(u32, &[u8])]) {
+/// Only one app at a time can have the clipboard, and mostly for a moment. So it is worth waiting for a little.
+fn open_clipboard(window: Window) -> bool {
+    (0..8).any(|n| {
+        if n > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        // SAFETY: only asks. Whoever gets it closes it again.
+        unsafe { OpenClipboard(window.0) != 0 }
+    })
+}
+
+/// Puts data on the clipboard, in one or more forms. False if not all of it got there.
+fn offer(window: Window, forms: &[(u32, &[u8])]) -> bool {
+    if !open_clipboard(window) {
+        return false;
+    }
+    let mut all = true;
     // SAFETY: the memory is as big as the data. Windows takes it over if it accepts it, otherwise we free it.
     unsafe {
-        if OpenClipboard(window.0) == 0 {
-            return;
-        }
         EmptyClipboard();
         for (kind, data) in forms {
             let memory = GlobalAlloc(2, data.len());
             let to = if memory.is_null() { null_mut() } else { GlobalLock(memory).cast::<u8>() };
+            all &= !to.is_null();
             if !to.is_null() {
                 to.copy_from_nonoverlapping(data.as_ptr(), data.len());
                 GlobalUnlock(memory);
                 if SetClipboardData(*kind, memory).is_null() {
                     GlobalFree(memory);
+                    all = false;
                 }
             }
         }
         CloseClipboard();
     }
+    all
 }
 
-/// What is on the clipboard in this form.
-fn offered(window: Window, kind: u32) -> Option<Vec<u8>> {
+/// What is on the clipboard in this form, but no more bytes than `most`.
+fn offered(window: Window, kind: u32, most: usize) -> Option<Vec<u8>> {
+    if !open_clipboard(window) {
+        return None;
+    }
     // SAFETY: the memory belongs to the clipboard, and is read while it is locked and no further than its size.
     unsafe {
-        if OpenClipboard(window.0) == 0 {
-            return None;
-        }
         let memory = GetClipboardData(kind);
         let from = if memory.is_null() { null_mut() } else { GlobalLock(memory).cast::<u8>() };
-        let data = (!from.is_null()).then(|| std::slice::from_raw_parts(from, GlobalSize(memory)).to_vec());
+        let data = (!from.is_null()).then(|| std::slice::from_raw_parts(from, GlobalSize(memory).min(most)).to_vec());
         if data.is_some() {
             GlobalUnlock(memory);
         }
@@ -1771,13 +1786,40 @@ fn letters(bytes: &[u8]) -> Vec<u16> {
     bytes.as_chunks().0.iter().map(|&c| u16::from_le_bytes(c)).collect()
 }
 
-pub fn copy_text(window: Window, text: &[u16]) {
-    offer(window, &[(TEXT, &bytes(&[text, &[0]].concat()))]);
+/// Only in test builds: a file that takes the place of the text on the clipboard, so that a test leaves the real one alone.
+const TEST_CLIPBOARD: &str = "SPEED_TEST_CLIPBOARD";
+
+/// False if it did not get there.
+pub fn copy_text(window: Window, text: &[u16]) -> bool {
+    if let Some(file) = made_up(TEST_CLIPBOARD) {
+        return std::fs::write(file, String::from_utf16_lossy(text)).is_ok();
+    }
+    offer(window, &[(TEXT, &bytes(&[text, &[0]].concat()))])
+}
+
+fn text_of(window: Window, most: usize) -> Vec<u16> {
+    if let Some(file) = made_up(TEST_CLIPBOARD) {
+        return std::fs::read_to_string(file).unwrap_or_default().encode_utf16().collect();
+    }
+    let text = offered(window, TEXT, most).map(|t| letters(&t)).unwrap_or_default();
+    text.into_iter().take_while(|&c| c != 0).collect()
 }
 
 pub fn paste_text(window: Window) -> Vec<u16> {
-    let text = offered(window, TEXT).map(|t| letters(&t)).unwrap_or_default();
-    text.into_iter().take_while(|&c| c != 0).collect()
+    text_of(window, usize::MAX)
+}
+
+/// Enough of the text on the clipboard to see whether it is an address, however long it is.
+pub fn start_of_text(window: Window) -> Vec<u16> {
+    if has_text() { text_of(window, 1 << 16) } else { Vec::new() }
+}
+
+pub fn has_text() -> bool {
+    if let Some(file) = made_up(TEST_CLIPBOARD) {
+        return std::fs::read(file).is_ok_and(|text| !text.is_empty());
+    }
+    // SAFETY: only asks.
+    unsafe { IsClipboardFormatAvailable(TEXT) != 0 }
 }
 
 /// How Windows says whether files on the clipboard are to be moved or copied.
@@ -1823,8 +1865,8 @@ pub fn copy_files(window: Window, paths: &[Vec<u16>], moving: bool) {
 
 /// The files on the clipboard, and whether they are to be moved.
 pub fn paste_files(window: Window) -> Option<(Vec<Vec<u16>>, bool)> {
-    let paths = files_in(&offered(window, FILES)?)?;
-    let moving = offered(window, move_or_copy()).and_then(|how| wish_in(&how)) == Some(Fate::Move);
+    let paths = files_in(&offered(window, FILES, usize::MAX)?)?;
+    let moving = offered(window, move_or_copy(), usize::MAX).and_then(|how| wish_in(&how)) == Some(Fate::Move);
     Some((paths, moving))
 }
 

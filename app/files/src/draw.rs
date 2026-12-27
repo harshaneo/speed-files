@@ -9,7 +9,7 @@ use crate::elsewhere::From;
 use crate::field::Field;
 use crate::hands::{Do, Flight, Hands, Menu, Strip};
 use crate::kinds::{self, Icon, Kind};
-use crate::page::{self, Place};
+use crate::page::{self, Place, Sort};
 use crate::talk::{self, Talk};
 use crate::{Act, Files, Pane, about, big, items, panel, say, tools};
 use speed_base::index::{FOLDER, Index, ONLINE};
@@ -25,6 +25,13 @@ pub const CROSS: &str = "M4.85 3.15L10 8.3L15.15 3.15L16.85 4.85L11.7 10L16.85 1
 pub const EDGE: f32 = 24.0;
 /// How tall a line of buttons is.
 pub const TALL: f32 = 44.0;
+/// Room for the arrow behind the way of sorting that is on.
+pub const ARROW: f32 = 15.0;
+
+/// Whether a press on this button turns the sorting round.
+pub fn can_turn(act: Act, on: bool) -> bool {
+    on && matches!(act, Act::Sort(_, by) if by != Sort::Best)
+}
 /// After this many milliseconds the typing mark stops blinking, so a window at rest does nothing at all.
 const CALM: u128 = 530 * 10;
 /// How long the line of something new stays, in seconds.
@@ -175,6 +182,14 @@ impl Scene<'_, '_> {
         }
     }
 
+    /// A press there means this from now on, and not what was put on it later.
+    pub fn on_top(&mut self, act: Act) {
+        if let Some(at) = self.spots.iter().rposition(|spot| spot.1 == act) {
+            let spot = self.spots.remove(at);
+            self.spots.push(spot);
+        }
+    }
+
     /// Puts something in the list of what there is to hear.
     pub fn hear(&mut self, r: Rect, act: Option<Act>, mut id: u64, thing: Thing) -> u64 {
         let place = r.within(self.room);
@@ -218,13 +233,16 @@ impl Scene<'_, '_> {
         if on || self.over == Some(act) {
             self.underline(x, top + words.baseline, words.w, if on { 3.0 } else { 2.0 });
         }
-        let wide = words.w.max(44.0);
-        let r = rect(x - (wide - words.w) / 2.0, y, wide, h);
+        let turns = can_turn(act, on);
+        // The arrow behind it belongs to it.
+        let all = words.w + if turns { ARROW } else { 0.0 };
+        let wide = all.max(44.0);
+        let r = rect(x - (wide - all) / 2.0, y, wide, h);
         if self.focus == Some(act) {
-            self.p.frame(rect(x - 7.0, y + 4.0, words.w + 14.0, h - 8.0), 3.0, self.pen);
+            self.p.frame(rect(x - 7.0, y + 4.0, all + 14.0, h - 8.0), 3.0, self.pen);
         }
         self.spot(r, act);
-        self.hear_button(r, act, plain(text), on);
+        self.hear_button(r, act, plain(text) + if turns { ", press again to turn it round" } else { "" }, on);
         words.w
     }
 

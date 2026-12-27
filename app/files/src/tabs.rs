@@ -11,7 +11,6 @@ use std::thread::JoinHandle;
 const FILE: &str = "Speed Files tabs.txt";
 /// The first line. The number goes up when the lines below it change.
 const HEAD: &str = "Speed Files tabs 1";
-const SORTS: [(Sort, &str); 4] = [(Sort::Newest, "newest"), (Sort::Name, "name"), (Sort::Biggest, "biggest"), (Sort::Kind, "kind")];
 
 /// One line for each tab, and below it one for each side:
 /// `side`, whether it is the one that was used last or a hidden one, how it was sorted, and where it was.
@@ -37,7 +36,7 @@ pub fn pack(tabs: &[Tab], now: usize, stays: impl Fn(&[u16]) -> bool) -> Vec<u16
         line(&[&wide("tab"), &wide(if n == now { "here" } else { "" })]);
         let sides = tab.panes.iter().enumerate().map(|(i, p)| (p, if i == tab.active { "here" } else { "" }));
         for (pane, which) in sides.chain(tab.spare.iter().filter(|p| may(p)).map(|p| (p, "hidden"))) {
-            let sort = SORTS.iter().find(|s| s.0 == pane.sort).map_or("newest", |s| s.1);
+            let sort = Sort::WORDS.iter().find(|s| s.0 == pane.sort).map_or("newest", |s| s.1);
             let place = match &pane.place {
                 Place::At(at) if stays(at) => at.clone(),
                 // It opens as the folder it is about.
@@ -75,7 +74,7 @@ pub fn unpack(text: &[u16]) -> Option<(Vec<Tab>, usize)> {
                 _ => Place::Home,
             };
             let mut pane = Pane::new(place);
-            pane.sort = SORTS.iter().find(|s| is(2, s.1)).map_or(Sort::Newest, |s| s.0);
+            pane.sort = Sort::WORDS.iter().find(|s| is(2, s.1)).map_or(Sort::Newest, |s| s.0);
             if is(1, "hidden") {
                 tab.spare = Some(pane);
             } else if tab.panes.len() < 2 {
@@ -166,7 +165,7 @@ mod tests {
         let mut hidden = Tab::new(Place::JustUsed);
         hidden.spare = Some(Pane::new(at(r"C:\Old")));
         let mut half = Tab::new(Place::At([&wide(r"C:\")[..], &[0x61, 0xD800]].concat())); // Windows allows half a letter
-        half.panes[0].sort = Sort::Name;
+        half.panes[0].sort = Sort::NameBack;
         vec![Tab::new(Place::Home), two, hidden, half]
     }
 

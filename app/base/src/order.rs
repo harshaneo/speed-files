@@ -33,6 +33,14 @@ fn by_plain(index: &Index, a: Id, b: Id) -> std::cmp::Ordering {
     index.plain(a).cmp(index.plain(b)).then_with(|| index.name(a).cmp(index.name(b)))
 }
 
+/// The other way round, and the same once more is as it was. Things that are equal still go by name.
+pub fn turn<T>(all: &mut [T], by: By, number: impl Fn(&T) -> u64) {
+    all.reverse();
+    if by != By::Name {
+        all.chunk_by_mut(|a, b| number(a) == number(b)).for_each(<[T]>::reverse);
+    }
+}
+
 /// What a thing is sorted by, if that is not its name.
 pub fn number(index: &Index, id: Id, by: By) -> u64 {
     match by {
@@ -209,6 +217,21 @@ mod tests {
         let index = folder(&[("b", 5, 1), ("a", 5, 9), ("c", 8, 9)]);
         assert_eq!(shown(&index, By::Newest), ["a", "c", "b"]);
         assert_eq!(shown(&index, By::Biggest), ["c", "a", "b"]);
+    }
+
+    #[test]
+    fn the_other_way_round() {
+        let index = folder(&[("b", 5, 1), ("a", 5, 9), ("c", 8, 9), ("d", 5, 3)]);
+        let turned = |by: By| {
+            let mut ids = sorted(&index, 1, by);
+            turn(&mut ids, by, |&id| number(&index, id, by));
+            let names: String = ids.iter().map(|&id| names::text(index.name(id))).collect();
+            turn(&mut ids, by, |&id| number(&index, id, by));
+            assert_eq!(ids, sorted(&index, 1, by));
+            names
+        };
+        // Those as big or as old as each other stay from A to Z.
+        assert_eq!([By::Name, By::Newest, By::Biggest].map(turned), ["dcba", "bdac", "abdc"]);
     }
 
     #[test]

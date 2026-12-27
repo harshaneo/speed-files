@@ -9,7 +9,7 @@ use crate::shape::Shape;
 use crate::twice::{self, Twice};
 use speed_base::find::{Sift, biggest_only, find_only, newest_only};
 use speed_base::index::{BURIED, CLOSED, Entry, FOLDER, GONE, HIDDEN, Id, Index, LINK, PARTIAL, QUIET, READ, TOP};
-use speed_base::order::{By, Near, numbers, sort, sort_again};
+use speed_base::order::{By, Near, number, numbers, sort, sort_again, turn};
 use speed_base::shelf::Shelf;
 use speed_base::windows::{Drive, DriveKind, Known, local, now};
 use speed_base::names;
@@ -192,6 +192,53 @@ pub enum Sort {
     Newest,
     Biggest,
     Kind,
+    /// The same four the other way round.
+    NameBack,
+    Oldest,
+    Smallest,
+    KindBack,
+}
+
+impl Sort {
+    /// All but the best first, with the word it is kept by. A new one goes to the end.
+    pub const WORDS: [(Sort, &str); 8] = [(Sort::Newest, "newest"), (Sort::Name, "name"), (Sort::Biggest, "biggest"), (Sort::Kind, "kind"), (Sort::Oldest, "oldest"), (Sort::NameBack, "name back"), (Sort::Smallest, "smallest"), (Sort::KindBack, "kind back")];
+
+    /// The other way round. The best ones have no other way.
+    pub fn turned(self) -> Sort {
+        match self {
+            Sort::Best => Sort::Best,
+            Sort::Name => Sort::NameBack,
+            Sort::Newest => Sort::Oldest,
+            Sort::Biggest => Sort::Smallest,
+            Sort::Kind => Sort::KindBack,
+            Sort::NameBack => Sort::Name,
+            Sort::Oldest => Sort::Newest,
+            Sort::Smallest => Sort::Biggest,
+            Sort::KindBack => Sort::Kind,
+        }
+    }
+
+    pub fn is_turned(self) -> bool {
+        matches!(self, Sort::NameBack | Sort::Oldest | Sort::Smallest | Sort::KindBack)
+    }
+
+    /// What it is sorted by, whichever way round.
+    pub fn base(self) -> Sort {
+        if self.is_turned() { self.turned() } else { self }
+    }
+
+    pub fn says(self) -> &'static str {
+        match self {
+            Sort::Best => "Best first",
+            Sort::Name => "A to Z",
+            Sort::NameBack => "Z to A",
+            Sort::Newest => "Newest",
+            Sort::Oldest => "Oldest",
+            Sort::Biggest => "Biggest",
+            Sort::Smallest => "Smallest",
+            Sort::Kind | Sort::KindBack => "Kind",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -489,19 +536,33 @@ impl Maker<'_> {
         (page.body, page.by) = (Body::List, Some(by));
         let mut first: Vec<Id>;
         (first, ids) = ids.into_iter().partition(|&id| self.index.get(id).is(FOLDER));
-        let was = was.filter(|was| was.by == Some(by) && by != Sort::Kind && was.own.is_none() && was.age == page.age);
-        let order = match by {
-            Sort::Best | Sort::Newest => By::Newest,
+        let was = was.filter(|was| was.by.is_some_and(|was| was.base() == by.base()) && by.base() != Sort::Kind && was.own.is_none() && was.age == page.age);
+        let order = match by.base() {
             Sort::Name | Sort::Kind => By::Name,
             Sort::Biggest => By::Biggest,
+            _ => By::Newest,
         };
-        let sorted = |ids: Vec<Id>| match was {
-            Some(was) => sort_again(self.index, ids, order, was.rows.iter().zip(&was.numbers).map(|(r, n)| (r.id, *n))),
-            None => sort(self.index, ids, order),
+        let before = || was.into_iter().flat_map(|was| was.rows.iter().zip(&was.numbers).map(|(r, n)| (r.id, *n)));
+        // What was the other way round is turned to this one first.
+        let turned: Option<Vec<(Id, u64)>> = was.filter(|was| was.by.is_some_and(Sort::is_turned)).map(|_| {
+            let mut all: Vec<_> = before().collect();
+            turn(&mut all, order, |one| one.1);
+            all
+        });
+        let sorted = |ids: Vec<Id>| {
+            let mut ids = match (&turned, was) {
+                (Some(all), _) => sort_again(self.index, ids, order, all.iter().copied()),
+                (_, Some(_)) => sort_again(self.index, ids, order, before()),
+                _ => sort(self.index, ids, order),
+            };
+            if by.is_turned() && by != Sort::KindBack {
+                turn(&mut ids, order, |&id| number(self.index, id, order));
+            }
+            ids
         };
         (first, ids) = (sorted(first), sorted(ids));
-        if by == Sort::Kind {
-            self.by_kind(&mut ids);
+        if by.base() == Sort::Kind {
+            self.by_kind(&mut ids, by.is_turned());
         }
         if !first.is_empty() {
             page.groups.push(Group { name: "Folders".into(), from: 0 });
@@ -518,14 +579,19 @@ impl Maker<'_> {
         kinds::kind(std::str::from_utf8(self.index.name(id)).unwrap_or(""))
     }
 
-    /// Those of one kind stand together, and stay in the order they were in.
-    fn by_kind(&self, ids: &mut [Id]) {
-        ids.sort_by_cached_key(|&id| (!self.index.get(id).is(FOLDER), self.kind(id)));
+    /// Those of one kind stand together, and stay in the order they were in. Folders come first either way.
+    fn by_kind(&self, ids: &mut [Id], back: bool) {
+        let folder = |id: Id| self.index.get(id).is(FOLDER);
+        if back {
+            ids.sort_by_cached_key(|&id| (!folder(id), std::cmp::Reverse(self.kind(id))));
+        } else {
+            ids.sort_by_cached_key(|&id| (!folder(id), self.kind(id)));
+        }
     }
 
     /// Cuts sorted things into groups. The names of the groups follow what it is sorted by.
     fn groups(&self, ids: &[Id], by: Sort, from: usize, groups: &mut Vec<Group>) {
-        let today = local(now());
+        let (today, by) = (local(now()), by.base());
         let index = self.index;
         let folder = |id: Id| index.get(id).is(FOLDER);
         if ids.len() < FEW {
@@ -587,17 +653,22 @@ impl Maker<'_> {
     }
 
     fn sorted(&self, ids: Vec<Id>, by: Sort) -> Vec<Id> {
-        match by {
-            Sort::Best => ids,
-            Sort::Name => sort(self.index, ids, By::Name),
-            Sort::Newest => sort(self.index, ids, By::Newest),
-            Sort::Biggest => sort(self.index, ids, By::Biggest),
+        let order = match by.base() {
+            Sort::Name => By::Name,
+            Sort::Newest => By::Newest,
+            Sort::Biggest => By::Biggest,
             Sort::Kind => {
                 let mut ids = sort(self.index, ids, By::Name);
-                self.by_kind(&mut ids);
-                ids
+                self.by_kind(&mut ids, by.is_turned());
+                return ids;
             }
+            _ => return ids,
+        };
+        let mut ids = sort(self.index, ids, order);
+        if by.is_turned() {
+            turn(&mut ids, order, |&id| number(self.index, id, order));
         }
+        ids
     }
 }
 
@@ -634,13 +705,45 @@ pub fn title(shelf: &Shelf, index: &Index, place: &mut Place) -> Vec<u16> {
     Maker { index, drives: shelf.drives(), known: shelf.known(index) }.title_of(place, id)
 }
 
+/// In an address from a browser a space is `%20`.
+fn without_percent(text: &str) -> String {
+    let (mut out, mut rest) = (Vec::new(), text.as_bytes());
+    while let [one, more @ ..] = rest {
+        let code = more.get(..2).filter(|_| *one == b'%').and_then(|two| u8::from_str_radix(std::str::from_utf8(two).ok()?, 16).ok());
+        out.push(code.unwrap_or(*one));
+        rest = if code.is_some() { &more[2..] } else { more };
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// `%TEMP%\x` starts with the name of a folder that Windows keeps. What it does not know stays as it is.
+fn with_folders(text: &str) -> String {
+    let known = || {
+        let (name, rest) = text.strip_prefix('%')?.split_once('%')?;
+        let folder = std::env::var(name).ok().filter(|_| !name.is_empty())?;
+        Some(folder + rest)
+    };
+    known().unwrap_or_else(|| text.into())
+}
+
+/// The first line that says something. More than one cannot be an address.
+pub fn first_line(text: &[u16]) -> &[u16] {
+    text.split(|c| matches!(c, 10 | 13)).find(|line| line.iter().any(|&c| c != 32 && c != 9)).unwrap_or_default()
+}
+
 /// What was typed, if it is an address and not a name: the path, and whether it ends with a `\`.
 pub fn address(typed: &[u16]) -> Option<(Path, bool)> {
     let text = String::from_utf16_lossy(typed);
     if text.contains('\u{FFFD}') {
         return None;
     }
-    let text = text.trim().trim_matches('"').replace('/', "\\");
+    let text = text.trim().trim_matches('"').trim();
+    // From a browser, and from someone who knows how Windows calls its folders.
+    let text = match text.get(..8) {
+        Some(start) if start.eq_ignore_ascii_case("file:///") => without_percent(&text[8..]),
+        _ => with_folders(text),
+    };
+    let text = text.replace('/', "\\");
     let bytes = text.as_bytes();
     let drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && matches!(bytes.get(2), None | Some(b'\\'));
     let far = bytes.len() > 2 && text.starts_with(r"\\") && bytes[2] != b'\\' && bytes[2] != b'?' && bytes[2] != b'.';
@@ -648,7 +751,7 @@ pub fn address(typed: &[u16]) -> Option<(Path, bool)> {
 }
 
 /// The page for an address while it is being typed: the thing itself, and what else starts like it.
-fn address_page(maker: &Maker, page: &mut Page, view: &View, at: Path, ends: bool) {
+fn address_page(maker: &Maker, page: &mut Page, view: &View, at: Path, ends: bool, early: bool) {
     let index = maker.index;
     page.spread = true;
     if elsewhere::is_far(&at) {
@@ -664,7 +767,7 @@ fn address_page(maker: &Maker, page: &mut Page, view: &View, at: Path, ends: boo
     }
     let more: Vec<Id> = folder.map(|folder| index.inside(folder).filter(|&id| Some(id) != exact && (view.hidden || !index.get(id).is(HIDDEN)) && index.plain(id).starts_with(&start)).collect()).unwrap_or_default();
     if exact.is_none() && more.is_empty() {
-        page.body = Body::Empty("There is nothing at this address.");
+        page.body = Body::Empty(if early { "Nothing at this address so far. Still reading your drives." } else { "There is nothing at this address." });
         return;
     }
     page.body = Body::List;
@@ -835,7 +938,7 @@ pub fn make(shelf: &Arc<Shelf>, index: &Index, view: &View, place: &mut Place, t
         let looked = format!("\u{201c}{}\u{201d}", String::from_utf16_lossy(typed).trim());
         page.way.push((std::mem::replace(&mut page.title, wide(&looked)), place.clone()));
         if let Some((at, ends)) = address(typed) {
-            address_page(&maker, &mut page, view, at, ends);
+            address_page(&maker, &mut page, view, at, ends, counting || shelf.is_checking());
             page.drives = maker.drives;
             return page;
         }

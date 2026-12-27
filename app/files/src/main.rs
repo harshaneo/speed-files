@@ -41,7 +41,7 @@ use speed_base::index::{FOLDER, Id, Index, LINK, TOP};
 use speed_base::shelf::{Keeping, Shelf};
 use speed_base::windows::leads_to;
 use speed_window::wide;
-use speed_window::{App, Bell, Button, Contrast, Event, Fate, Heard, Held, Load, Paint, Part, Pictures, Pointer, Rect, Role, Thing, Touch, Window, Words, contrast_wanted, copy_text, dark_wanted, key, motion_wanted, open_window, paste_text, run_file};
+use speed_window::{App, Bell, Button, Contrast, Event, Fate, Heard, Held, Load, Paint, Part, Pictures, Pointer, Rect, Role, Thing, Touch, Window, Words, contrast_wanted, copy_text, dark_wanted, key, motion_wanted, open_window, paste_text, run_file, start_of_text};
 use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
@@ -181,6 +181,8 @@ struct Pane {
     came: Instant,
     /// What is typed is an address, so it stands where the way was.
     addressing: bool,
+    /// It is still the address of this place, as it was put there. Then the page stays as it is.
+    calm: bool,
     /// The files, without the folders, for looking at them one by one. The first number is the `stamp` they are from.
     films: (u32, Vec<usize>),
     /// How far the small ones below the big one have moved.
@@ -225,6 +227,7 @@ impl Pane {
             read: read::Reader::default(),
             came: Instant::now(),
             addressing: false,
+            calm: false,
             films: (0, Vec::new()),
             film_scroll: 0.0,
             title: Cell::new(None),
@@ -242,7 +245,19 @@ impl Pane {
     }
 
     fn finding(&self) -> bool {
-        !self.field.is_blank()
+        !self.field.is_blank() && !self.is_calm()
+    }
+
+    /// The address of this place stands there, and nobody has changed it yet.
+    fn is_calm(&self) -> bool {
+        self.addressing && self.calm
+    }
+
+    /// The way to this place is back where its address was. Nothing else changes.
+    fn end_calm(&mut self) {
+        if self.is_calm() {
+            (self.field, self.addressing) = (Field::default(), false);
+        }
     }
 
     /// What is looked for here, to keep it on the side. Only on the drives.
@@ -265,7 +280,7 @@ impl Pane {
     /// Works the page out again.
     fn refresh(&mut self, shelf: &Arc<Shelf>, index: &Index, view: &View) {
         let by = self.sorted_by();
-        let typed = (!self.field.is_blank()).then(|| self.field.text());
+        let typed = self.finding().then(|| self.field.text());
         let known = self.page.age == shelf.age();
         let own = self.page.own.clone();
         let now = |row: &Row| if row.extra.is_some() { None } else if own.is_some() { Some(row.id) } else { index.now(row.id) };
@@ -512,6 +527,8 @@ struct Files {
     caret_since: Instant,
     /// The row the last click took, in case it turns out to be a double click.
     opened: Option<(usize, usize)>,
+    /// Backspace or Delete is held down.
+    wiping: bool,
     /// A message at the bottom.
     said: String,
     /// The same, from another thread.
@@ -568,6 +585,7 @@ impl Files {
             active: true,
             caret_since: Instant::now(),
             opened: None,
+            wiping: false,
             said: String::new(),
             heard: Arc::default(),
             last_frame: Instant::now(),
@@ -644,7 +662,8 @@ impl Files {
         let held = self.path_in_hand();
         let pane = self.me();
         if place == pane.place && !pane.finding() {
-            pane.field = Field::default();
+            (pane.field, pane.addressing) = (Field::default(), false);
+            self.window.redraw();
             return;
         }
         let mut wish = None;
@@ -667,7 +686,7 @@ impl Files {
         if let Place::Hollow(_) = pane.place {
             pane.sort = Sort::Name;
         }
-        pane.field = Field::default();
+        (pane.field, pane.addressing) = (Field::default(), false);
         pane.start();
         pane.wish = wish;
         self.arrived();
@@ -683,6 +702,7 @@ impl Files {
         if back { pane.ahead.push(left) } else { pane.back.push(left) }
         pane.let_go();
         (pane.field, pane.filter, pane.found_sort) = stay.search;
+        pane.addressing = false;
         pane.start();
         (pane.scroll, pane.goal, pane.wish) = (stay.scroll, stay.scroll, stay.held);
         self.arrived();
@@ -940,6 +960,7 @@ impl Files {
                 let me = self.me();
                 me.let_go();
                 me.touched = false;
+                me.end_calm();
             }
             Act::Back => self.step(true),
             Act::Forward => self.step(false),
@@ -950,6 +971,7 @@ impl Files {
             }
             Act::Find(at) => {
                 let me = self.me();
+                me.end_calm();
                 if std::mem::take(&mut me.addressing) {
                     me.field = Field::default();
                     self.typed_over();
@@ -958,14 +980,18 @@ impl Files {
                 self.caret_since = Instant::now();
             }
             Act::Address(at) => {
+                // From a search it goes back to the place first.
+                if self.me().finding() {
+                    self.end_find();
+                }
                 let me = self.me();
+                me.end_calm();
                 let address = me.address().unwrap_or_default();
-                me.field = Field::default();
                 me.field.put(&address);
                 me.field.mark_all();
-                me.addressing = true;
-                self.focus = Act::Field(at);
-                self.typed_over();
+                (me.addressing, me.calm) = (true, true);
+                (self.focus, self.caret_since) = (Act::Field(at), Instant::now());
+                self.said.clear();
             }
             Act::Check(pane, row) => self.click_row(pane, row, Held { ctrl: true, ..held }),
             Act::Look(_) if self.big.is_some() => {}
@@ -1020,11 +1046,14 @@ impl Files {
             Act::Menu => self.hands.menu = None,
             Act::Way(_, step) => {
                 if let Some((_, place)) = self.me().page.way.get(step).cloned() {
-                    self.go(place);
+                    if held.ctrl { self.open_tab(place) } else { self.go(place) }
                 }
             }
             Act::Sort(_, by) => {
                 let pane = self.me();
+                // The one it is sorted by already turns round.
+                let now = pane.sorted_by();
+                let by = if now.base() == by { now.turned() } else { by };
                 if pane.finding() { pane.found_sort = by } else { pane.sort = by }
                 pane.start();
                 pane.anchor = None;
@@ -1103,6 +1132,9 @@ impl Files {
                 self.pressed = spot;
                 return;
             }
+            if button == Button::Right && matches!(spot, Some(Act::Item(_))) {
+                return; // a line of the menu is not what is under it
+            }
             // A click next to the menu only closes it.
             self.hands.menu = None;
             self.window.redraw();
@@ -1110,6 +1142,9 @@ impl Files {
                 return;
             }
             spot = self.spot(x, y);
+        }
+        if button == Button::Right && spot == Some(Act::Name) {
+            return self.open_words_menu((x, y));
         }
         if let Some(naming) = &mut self.hands.naming {
             if button == Button::Left
@@ -1120,6 +1155,9 @@ impl Files {
                 if twice {
                     naming.field.mark_all();
                 }
+                self.grip = if twice { f32::NAN } else { x };
+                self.window.hold_mouse();
+                self.pressed = spot;
                 self.caret_since = Instant::now();
                 self.window.redraw();
                 return;
@@ -1137,7 +1175,18 @@ impl Files {
                     Some(Act::Pane(pane)) if self.big.is_some() => self.open_menu(pane, Some(self.tabs[self.tab].panes[pane].held), (x, y)),
                     Some(Act::Place(pane, n)) => self.open_place_menu(pane, n, (x, y)),
                     Some(Act::Tab(_) | Act::Shut(_) | Act::NewTab) => self.open_tab_menu((x, y)),
-                    Some(Act::Pane(pane) | Act::Day(pane, _) | Act::Field(pane)) => self.open_menu(pane, None, (x, y)),
+                    Some(Act::Pane(pane) | Act::Day(pane, _)) => self.open_menu(pane, None, (x, y)),
+                    Some(Act::Field(pane) | Act::Find(pane)) => {
+                        self.turn_to(pane);
+                        if spot == Some(Act::Find(pane)) {
+                            self.act(Act::Find(pane), held);
+                        }
+                        self.focus = Act::Field(pane);
+                        self.open_words_menu((x, y));
+                    }
+                    Some(Act::Address(pane)) => self.open_way_menu(pane, None, (x, y)),
+                    Some(Act::Way(pane, step)) => self.open_way_menu(pane, Some(step), (x, y)),
+                    Some(Act::Back | Act::Forward) => self.open_been(spot == Some(Act::Back), (x, y)),
                     _ => {}
                 }
                 return;
@@ -1150,7 +1199,7 @@ impl Files {
                         self.turn_to(pane);
                         self.open_row(pane, row, true);
                     }
-                    Some(act @ Act::Place(..)) => self.act(act, Held { ctrl: true, ..held }),
+                    Some(act @ (Act::Place(..) | Act::Way(..))) => self.act(act, Held { ctrl: true, ..held }),
                     Some(Act::Tab(tab)) => self.shut_tab(tab),
                     _ => {}
                 }
@@ -1186,6 +1235,7 @@ impl Files {
                 self.turn_to(pane);
                 self.focus = Act::Field(pane);
                 self.caret_since = Instant::now();
+                self.grip = if twice { f32::NAN } else { x };
                 let me = self.me();
                 if let Some((words, left, top)) = me.title.take() {
                     let at = if me.field.is_empty() { 0 } else { words.nearest(x - left, y - top) };
@@ -1210,10 +1260,38 @@ impl Files {
         self.window.redraw();
     }
 
+    /// The mouse goes over words while its button is down, so they are marked from where it went down.
+    fn mark_to(&mut self, x: f32, y: f32) {
+        // A hand that shakes a little marks nothing, and two clicks have marked everything already.
+        let far = (x - self.grip).abs() > 3.0;
+        if !far {
+            return;
+        }
+        self.grip = f32::INFINITY;
+        if self.pressed == Some(Act::Name) {
+            if let Some(naming) = &mut self.hands.naming
+                && let Some((words, left, top)) = &naming.words
+            {
+                naming.field.go_to(words.nearest(x - left, y - top), true);
+            }
+        } else {
+            let me = self.me();
+            if let Some((words, left, top)) = me.title.take() {
+                if !me.field.is_empty() {
+                    me.field.go_to(words.nearest(x - left, y - top), true);
+                }
+                me.title.set(Some((words, left, top)));
+            }
+        }
+        self.caret_since = Instant::now();
+        self.window.redraw();
+    }
+
     // ---------- Keys ----------
 
     fn typed_over(&mut self) {
         let pane = self.me();
+        pane.calm = false;
         pane.start();
         pane.found_sort = Sort::Best;
         self.focus = Act::Field(self.at());
@@ -1235,6 +1313,11 @@ impl Files {
 
     /// Ends the search, or the typing of an address.
     fn end_find(&mut self) {
+        if self.me().is_calm() {
+            self.me().end_calm();
+            self.focus = Act::Field(self.at());
+            return self.window.redraw();
+        }
         let me = self.me();
         (me.field, me.addressing) = (Field::default(), false);
         self.typed_over();
@@ -1329,6 +1412,12 @@ impl Files {
     /// While a name is being changed, all keys belong to it.
     fn name_key(&mut self, k: u16, held: Held) {
         let window = self.window;
+        if k == key::MENU {
+            if let Some((r, _)) = self.spots.iter().find(|s| s.1 == Act::Name) {
+                self.open_words_menu((r.x, r.bottom()));
+            }
+            return;
+        }
         self.caret_since = Instant::now();
         self.window.redraw();
         let Some(naming) = &mut self.hands.naming else { return };
@@ -1348,11 +1437,7 @@ impl Files {
                     naming.field.go_to(end, true);
                 }
             }
-            (0x56, true) => {
-                let text = paste_text(window);
-                let end = text.iter().position(|&c| c == 13 || c == 10).unwrap_or(text.len());
-                self.name_typed(&text[..end]);
-            }
+            (0x56, true) => self.name_typed(page::first_line(&paste_text(window))),
             _ => {
                 if edit_words(window, &mut naming.field, k, held) {
                     self.said.clear();
@@ -1414,6 +1499,17 @@ impl Files {
     }
 
     fn key(&mut self, k: u16, held: Held) {
+        if held.ctrl && held.alt && matches!(k, 0x30..=0x5A) {
+            return; // with AltGr it is a letter that is being typed, such as ł
+        }
+        // The old keys for copying and pasting.
+        let (k, held) = match (k, held.ctrl, held.shift) {
+            (key::INSERT, false, true) => (0x56, Held { ctrl: true, shift: false, ..held }),
+            (key::INSERT, true, false) => (0x43, held),
+            _ => (k, held),
+        };
+        // Held down, these clear the words and stop there. Only the next press goes back or deletes a file.
+        let again = matches!(k, key::BACKSPACE | key::DELETE) && std::mem::replace(&mut self.wiping, true);
         if self.is_talking() {
             return self.talk_key(k, held.shift);
         }
@@ -1448,7 +1544,7 @@ impl Files {
             }
             (key::ESCAPE, _) => {
                 if self.let_go_of_one() {
-                } else if !empty {
+                } else if !empty || self.me().addressing {
                     self.end_find();
                 } else if !self.said.is_empty() {
                     self.said.clear();
@@ -1464,7 +1560,9 @@ impl Files {
                 let n = self.tabs.len();
                 self.show_tab((self.tab + if held.shift { n - 1 } else { 1 }) % n);
             }
+            (key::ENTER, false) if held.alt => self.do_it(Do::Details),
             (key::ENTER, _) => match self.focus {
+                Act::Field(_) if self.tabs[self.tab].panes[self.at()].is_calm() => self.end_find(), // it is this place already
                 Act::Field(pane) => {
                     if !empty {
                         // What was typed last may not have been drawn yet.
@@ -1485,6 +1583,21 @@ impl Files {
                 }
                 focus => self.act(focus, held),
             },
+            (0x4C, true) | (key::F4, false) => self.act(Act::Address(self.at()), held), // L
+            (0x44, false) if held.alt => self.act(Act::Address(self.at()), held), // D
+            (0x46 | 0x45, true) | (key::F3, _) => {
+                // F and E
+                self.act(Act::Find(self.at()), held);
+                self.me().field.mark_all();
+            }
+            (0x31..=0x39, true) => {
+                // The tabs by their number, and 9 is always the last one.
+                let n = (k - 0x31) as usize;
+                let last = self.tabs.len() - 1;
+                if n == 8 || n <= last {
+                    self.show_tab(n.min(last));
+                }
+            }
             (key::UP, _) => self.move_light(-1, true, held),
             (key::DOWN, _) => self.move_light(1, true, held),
             (key::LEFT, _) if aside => self.move_light(-1, false, held),
@@ -1496,16 +1609,23 @@ impl Files {
             (key::MENU, _) => self.menu_by_key(),
             (key::F10, _) if held.shift => self.menu_by_key(),
             (key::F2, _) => self.do_it(Do::Rename),
-            (key::DELETE, _) if !typing || !self.me().picked.is_empty() => self.do_it(Do::Delete),
-            (0x41, true) if !typing || empty => self.do_it(Do::PickAll), // A
+            // While there are words to delete, or an address is typed, this key never touches a file.
+            (key::DELETE, _) if again && !typing => {}
+            (key::DELETE, _) if !again && (!typing || !self.me().picked.is_empty() && !self.me().addressing && !self.me().field.has_after()) => self.do_it(Do::Delete),
+            (0x41, true) if !typing || empty && !self.me().addressing => self.do_it(Do::PickAll), // A
             (0x43, true) if held.shift => self.do_it(Do::CopyPath), // C
-            (0x43 | 0x58, true) if self.me().field.marked().is_empty() => self.take(k == 0x43), // C and X
+            (0x43 | 0x58, true) if self.me().field.marked().is_empty() && !(typing && self.me().addressing) => self.take(k == 0x43), // C and X
             (0x48, true) => self.do_it(Do::Hidden(!self.view.hidden)), // H
-            (0x56, true) if (!typing || empty) && self.has_something_to_put() => self.put(), // V
+            (0x56, true) if (!typing || empty && !self.me().addressing) && self.has_something_to_put() => self.put(), // V
+            (0x5A | 0x59, true) if typing && self.me().addressing => {} // nobody means a file with it there
             (0x5A, true) => self.do_it(if held.shift { Do::Redo } else { Do::Undo }), // Z
             (0x59, true) => self.do_it(Do::Redo), // Y
             (0x4E, true) if held.shift => self.do_it(Do::NewFolder), // N
-            (key::BACKSPACE, _) if empty => self.step(true),
+            (key::BACKSPACE, _) if empty => {
+                if !again && !self.me().addressing {
+                    self.step(true);
+                }
+            }
             (key::F6, _) if self.tabs[self.tab].panes.len() == 2 => self.turn_to(1 - self.at()),
             (key::F5, _) => {
                 self.view.elsewhere.refresh();
@@ -1533,9 +1653,54 @@ impl Files {
     /// Keys that belong to the words being typed.
     fn edit(&mut self, k: u16, held: Held) {
         let window = self.window;
+        if (k, held.ctrl) == (0x56, true) {
+            return self.paste();
+        }
         if edit_words(window, &mut self.me().field, k, held) {
             self.typed_over();
         }
+    }
+
+    /// Puts the words from the clipboard where they are typed. An address goes to where addresses are.
+    fn paste(&mut self) {
+        let text = paste_text(self.window);
+        let me = self.me();
+        let whole = me.field.marked().len() == me.field.text().len();
+        if whole && page::address(page::first_line(&text)).is_some() {
+            me.addressing = true;
+        }
+        me.field.put(if me.addressing { page::first_line(&text) } else { &text });
+        self.typed_over();
+    }
+
+    /// The address on the clipboard, if there is one.
+    fn copied_address(&self) -> Option<Vec<u16>> {
+        page::address(page::first_line(&start_of_text(self.window))).map(|a| a.0)
+    }
+
+    /// Goes there. If it is a file, to the folder it is in, with the file in the hand.
+    fn go_to_copied(&mut self) {
+        let Some(at) = self.copied_address() else { return self.tell("There is no address on the clipboard any more.") };
+        let there = {
+            let index = self.shelf.index.read().unwrap();
+            index.lookup(&at).map(|id| page::path(&index, id)) // as it is really written
+        };
+        if let Some(at) = there.or_else(|| (elsewhere::is_far(&at) || self.shelf.is_counting() || self.shelf.is_checking()).then(|| at.clone())) {
+            if self.me().finding() {
+                self.end_find();
+            }
+            if self.me().place == Place::At(at.clone()) {
+                self.me().end_calm();
+                return self.tell("This is the place already.");
+            }
+            return self.go(Place::At(at));
+        }
+        // It stands there with the words that say so, and can be put right.
+        let me = self.me();
+        me.field = Field::default();
+        me.field.put(&at);
+        me.addressing = true;
+        self.typed_over();
     }
 
     fn typed(&mut self, c: u16) {
@@ -1702,15 +1867,11 @@ fn edit_words(window: Window, field: &mut Field, k: u16, held: Held) -> bool {
         }
         (0x41, true) => field.mark_all(),
         (0x43 | 0x58, true) if !field.marked().is_empty() => {
-            copy_text(window, &field.text()[field.marked()]);
-            if k == 0x58 {
+            // What did not get to the clipboard must not go away here.
+            if copy_text(window, &field.text()[field.marked()]) && k == 0x58 {
                 field.delete(true, false);
                 return true;
             }
-        }
-        (0x56, true) => {
-            field.put(&paste_text(window));
-            return true;
         }
         _ => {}
     }
@@ -1788,6 +1949,8 @@ impl App for Files {
                     self.drag_bar(pane, y);
                 } else if let Some(Act::Slide(pane)) = self.pressed {
                     self.slide(pane, y);
+                } else if let Some(Act::Field(_) | Act::Name) = self.pressed {
+                    self.mark_to(x, y);
                 } else if !self.drag(x, y, held) {
                     self.by_keys = false;
                     self.hover();
@@ -1813,7 +1976,7 @@ impl App for Files {
                     self.opened = None;
                     match act {
                         Act::Row(pane, row) => self.click_row(pane, row, held),
-                        Act::Place(..) | Act::Open(_) => self.act(act, held),
+                        Act::Place(..) | Act::Open(_) | Act::Way(..) => self.act(act, held),
                         act => self.act(act, Held::default()),
                     }
                 }
@@ -1858,14 +2021,26 @@ impl App for Files {
                 self.hands.menu = None;
                 self.window.redraw();
             }
-            Event::KeyUp { .. } => {}
-            Event::Key { key, held } => self.key(key, held),
+            Event::KeyUp { key, .. } => {
+                if matches!(key, key::BACKSPACE | key::DELETE) {
+                    self.wiping = false;
+                }
+            }
+            Event::Key { key, held } => {
+                self.key(key, held);
+                // Whoever goes on to the list is done with the address.
+                if !matches!(self.focus, Act::Field(_)) {
+                    self.me().end_calm();
+                }
+            }
             Event::Typed(c) => self.typed(c),
             Event::Active(on) => {
                 self.active = on;
                 self.caret_since = Instant::now();
                 if on {
                     self.look_again();
+                } else {
+                    (self.hands.menu, self.wiping) = (None, false);
                 }
                 self.window.redraw();
             }
@@ -1898,7 +2073,9 @@ impl App for Files {
     fn part(&self, x: f32, y: f32) -> Part {
         match self.spot(x, y) {
             Some(Act::Maximise) => Part::Maximise,
-            None | Some(Act::Menu | Act::Around) if y < self.header => Part::Bar,
+            // Beside a dialog the band still moves the window. Beside a menu every click only closes it.
+            None if y < self.header => Part::Bar,
+            Some(Act::Around) if y < tools::BAND => Part::Bar,
             _ => Part::Inside,
         }
     }
@@ -2059,7 +2236,7 @@ mod tests {
                 let order = |pane: &Pane| pane.page.rows.iter().map(|r| r.id).collect::<Vec<_>>();
                 assert!(order(&pane) == order(&fresh), "{:?}", pane.sort);
                 if n % 5 == 0 {
-                    pane.sort = [Sort::Name, Sort::Newest, Sort::Biggest, Sort::Kind][n / 5 % 4];
+                    pane.sort = [Sort::Name, Sort::NameBack, Sort::Newest, Sort::Oldest, Sort::Biggest, Sort::Smallest, Sort::Kind, Sort::KindBack][n / 5 % 8];
                 }
                 // In the hand is always the thing with the highest number, which is the first to be past the end.
                 let rows = &pane.page.rows;
@@ -2108,6 +2285,65 @@ mod tests {
         assert_eq!(show(Place::Biggest(big.clone()), "", Filter { kind: Some(page::Sought::Paper), ..Filter::default() }).0, ["b.txt"]);
         assert!(matches!(show(Place::Biggest(wide(r"Q:\gone")), "", Filter::default()).1.body, page::Body::Empty("This folder is not there any more.")));
         assert_eq!(index.deep(index.lookup(&big).unwrap(), false, 100), (3, 1, false));
+        drop(index);
+        std::fs::remove_dir_all(&room).unwrap();
+    }
+
+    #[test]
+    fn the_other_way_round_and_addresses() {
+        let room = std::env::temp_dir().join(format!("speed-files-test-turned-{}", std::process::id()));
+        std::fs::create_dir_all(room.join("My folder")).unwrap();
+        for (name, bytes) in [("a.txt", 3000), ("b.txt", 9000), ("c.jpg", 10), ("d.jpg", 10)] {
+            std::fs::write(room.join(name), vec![0; bytes]).unwrap();
+        }
+        let shelf = Shelf::open(Some(vec![room.to_str().unwrap().into()]), None, || {});
+        while shelf.is_counting() || shelf.is_checking() {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let index = shelf.index.read().unwrap();
+        let view = View::new(kept::Wishes::default(), || {});
+        let at = wide(room.to_str().unwrap());
+        let names = |pane: &Pane| pane.page.rows.iter().map(|r| String::from_utf16_lossy(&page::name(&index, r.id))).collect::<Vec<_>>();
+        let mut pane = Pane::new(Place::At(at.clone()));
+        let mut by = |sort: Sort| {
+            pane.sort = sort;
+            pane.refresh(&shelf, &index, &view);
+            names(&pane)
+        };
+        for sort in [Sort::Name, Sort::Newest, Sort::Biggest, Sort::Kind] {
+            assert!(sort.turned().turned() == sort && sort.turned().base() == sort && sort.turned().is_turned());
+        }
+        // Folders come first either way.
+        let mut back = by(Sort::Name);
+        back[1..].reverse();
+        assert_eq!((by(Sort::NameBack), &back[0][..]), (back.clone(), "My folder"));
+        assert_eq!(by(Sort::Biggest)[..3], ["My folder", "b.txt", "a.txt"]);
+        // The same size stays in the order of the names, whichever way round.
+        let small = by(Sort::Smallest);
+        let place = |name: &str| small.iter().position(|n| n == name).unwrap();
+        assert!(place("c.jpg") < place("d.jpg") && place("d.jpg") < place("a.txt") && place("a.txt") < place("b.txt"), "{small:?}");
+        assert_eq!((&by(Sort::Kind)[0], &by(Sort::KindBack)[0]), (&"My folder".to_string(), &"My folder".to_string()));
+
+        // The address of a place stands there, and its files stay until it is changed.
+        let all = by(Sort::Name);
+        pane.field.put(&at);
+        (pane.addressing, pane.calm) = (true, true);
+        pane.refresh(&shelf, &index, &view);
+        assert!(!pane.finding() && names(&pane) == all);
+        pane.calm = false;
+        pane.field.put(&wide(r"\MY"));
+        pane.refresh(&shelf, &index, &view);
+        assert!(pane.finding() && names(&pane) == ["My folder"], "{:?}", names(&pane));
+
+        // As other apps give it.
+        let read = |text: &str| page::address(page::first_line(&wide(text))).map(|a| String::from_utf16_lossy(&a.0));
+        for text in [r"C:\My folder", "\"C:\\My folder\"\r\n", "  C:/My folder  ", "file:///C:/My%20folder", "\r\nC:\\My folder\r\nD:\\more"] {
+            assert_eq!(read(text).as_deref(), Some(r"C:\My folder"), "{text:?}");
+        }
+        assert_eq!(read(r"%SystemDrive%\My folder").map(|a| a.len()), Some(12));
+        for text in ["", "plan", "https://example.com/a", "%NOBODY_HAS_THIS%\\a", "100% sure"] {
+            assert_eq!(read(text), None, "{text:?}");
+        }
         drop(index);
         std::fs::remove_dir_all(&room).unwrap();
     }

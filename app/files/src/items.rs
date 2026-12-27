@@ -2,7 +2,7 @@
 
 use crate::compare::{Wish, names_of};
 use crate::card::{icon_of, icon_of_place, row_name};
-use crate::draw::{EDGE, NEW, PLAIN, SMALL, Scene, TALL, ease, fills, label, mix, number, plain, scroll_bar, used};
+use crate::draw::{ARROW, EDGE, NEW, PLAIN, SMALL, Scene, TALL, can_turn, ease, fills, label, mix, number, plain, scroll_bar, used};
 use crate::glance::Glance;
 use crate::hands::Do;
 use crate::kinds::{self, Kind};
@@ -29,13 +29,15 @@ fn ways(pane: &Pane, i: usize) -> [Buttons; 3] {
     if page.body == Body::List && (page.sifts || !pane.finding()) {
         let now = pane.sorted_by();
         if pane.finding() {
-            sorts.push(("Best first".into(), Act::Sort(i, Sort::Best), now == Sort::Best));
+            sorts.push((Sort::Best.says().into(), Act::Sort(i, Sort::Best), now == Sort::Best));
         }
         // The biggest files stand by their size, or it would be another page. Files that are the same stand together.
+        // The one it is sorted by says which way round, and pressed once more it turns.
+        let button = |by: Sort| if now.base() == by { (now.says().into(), Act::Sort(i, by), true) } else { (by.says().into(), Act::Sort(i, by), false) };
         if matches!(pane.place, Place::Hollow(_)) && !pane.finding() {
-            sorts.extend([("Newest", Sort::Newest), ("A to Z", Sort::Name)].map(|(text, by)| (text.into(), Act::Sort(i, by), now == by)));
+            sorts.extend([Sort::Newest, Sort::Name].map(button));
         } else if !matches!(pane.place, Place::Biggest(_) | Place::Twice(_) | Place::Compare(..)) || pane.finding() {
-            sorts.extend([("Newest", Sort::Newest), ("A to Z", Sort::Name), ("Biggest", Sort::Biggest), ("Kind", Sort::Kind)].map(|(text, by)| (text.into(), Act::Sort(i, by), now == by)));
+            sorts.extend([Sort::Newest, Sort::Name, Sort::Biggest, Sort::Kind].map(button));
         }
     }
     if !matches!(page.body, Body::Empty(_)) {
@@ -132,12 +134,13 @@ impl Title {
         // On the left how it is sorted, on the right how it is shown. If they do not fit side by side, they go on below.
         let [sorts, shapes, more] = ways(pane, i);
         let (left, right) = (EDGE, w - EDGE);
-        let wide_as = |all: &Buttons| all.iter().map(|b| s.width(&b.0).max(24.0) + WAYS).sum::<f32>() - WAYS;
+        let room = |b: &(String, Act, bool)| s.width(&b.0).max(24.0) + if can_turn(b.1, b.2) { ARROW } else { 0.0 };
+        let wide_as = |all: &Buttons| all.iter().map(|b| room(b) + WAYS).sum::<f32>() - WAYS;
         let mut y = above + tall + 4.0;
         let mut ways = Vec::new();
         let mut line = |buttons: Buttons, mut x: f32, y: &mut f32| {
             for button in buttons {
-                let w = s.width(&button.0).max(24.0);
+                let w = room(&button);
                 if x > left && x + w > right {
                     (x, *y) = (left, *y + TALL);
                 }
@@ -179,7 +182,13 @@ impl Title {
         }
         s.pen = s.c.ink;
         for (x, at, (text, act, on)) in &self.ways {
-            s.button(area.x + x, y + at, TALL, &wide(text), *act, *on, area.w - EDGE * 2.0);
+            let w = s.button(area.x + x, y + at, TALL, &wide(text), *act, *on, area.w - EDGE * 2.0);
+            if can_turn(*act, *on) {
+                // A small arrow in the air behind the word: down is as always, up is the other way round.
+                let (x, y) = (area.x + x + w + 5.0, y + at + TALL / 2.0 - 2.0);
+                let (from, to) = if pane.sorted_by().is_turned() { (y + 5.0, y) } else { (y, y + 5.0) };
+                s.p.patch(&[[x, from], [x + 10.0, from], [x + 5.0, to]], s.pen);
+            }
         }
     }
 }
@@ -394,6 +403,9 @@ fn item(s: &mut Scene, pane: &Pane, i: usize, n: usize, r: Rect, aside: bool, pi
         s.show_focus(r, act, s.c.ink);
     }
     s.spot(r, act);
+    if naming {
+        s.on_top(Act::Name); // a press in the name means the words and not the row
+    }
     let (what, size) = (page::what(page, s.index, row), page::size(page, s.index, row));
     let when = if row.drive.is_some() || row.extra.is_some() { String::new() } else { say::when(e.time, s.today) };
     let label = page.labels.get(&row.id).map_or(String::new(), |&n| format!("{} label", kinds::label(n).name.to_lowercase()));

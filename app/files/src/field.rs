@@ -82,6 +82,11 @@ impl Field {
         (self.from, self.at) = (0, self.text.len());
     }
 
+    /// Whether the key that deletes has a letter here to delete.
+    pub fn has_after(&self) -> bool {
+        !self.marked().is_empty() || self.at < self.text.len()
+    }
+
     pub fn delete(&mut self, right: bool, word: bool) {
         if self.marked().is_empty() {
             self.from = self.step(self.at, right, word);
@@ -118,6 +123,12 @@ mod tests {
         assert!(f.is_empty() && f.is_blank());
         f.go(true, true, false);
         f.delete(false, true);
-        assert_eq!(f.caret(), 0);
+        assert_eq!((f.caret(), f.has_after()), (0, false));
+        f.put(&wide("ab"));
+        assert!(!f.has_after());
+        f.go(false, false, true);
+        assert!(f.has_after());
+        f.go(false, false, false);
+        assert!(f.has_after());
     }
 }

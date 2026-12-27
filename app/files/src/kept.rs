@@ -34,14 +34,16 @@ const SHAPES: usize = 300;
 /// More labels than this are not remembered.
 pub const MOST_LABELS: usize = 5000;
 
-const SORTS: [(Sort, &str); 5] = [(Sort::Best, "best"), (Sort::Newest, "newest"), (Sort::Name, "name"), (Sort::Biggest, "biggest"), (Sort::Kind, "kind")];
+fn sorts() -> impl Iterator<Item = (Sort, &'static str)> {
+    std::iter::once((Sort::Best, "best")).chain(Sort::WORDS)
+}
 
 /// Everything about a search in one line. What was typed comes last.
 fn pack_search(s: &Search) -> Vec<u16> {
     let f = s.filter;
     let kind = SOUGHT.iter().find(|k| k.0 == f.kind).map_or("", |k| k.1);
     let time = SINCE.iter().find(|t| t.0 == f.time).map_or("", |t| t.1);
-    let sort = SORTS.iter().find(|k| k.0 == s.sort).map_or("", |k| k.1);
+    let sort = sorts().find(|k| k.0 == s.sort).map_or("", |k| k.1);
     let head = format!("search\t{sort}\t{kind}\t{time}\t{}\t{}\t", f.size, if f.inside { "inside" } else { "names" });
     [&wide(&head)[..], &s.at, &[9], &s.typed].concat()
 }
@@ -56,7 +58,7 @@ fn unpack_search(line: &[u16]) -> Option<Search> {
         return None;
     }
     let filter = Filter { kind: SOUGHT.iter().find(|k| is(kind, k.1))?.0, time: SINCE.iter().find(|t| is(time, t.1))?.0, size, inside: is(inside, "inside"), here: !at.is_empty() };
-    Some(Search { at: at.to_vec(), typed: typed.to_vec(), filter, sort: SORTS.iter().find(|s| is(sort, s.1))?.0 })
+    Some(Search { at: at.to_vec(), typed: typed.to_vec(), filter, sort: sorts().find(|s| is(sort, s.1))?.0 })
 }
 
 const FOLDED: [&str; 2] = ["closed do", "closed go"];
@@ -194,7 +196,7 @@ mod tests {
         let some = Wishes { hidden: true, pins: vec![wide(r"C:\Work\මගේ 😀"), wide(r"\\server\share")], shapes: vec![(wide("D:"), Shape::Big), (wide(r"D:\Old"), Shape::List), (wide("*found"), Shape::Tiles), (wide(r"D:\Old\Photos"), Shape::One)], folded: [false, true],
             labels: vec![(wide(r"C:\Work\plan.txt"), 0), (wide(r"D:\Old"), 5)],
             searches: vec![
-                Search { at: Vec::new(), typed: wide("tax\t2026"), filter: Filter { kind: Some(crate::page::Sought::Paper), time: Some(crate::page::Since::Year), size: 1_000_000, inside: false, here: false }, sort: Sort::Newest },
+                Search { at: Vec::new(), typed: wide("tax\t2026"), filter: Filter { kind: Some(crate::page::Sought::Paper), time: Some(crate::page::Since::Year), size: 1_000_000, inside: false, here: false }, sort: Sort::Oldest },
                 Search { at: wide(r"C:\Work"), typed: wide("මගේ"), filter: Filter { inside: true, here: true, ..Filter::default() }, sort: Sort::Best },
             ],
         };

@@ -113,6 +113,9 @@ Blue sky is the one in most pictures here. The others are Green field, Red eveni
 - **Open a terminal here,** right in the folder you see.
 - **As administrator.** For programs that need it. Windows asks you first, as always.
 - **Other apps.** What programs such as 7-Zip add to the right-click menu of Windows is here too.
+- **Sorting, both ways.** Choose Newest, A to Z, Biggest or Kind. Press the same one again to turn it round.
+- **Addresses.** Copy one here or in another app, right-click the address and choose **Go to the copied address**.
+- **Where you were.** Right-click **Back** or **Forward** to see the last 12 places.
 - **Undo.** Moving, copying, renaming and deleting to the recycle bin can be taken back with `Ctrl Z`.
 
 All files in these pictures are made up.
@@ -141,6 +144,8 @@ You can delete that folder at any time while the app is closed. Things you open 
 | --- | --- |
 | Just type | Find |
 | `Up` `Down` `Enter` | Choose and open |
+| `Ctrl F` | Go to the find field |
+| `Ctrl L` | Type or paste an address |
 | `Alt Left` `Alt Right` `Alt Up` | Back, forward, one folder up |
 | `Space` | Show it big, and back to the list |
 | `Ctrl Space` | Pick more than one |
@@ -149,6 +154,7 @@ You can delete that folder at any time while the app is closed. Things you open 
 | `F2` `Delete` | Rename, delete |
 | `Ctrl Z` `Ctrl Y` | Undo, do again |
 | `Ctrl T` `Ctrl W` `Ctrl Tab` | New tab, close it, next one |
+| `Ctrl 1` to `Ctrl 9` | Go to that tab |
 | `Ctrl Shift T` | Open the closed tab again |
 | `Ctrl Shift N` `Ctrl H` | New folder, show hidden things |
 

@@ -11,7 +11,7 @@ const KEY_ARROW: &str = "M352 128L416 128L416 352L256 352L256 408L168 320L256 23
 const PLUS: &str = "M8.7 3H11.3V8.7H17V11.3H11.3V17H8.7V11.3H3V8.7H8.7z";
 const GLASS: &str = "M1 9.5a8.5 8.5 0 1 1 17 0a8.5 8.5 0 1 1-17 0zM4.6 9.5a4.9 4.9 0 1 0 9.8 0a4.9 4.9 0 1 0-9.8 0zM14 16.6L16.6 14L23.2 20.6L20.6 23.2z";
 
-const BAND: f32 = 48.0;
+pub const BAND: f32 = 48.0;
 /// Around the tools.
 const AIR: f32 = 10.0;
 const SIDE: f32 = 16.0;
@@ -208,6 +208,9 @@ let page = std::mem::replace(&mut s.c, paper);
     }
     s.p.clip(r);
     if pane.addressing {
+        if pane.field.is_empty() {
+            hint(s, r.x + SIDE + 4.0, r, "Type or paste an address");
+        }
         typed(s, pane, i, rect(r.x + SIDE, r.y, r.w - SIDE, r.h), r, "Type an address here");
     } else {
         s.spot(r, Act::Address(i));
@@ -276,8 +279,7 @@ let page = std::mem::replace(&mut s.c, paper);
     s.p.shape(GLASS, rect(0.0, 0.0, 24.0, 24.0), rect(r.x + 12.0, r.y + 11.0, 22.0, 22.0), false, if s.c.edges { s.c.ink } else { s.c.band });
     let inner = rect(r.x + 40.0, r.y, r.w - 40.0, r.h);
     if pane.addressing || pane.field.is_empty() {
-        let hint = s.p.words(&wide("Just type to find"), PLAIN, Some((inner.w - 6.0, 1)));
-        s.p.write(&hint, inner.x + 4.0, r.y + (r.h - hint.h) / 2.0, s.c.soft);
+        hint(s, inner.x + 4.0, inner, "Just type to find");
     }
     if pane.addressing {
         s.spot(r, Act::Find(i));
@@ -286,6 +288,12 @@ let page = std::mem::replace(&mut s.c, paper);
         typed(s, pane, i, inner, r, "Type here to find anything on this PC");
     }
     s.c = page;
+}
+
+/// Says what goes here while nothing does.
+fn hint(s: &mut Scene, x: f32, r: Rect, words: &str) {
+    let hint = s.p.words(&wide(words), PLAIN, Some((r.right() - x - 6.0, 1)));
+    s.p.write(&hint, x, r.y + (r.h - hint.h) / 2.0, s.c.soft);
 }
 
 /// What is typed, in `r`. All of `whole` can be pressed.

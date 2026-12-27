@@ -16,7 +16,7 @@ use speed_base::shelf::Shelf;
 use speed_base::windows::{Known, known_folder, who_has_open};
 use crate::more::More;
 use speed_change::{Done, Folders, Had, History, Job, NameTrouble, Path, Progress, Rules, Step, Taken, Trouble, Why, ending_at, has_bin, is_in, join, name_of, parent, run, take_out_drive, tops, trouble_with_name};
-use speed_window::{Event, Fate, Held, Load, Rect, Words, copy_files, copy_text, forget_files, has_files, key, open_with, run_as_admin, paste_files, wide};
+use speed_window::{Event, Fate, Held, Load, Rect, Words, copy_files, copy_text, forget_files, has_files, has_text, key, open_with, run_as_admin, paste_files, wide};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
@@ -52,6 +52,16 @@ pub enum Do {
     NewFile,
     /// The address of a thing, for another app.
     CopyPath,
+    /// To where an address is typed, and to the one on the clipboard.
+    ToAddress,
+    ToCopied,
+    /// The words that are typed.
+    CutWords,
+    CopyWords,
+    PasteWords,
+    MarkWords,
+    /// So many places back, or forward again.
+    Been(bool, usize),
     /// Keep a folder in the side panel, or take it off again.
     Pin,
     Unpin,
@@ -372,6 +382,7 @@ pub struct Strip {
 }
 
 const UNPIN: &str = "Take it off the side";
+const TO_COPIED: &str = "Go to the copied address";
 
 /// The words that open the dialog about the drives.
 const KNOWS: &str = "What Speed Files knows";
@@ -1267,6 +1278,78 @@ impl Files {
         self.window.redraw();
     }
 
+    /// What can be done with the words where one types: a name, an address, or what is looked for.
+    pub fn open_words_menu(&mut self, at: (f32, f32)) {
+        let naming = self.hands.naming.as_ref();
+        let field = naming.map_or(&self.pane().field, |n| &n.field);
+        let mut items: Vec<(String, &'static str, Do)> = Vec::new();
+        let mut add = |text: &str, keys: &'static str, act: Do| items.push((text.into(), keys, act));
+        if !field.marked().is_empty() {
+            add("Cut", "Ctrl X", Do::CutWords);
+            add("Copy", "Ctrl C", Do::CopyWords);
+        }
+        if has_text() {
+            add("Paste", "Ctrl V", Do::PasteWords);
+        }
+        if naming.is_none() && self.copied_address().is_some() {
+            add(TO_COPIED, "", Do::ToCopied);
+        }
+        if field.marked().len() < field.text().len() {
+            add("Mark all", "Ctrl A", Do::MarkWords);
+        }
+        if naming.is_none() && !self.pane().addressing {
+            add("Type an address", "Ctrl L", Do::ToAddress);
+        }
+        if !items.is_empty() {
+            self.hands.menu = Some(Menu { what: Vec::new(), items, at, on: self.by_keys.then_some(0), since: Instant::now() });
+        }
+        self.window.redraw();
+    }
+
+    /// The menu of the way to this place, or of one step on it.
+    pub fn open_way_menu(&mut self, pane: usize, step: Option<usize>, at: (f32, f32)) {
+        self.keep_name();
+        self.turn_to(pane);
+        let pane = self.pane();
+        let mut items: Vec<(String, &'static str, Do)> = Vec::new();
+        let step = step.and_then(|n| match &pane.page.way.get(n)?.1 {
+            Place::At(at) => Some(at.clone()),
+            _ => None,
+        });
+        if step.is_some() {
+            items.push(("Open".into(), "", Do::Open));
+            items.push(("Open in a tab".into(), "", Do::InTab));
+        }
+        if step.as_ref().map_or(pane.address().is_some(), |at| !is_phone(at)) {
+            items.push(("Copy the address".into(), if step.is_none() { "Ctrl Shift C" } else { "" }, Do::CopyPath));
+        }
+        if self.copied_address().is_some() {
+            items.push((TO_COPIED.into(), "", Do::ToCopied));
+        }
+        items.push(("Type an address".into(), "Ctrl L", Do::ToAddress));
+        self.hands.menu = Some(Menu { what: step.into_iter().collect(), items, at, on: self.by_keys.then_some(0), since: Instant::now() });
+        self.window.redraw();
+    }
+
+    /// The places before this one, or those one came back from. The nearest first.
+    pub fn open_been(&mut self, back: bool, at: (f32, f32)) {
+        const MOST: usize = 12;
+        self.keep_name();
+        let pane = self.pane();
+        let items: Vec<(String, &'static str, Do)> = {
+            let index = self.shelf.index.read().unwrap();
+            let name = |stay: &crate::Stay| match stay.search.0.is_blank() {
+                true => crate::draw::plain(&crate::page::title(&self.shelf, &index, &mut stay.place.clone())),
+                false => format!("\u{201c}{}\u{201d}", text(stay.search.0.text()).trim()),
+            };
+            (if back { &pane.back } else { &pane.ahead }).iter().rev().take(MOST).enumerate().map(|(n, stay)| (name(stay), "", Do::Been(back, n + 1))).collect()
+        };
+        if !items.is_empty() {
+            self.hands.menu = Some(Menu { what: Vec::new(), items, at, on: self.by_keys.then_some(0), since: Instant::now() });
+        }
+        self.window.redraw();
+    }
+
     /// Something else is looked for now, so the page starts at its top again.
     fn sifted(&mut self) {
         let pane = self.me();
@@ -1294,7 +1377,11 @@ impl Files {
                 if picked.contains(&path) { tops(picked.iter().cloned().collect()) } else { vec![path] }
             }
         };
-        let items = self.items(&self.shelf.index.read().unwrap(), pane, &what, row.is_some());
+        let mut items = self.items(&self.shelf.index.read().unwrap(), pane, &what, row.is_some());
+        if row.is_none() && self.copied_address().is_some() {
+            // Above what is only about how the page looks.
+            items.insert(items.iter().position(|i| matches!(i.2, Do::CopyPath | Do::Hidden(_))).unwrap_or(items.len()), (TO_COPIED.into(), "", Do::ToCopied));
+        }
         if !items.is_empty() {
             self.hands.menu = Some(Menu { what, items, at, on: self.by_keys.then_some(0), since: Instant::now() });
         }
@@ -1308,6 +1395,34 @@ impl Files {
                 self.open_place_menu(p, n, corner);
             }
             return;
+        }
+        let corner_of = |act: Act| self.spots.iter().find(|s| s.1 == act).map(|s| (s.0.x + 20.0, s.0.bottom()));
+        match self.focus {
+            Act::Field(_) if !self.pane().field.is_empty() || self.pane().addressing => {
+                if let Some(corner) = corner_of(self.focus) {
+                    self.open_words_menu(corner);
+                }
+                return;
+            }
+            Act::Address(p) | Act::Way(p, _) => {
+                if let Some(corner) = corner_of(self.focus) {
+                    self.open_way_menu(p, if let Act::Way(_, n) = self.focus { Some(n) } else { None }, corner);
+                }
+                return;
+            }
+            Act::Back | Act::Forward => {
+                if let Some(corner) = corner_of(self.focus) {
+                    self.open_been(self.focus == Act::Back, corner);
+                }
+                return;
+            }
+            Act::Tab(_) | Act::NewTab => {
+                if let Some(corner) = corner_of(self.focus) {
+                    self.open_tab_menu(corner);
+                }
+                return;
+            }
+            _ => {}
         }
         let on = if let Act::Row(p, _) = self.focus && p == at { Some(self.pane().held) } else { None };
         let place = |act: Act| self.spots.iter().find(|s| s.1 == act).map(|s| s.0);
@@ -1331,7 +1446,21 @@ impl Files {
                     self.menu_item(i);
                 }
             }
-            key::ESCAPE | key::TAB | key::MENU | key::LEFT => self.hands.menu = None,
+            key::HOME => menu.on = Some(0),
+            key::END => menu.on = Some(n - 1),
+            // Some lines open more lines.
+            key::RIGHT => {
+                if let Some(i) = menu.on.filter(|&i| menu.items[i].1 == "more") {
+                    self.menu_item(i);
+                }
+            }
+            // A letter goes to the next line that starts with it.
+            0x30..=0x5A => {
+                let from = menu.on.map_or(0, |i| i + 1);
+                let starts = |i: &usize| menu.items[*i].0.encode_utf16().next().is_some_and(|c| c == k || (65..=90).contains(&k) && c == k + 32);
+                menu.on = (from..n).chain(0..from.min(n)).find(starts).or(menu.on);
+            }
+            key::ESCAPE | key::TAB | key::MENU | key::F10 | key::LEFT => self.hands.menu = None,
             _ => {}
         }
         self.window.redraw();
@@ -1550,11 +1679,29 @@ impl Files {
                 Some(into) => self.order(Job::NewFolder { into, name: wide("New folder") }),
                 None => self.tell("Open a folder first. The new one goes in there."),
             },
+            Do::ToAddress => self.act(Act::Address(self.at()), Held::default()),
+            Do::ToCopied => self.go_to_copied(),
+            Do::CutWords | Do::CopyWords | Do::PasteWords | Do::MarkWords => {
+                let k = match act {
+                    Do::CutWords => 0x58,
+                    Do::CopyWords => 0x43,
+                    Do::PasteWords => 0x56,
+                    _ => 0x41,
+                };
+                // The same as with the keys, so that both always do the same.
+                let held = Held { ctrl: true, ..Held::default() };
+                if self.hands.naming.is_some() { self.name_key(k, held) } else { self.edit(k, held) }
+            }
+            Do::Been(back, n) => {
+                // A search ends first, and is no place of its own.
+                let n = n + (back && self.pane().finding()) as usize;
+                (0..n).for_each(|_| self.step(back));
+            }
             Do::CopyPath => {
                 let what = if what.is_empty() { self.pane().address().into_iter().collect() } else { what };
                 if !what.is_empty() {
-                    copy_text(self.window, &what.join(&[13, 10][..]));
-                    self.tell(if what.len() == 1 { "The address is copied.".to_string() } else { format!("{} are copied.", say::many(what.len(), "address").replace("addresss", "addresses")) });
+                    let done = copy_text(self.window, &what.join(&[13, 10][..]));
+                    self.tell(if !done { "Another app is using the clipboard right now. Try it once more.".to_string() } else if what.len() == 1 { "The address is copied.".to_string() } else { format!("{} are copied.", say::many(what.len(), "address").replace("addresss", "addresses")) });
                 }
             }
             Do::Pin | Do::Unpin => {
