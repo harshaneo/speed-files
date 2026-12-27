@@ -43,6 +43,8 @@ unsafe extern "system" {
 unsafe extern "system" {
     fn SHCreateItemFromParsingName(path: *const u16, bind: Object, kind: *const Guid, item: *mut Object) -> i32;
     fn SHChangeNotify(what: i32, flags: u32, one: *const c_void, two: *const c_void);
+    fn SHQueryRecycleBinW(path: *const u16, info: *mut BinInfo) -> i32;
+    fn SHEmptyRecycleBinW(window: Object, path: *const u16, flags: u32) -> i32;
 }
 
 /// The functions for devices. They are only fetched when somebody takes a drive out, so the start stays quick.
@@ -98,6 +100,8 @@ unsafe extern "system" {
     fn RegOpenKeyExW(root: Object, key: *const u16, options: u32, access: u32, into: *mut Object) -> i32;
     fn RegQueryInfoKeyW(key: Object, class: *mut u16, class_len: *mut u32, reserved: *mut u32, keys: *mut u32, key_len: *mut u32, class_most: *mut u32, values: *mut u32, name_len: *mut u32, value_len: *mut u32, security: *mut u32, time: *mut u64) -> i32;
     fn RegDeleteKeyW(root: Object, key: *const u16) -> i32;
+    fn RegDeleteTreeW(root: Object, key: *const u16) -> i32;
+    fn RegEnumKeyExW(key: Object, n: u32, name: *mut u16, long: *mut u32, reserved: *mut u32, class: *mut u16, class_len: *mut u32, time: *mut u64) -> i32;
     fn RegCloseKey(key: Object) -> i32;
 }
 
@@ -442,6 +446,121 @@ pub fn drop_key(key: &str) -> bool {
         RegCloseKey(open);
         known == 0 && keys == 0 && values == 0 && RegDeleteKeyW(PERSON, key.as_ptr()) == 0
     }
+}
+
+// ---------- The list of programs, and the recycle bin ----------
+
+/// Windows keeps three lists: of this person, of the PC, and of the PC for older programs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Root {
+    #[default]
+    Person,
+    Pc,
+    OldPc,
+    /// A made-up one, for tests.
+    Test,
+}
+
+const PROGRAMS: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall";
+
+impl Root {
+    pub const TEST: &str = r"Software\Speed Files Test\Uninstall";
+
+    fn path(self) -> &'static str {
+        match self {
+            Root::OldPc => r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+            Root::Test => Root::TEST,
+            _ => PROGRAMS,
+        }
+    }
+
+    /// Changing it takes Windows' permission.
+    pub fn is_guarded(self) -> bool {
+        matches!(self, Root::Pc | Root::OldPc)
+    }
+
+    pub fn whole(self, key: &str) -> String {
+        format!(r"{}\{}\{key}", if self.is_guarded() { "HKLM" } else { "HKCU" }, self.path())
+    }
+
+    fn handle(self) -> Object {
+        if self.is_guarded() { 0xFFFF_FFFF_8000_0002usize as Object } else { PERSON }
+    }
+}
+
+/// One of Windows' lists of programs, as it is.
+pub fn programs(root: Root) -> Vec<crate::clean::Program> {
+    const LOOK: u32 = 0x2_0019;
+    let mut all = Vec::new();
+    let path = with_end(root.path());
+    let mut list: Object = null_mut();
+    // SAFETY: the text ends with a 0, and the key is closed below.
+    if unsafe { RegOpenKeyExW(root.handle(), path.as_ptr(), 0, LOOK, &mut list) } != 0 {
+        return all;
+    }
+    for n in 0.. {
+        let (mut name, mut long) = ([0u16; 256], 256u32);
+        // SAFETY: the name of a key has at most 255 letters, and the length is the real one.
+        if unsafe { RegEnumKeyExW(list, n, name.as_mut_ptr(), &mut long, null_mut(), null_mut(), null_mut(), null_mut()) } != 0 {
+            break;
+        }
+        let key = name[..long as usize + 1].to_vec();
+        let text = |value: &str| {
+            let (value, mut text) = (with_end(value), vec![0u16; 4096]);
+            let mut bytes = text.len() as u32 * 2;
+            // SAFETY: only texts (2), with names like %AppData% put in, and never more than there is room for.
+            let found = unsafe { RegGetValueW(list, key.as_ptr(), value.as_ptr(), 2, null_mut(), text.as_mut_ptr().cast(), &mut bytes) } == 0;
+            if found { String::from_utf16_lossy(text.split(|&c| c == 0).next().unwrap_or_default()) } else { String::new() }
+        };
+        let is_one = |value: &str| {
+            let (value, mut number, mut bytes) = (with_end(value), 0u32, 4u32);
+            // SAFETY: only reads one number (0x10) into four bytes that are ours.
+            unsafe { RegGetValueW(list, key.as_ptr(), value.as_ptr(), 0x10, null_mut(), (&raw mut number).cast(), &mut bytes) == 0 && number == 1 }
+        };
+        all.push(crate::clean::Program {
+            root,
+            key: String::from_utf16_lossy(&key[..long as usize]),
+            name: text("DisplayName"),
+            maker: text("Publisher"),
+            remover: text("UninstallString"),
+            place: text("InstallLocation"),
+            icon: text("DisplayIcon"),
+            by_windows: is_one("WindowsInstaller") || is_one("SystemComponent") || !text("ParentKeyName").is_empty(),
+        });
+    }
+    // SAFETY: opened above, and closed once.
+    unsafe { RegCloseKey(list) };
+    all
+}
+
+/// Takes one line out of this person's list of programs. Those of the PC need Windows' own tool and its permission.
+pub fn drop_program(program: &crate::clean::Program) -> bool {
+    if program.root.is_guarded() || program.key.is_empty() || program.key.contains(['\\', '\0']) {
+        return false;
+    }
+    let path = with_end(&format!(r"{}\{}", program.root.path(), program.key));
+    // SAFETY: the text ends with a 0 and names one key in the list, never the list.
+    unsafe { RegDeleteTreeW(PERSON, path.as_ptr()) == 0 }
+}
+
+#[repr(C)]
+struct BinInfo {
+    bytes: u32,
+    size: i64,
+    things: i64,
+}
+
+/// How much is in the recycle bin of all drives, and how many things.
+pub fn bin_holds() -> Option<(u64, u64)> {
+    let mut info = BinInfo { bytes: size_of::<BinInfo>() as u32, size: 0, things: 0 };
+    // SAFETY: the size is the real one. No path means all drives.
+    (unsafe { SHQueryRecycleBinW(null(), &mut info) } >= 0).then_some((info.size as u64, info.things as u64))
+}
+
+/// Empties the recycle bin of all drives for good, without asking once more.
+pub fn bin_empty() -> bool {
+    // SAFETY: no window, no path. 7: no question, no progress, no sound.
+    unsafe { SHEmptyRecycleBinW(null_mut(), null(), 7) >= 0 }
 }
 
 /// Windows is told that something else opens some things now.

@@ -92,6 +92,11 @@ fn work_out(path: &[u16], kind: u32, far: &Mutex<Far>, stop: &AtomicBool, tell: 
     Some(hasher.end()?.iter().map(|b| format!("{b:02x}")).collect())
 }
 
+/// The usual number of a file, without telling how far it is.
+pub fn sum_of(path: &[u16], stop: &AtomicBool) -> Option<String> {
+    work_out(path, 256, &Mutex::default(), stop, || {})
+}
+
 /// In groups of eight, which is much easier to compare by eye.
 pub fn in_groups(number: &str) -> String {
     number.as_bytes().chunks(8).map(|c| std::str::from_utf8(c).unwrap_or_default()).collect::<Vec<_>>().join(" ")

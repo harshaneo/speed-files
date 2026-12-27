@@ -115,6 +115,15 @@ fn a_pdf_says_it() {
     assert!(document(&a_pdf(), Path::new("a.pdf"), 5).unwrap().1);
 }
 
+#[test]
+fn a_pdf_says_who_made_it() {
+    use crate::pdf::{Made, made};
+    let mut pdf = a_pdf();
+    pdf.extend(b"\n20 0 obj <</Author(Made \\(Up\\))/Creator<FEFF0DB8D83DDE00>/Producer( )>> endobj\ntrailer <</Root 1 0 R/Info 20 0 R>>\n%%EOF");
+    assert_eq!(made(&pdf), Some(Made { author: Some("Made (Up)".into()), app: Some("\u{db8}\u{1f600}".into()), maker: None }));
+    assert_eq!((made(&a_pdf()), made(b"no pdf")), (Some(Made::default()), None));
+}
+
 /// A drive in a file, with these files in it.
 fn drive(files: &[(&str, Vec<u8>)]) -> Vec<u8> {
     const END: u32 = 0xFFFF_FFFE;

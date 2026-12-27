@@ -11,22 +11,30 @@
 //! 5. Links are taken as links. Nobody ever goes through one to what is on the other side.
 //! 6. Whatever was done can be undone, and done again, by the same rules.
 //! 7. If something does not work, what was there stays there, and the answer says why.
-//! 8. Only turning a photo writes into a file that is there: which side is up, and never the photo itself.
+//! 8. Only turning a photo writes into a file that is there: which side is up, and never the photo itself. Where that
+//!    cannot be said in the file, a whole new one takes its place in one step, with every dot it had.
 
+mod bring;
+pub mod clean;
 mod deflate;
 mod folders;
 mod history;
-mod names;
+mod jpeg;
+pub mod names;
 pub mod net;
-mod photos;
-mod png;
+pub mod notes;
+pub mod paper;
+pub mod photos;
+pub mod png;
 mod windows;
 mod zips;
 
+pub use bring::{News, whats_new};
 pub use folders::Folders;
 pub use history::History;
 pub use windows::take_out_drive;
 pub use names::{MARK, NameTrouble, ending_at, numbered, trouble_with_name};
+pub use photos::{Cut, Way};
 pub use png::Dots;
 
 use speed_base::windows::{Known, known_folder, leads_to};
@@ -37,7 +45,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::windows::ffi::OsStringExt;
 use std::os::windows::fs::{FileTimesExt, FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::time::Duration;
 use windows as win;
@@ -80,8 +88,16 @@ pub enum Job {
     PutBack { what: Vec<(Path, Path)> },
     /// Marks things so that they do not show, or ends that.
     Hide { what: Vec<Path>, on: bool },
-    /// Turns photos by a quarter, to the right or to the left.
-    Turn { what: Vec<Path>, right: bool },
+    /// Turns photos by a quarter, or flips them.
+    Turn { what: Vec<Path>, way: Way },
+    /// Only this part of a photo, as a new one next to it, or in its place. Then the old one goes to the recycle bin.
+    Cut { what: Path, part: Cut, over: bool },
+    /// Into folders in `into`, each with these. A folder that is not there yet is made. `by_itself` if nobody pressed for it.
+    Sort { into: Path, what: Vec<(Vec<u16>, Vec<Path>)>, by_itself: bool },
+    /// Copies what is new in one folder to another one: what that does not have, and what is newer. Nothing is deleted.
+    Bring { from: Path, into: Path },
+    /// New files, made out of others that stay as they are. With a folder, that one is made for them first.
+    Make { what: Vec<New>, folder: Option<(Path, Vec<u16>)>, by: Maker },
     /// Makes one folder like another: these are copied over, and take the place of what had their name.
     /// Then these go away, if all went well. In the folders of `for_good` there is no recycle bin, and the person said
     /// that what is there may be gone for good.
@@ -89,6 +105,33 @@ pub enum Job {
     Undo { steps: Vec<Step> },
     /// The same for the steps that an `Undo` left, so everything is done again.
     Redo { steps: Vec<Step> },
+}
+
+/// A file that is to be made.
+#[derive(Clone, Debug, PartialEq)]
+pub struct New {
+    /// What it is made of. If it does not work, this is what is named.
+    pub from: Path,
+    pub into: Path,
+    pub name: Vec<u16>,
+    /// It keeps the date of what it is made of, so that it stands next to it in a list by date.
+    pub dated: bool,
+}
+
+/// Makes the bytes of the file with this number.
+#[derive(Clone)]
+pub struct Maker(pub Arc<dyn Fn(usize, &Progress) -> Result<Vec<u8>, Why> + Send + Sync>);
+
+impl std::fmt::Debug for Maker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Maker")
+    }
+}
+
+impl PartialEq for Maker {
+    fn eq(&self, other: &Maker) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
 }
 
 /// What is in a new file from the start.
@@ -140,7 +183,7 @@ pub enum Step {
     ReadOnly { at: Path, on: bool },
     /// The same for not showing.
     Hidden { at: Path, on: bool },
-    Turned { at: Path, right: bool },
+    Turned { at: Path, way: Way },
 }
 
 /// Why something was not done.
@@ -180,8 +223,16 @@ pub enum Why {
     Locked,
     /// Packed in a way we do not know.
     OtherZip,
-    /// Only a JPEG has a place to say which side is up.
+    /// Only JPEG and PNG can be turned, flipped and cut without getting worse.
     CannotTurn,
+    /// A picture that is broken, or of a kind that Windows cannot read here.
+    CannotRead,
+    /// It needs a password, or whoever made it wants it to stay as it is.
+    Protected,
+    /// More than fits into memory.
+    TooBig,
+    /// Windows needs this from Microsoft's shop first.
+    FromShop(&'static str),
     /// Windows' own number for it.
     Other(u32),
 }
@@ -212,6 +263,8 @@ pub struct Done {
     pub left: Vec<Step>,
     /// For `Undo` and `Redo`: where something should have gone, and where it is because that name was taken.
     pub elsewhere: Vec<(Path, Path)>,
+    /// What each copy was made of, and where the copy is.
+    pub came: Vec<(Path, Path)>,
 }
 
 impl Done {
@@ -327,6 +380,15 @@ pub fn name_of(path: &[u16]) -> &[u16] {
     path.iter().rposition(|&c| c == SLASH).map_or(path, |i| &path[i + 1..])
 }
 
+/// All that is in a file, as long as it fits into memory.
+pub fn read_whole(path: &[u16]) -> Result<Vec<u8>, Why> {
+    let wrong = |e: std::io::Error| why(number(&e));
+    if fs::metadata(file(path)).map_err(wrong)?.len() > 1 << 30 {
+        return Err(Why::TooBig);
+    }
+    fs::read(file(path)).map_err(wrong)
+}
+
 /// Whether `path` is `folder` or somewhere in it.
 pub fn is_in(path: &[u16], folder: &[u16]) -> bool {
     let folder = folder.strip_suffix(&[SLASH]).unwrap_or(folder);
@@ -434,6 +496,9 @@ pub fn run(job: &Job, rules: &Rules, progress: &Progress) -> Done {
             Err(why) => done.troubles.push(Trouble { path: into.clone(), why }),
         },
         Job::Gather { what, into, name } => gather(what, into, name, rules, progress, &mut done),
+        Job::Sort { into, what, by_itself } => sort(into, what, *by_itself, rules, progress, &mut done),
+        Job::Bring { from, into } => bring::bring(from, into, rules, progress, &mut done),
+        Job::Make { what, folder, by } => make(what, folder.as_ref(), by, progress, &mut done),
         Job::Shortcut { what, into } => {
             for path in what {
                 if progress.stop.load(Relaxed) {
@@ -516,15 +581,20 @@ pub fn run(job: &Job, rules: &Rules, progress: &Progress) -> Done {
                 }
             }
         }
-        Job::Turn { what, right } => {
+        Job::Cut { what, part, over } => {
+            if let Err(why) = cut_photo(what, *part, *over, rules, progress, &mut done) {
+                done.troubles.push(Trouble { path: what.clone(), why });
+            }
+        }
+        Job::Turn { what, way } => {
             progress.all.store(what.len() as u64, Relaxed);
             for path in what {
                 if progress.stop.load(Relaxed) {
                     done.stopped = true;
                     break;
                 }
-                match rules.allow(path).and_then(|()| turn(path, *right)) {
-                    Ok(()) => done.steps.push(Step::Turned { at: path.clone(), right: *right }),
+                match rules.allow(path).and_then(|()| turn(path, *way)) {
+                    Ok(()) => done.steps.push(Step::Turned { at: path.clone(), way: *way }),
                     Err(why) => done.troubles.push(Trouble { path: path.clone(), why }),
                 }
                 progress.files.fetch_add(1, Relaxed);
@@ -578,23 +648,77 @@ fn hide(path: &[u16], on: bool) -> Result<bool, Why> {
     Ok(true)
 }
 
-/// Turns one photo by a quarter. Its dots stay just as they are.
-fn turn(path: &Path, right: bool) -> Result<(), Why> {
-    /// No photo is as big as this.
-    const MOST: u64 = 1 << 30;
+/// No photo is as big as this.
+const BIGGEST_PHOTO: u64 = 1 << 30;
+
+/// Writes a whole file next to this one, under a name that says it is not finished, and reads it again to be sure.
+fn put_beside(path: &Path, bytes: &[u8], date: std::time::SystemTime) -> Result<Path, Why> {
+    let wrong = |e: std::io::Error| why(number(&e));
+    let half = half_name(&parent(path).ok_or(Why::Drive)?.to_vec(), name_of(path));
+    let mut to = fs::File::options().write(true).create_new(true).open(file(&half)).map_err(wrong)?;
+    let written = to.write_all(bytes).and_then(|()| to.sync_all()).and_then(|()| to.set_modified(date)).and_then(|()| fs::read(file(&half)));
+    drop(to);
+    match written {
+        Ok(there) if there == bytes => Ok(half),
+        other => {
+            let _ = fs::remove_file(file(&half));
+            Err(other.map_or_else(wrong, |_| Why::Changed))
+        }
+    }
+}
+
+/// Only this part of a photo, as a new one next to it or in its place.
+fn cut_photo(path: &Path, part: Cut, over: bool, rules: &Rules, progress: &Progress, done: &mut Done) -> Result<(), Why> {
+    let wrong = |e: std::io::Error| why(number(&e));
+    if over {
+        rules.allow(path)?;
+    }
+    let about = fs::symlink_metadata(file(path)).map_err(wrong)?;
+    if !about.is_file() || about.file_size() > BIGGEST_PHOTO {
+        return Err(Why::CannotTurn);
+    }
+    let new = photos::cut(&fs::read(file(path)).map_err(wrong)?, part).ok_or(Why::CannotTurn)?;
+    // The date of the photo stays, so that it is where it was between the others.
+    let half = put_beside(path, &new, about.modified().map_err(wrong)? + Duration::from_secs(2))?;
+    let result = if over {
+        let now = fs::symlink_metadata(file(path)).map_err(wrong);
+        if now.is_ok_and(|now| (now.file_size(), now.last_write_time()) == (about.file_size(), about.last_write_time())) {
+            replace(&Taken { now: half.clone(), wanted: path.clone() }, rules, progress, done).map(|()| {
+                // Nobody ever saw the other name. Undoing puts the new one in the bin, and the old one back.
+                if let Some(Step::Moved { to, .. }) = done.steps.pop() {
+                    done.steps.push(Step::Copied { to });
+                }
+            })
+        } else {
+            Err(Why::Changed)
+        }
+    } else {
+        let name = name_of(path);
+        let end = names::ending_at(name, false);
+        let name = [&name[..end], &" cropped".encode_utf16().collect::<Vec<_>>(), &name[end..]].concat();
+        with_free_name(parent(path).unwrap_or_default(), &name, false, |to| win::rename(&long(&half), &long(to))).map(|(to, _)| done.steps.push(Step::Copied { to }))
+    };
+    if result.is_err() {
+        let _ = fs::remove_file(file(&half));
+    }
+    result
+}
+
+/// Turns or flips one photo. Its dots stay just as they are.
+fn turn(path: &Path, way: Way) -> Result<(), Why> {
     let at = file(path);
     let wrong = |e: std::io::Error| why(number(&e));
     let about = fs::symlink_metadata(&at).map_err(wrong)?;
-    if !about.is_file() || about.file_size() > MOST {
+    if !about.is_file() || about.file_size() > BIGGEST_PHOTO {
         return Err(Why::CannotTurn);
     }
     let before = fs::read(&at).map_err(wrong)?;
-    let turned = photos::turned(&before, right).ok_or(Why::CannotTurn)?;
+    let turned = photos::turned(&before, way).ok_or(Why::CannotTurn)?;
     // For many photos this is the only date they have, so it stays. Only by two seconds is it another one, which is what
     // every app looks at to see that something changed.
     let date = about.modified().map_err(wrong)? + Duration::from_secs(2);
     match turned {
-        photos::Turned::Note { at: place, was, now } => {
+        photos::Turned::Note { at: place, was, now, .. } => {
             let mut photo = fs::File::options().read(true).write(true).open(&at).map_err(wrong)?;
             let mut there = [0; 2];
             photo.seek(SeekFrom::Start(place as u64)).and_then(|_| photo.read_exact(&mut there)).map_err(wrong)?;
@@ -606,15 +730,9 @@ fn turn(path: &Path, right: bool) -> Result<(), Why> {
         }
         photos::Turned::Whole(new) => {
             // Whole and safe next to the old one first. Then the two change places in one step.
-            let half = half_name(&parent(path).ok_or(Why::Drive)?.to_vec(), name_of(path));
-            let written = fs::File::options().write(true).create_new(true).open(file(&half)).and_then(|mut f| {
-                f.write_all(&new)?;
-                f.sync_all()?;
-                f.set_modified(date)
-            });
-            let result = written.map_err(wrong).and_then(|()| {
-                let now = fs::symlink_metadata(&at).map_err(wrong)?;
-                if (now.file_size(), now.last_write_time()) != (about.file_size(), about.last_write_time()) || fs::read(file(&half)).map_err(wrong)? != new {
+            let half = put_beside(path, &new, date)?;
+            let result = fs::symlink_metadata(&at).map_err(wrong).and_then(|now| {
+                if (now.file_size(), now.last_write_time()) != (about.file_size(), about.last_write_time()) {
                     return Err(Why::Changed);
                 }
                 patiently(|| win::take_over(&long(path), &long(&half))).map_err(why)
@@ -926,6 +1044,118 @@ fn gather(what: &[Path], into: &Path, name: &[u16], rules: &Rules, progress: &Pr
     done.steps.insert(0, Step::Made { at });
 }
 
+/// Puts each group into the folder with this name. A folder that is made for nothing goes again.
+/// If nobody pressed for it, what is open waits, and nobody is bothered with what did not work.
+fn sort(into: &Path, what: &[(Vec<u16>, Vec<Path>)], by_itself: bool, rules: &Rules, progress: &Progress, done: &mut Done) {
+    for (name, paths) in what {
+        if progress.stop.load(Relaxed) {
+            break;
+        }
+        let paths: Vec<Path> = paths.iter().filter(|p| !by_itself || is_free(p)).cloned().collect();
+        if paths.is_empty() {
+            continue;
+        }
+        let at = join(into, name);
+        let made = match fs::metadata(file(&at)) {
+            Ok(m) if m.is_dir() => false,
+            Ok(_) => {
+                done.troubles.push(Trouble { path: at, why: Why::Taken });
+                continue;
+            }
+            Err(_) => match new_folder(into, name) {
+                Ok(_) => true,
+                Err(why) => {
+                    done.troubles.push(Trouble { path: at, why });
+                    continue;
+                }
+            },
+        };
+        let before = done.steps.len();
+        if made {
+            done.steps.push(Step::Made { at: at.clone() });
+        }
+        place_all(&paths, &at, true, rules, progress, done);
+        if made && done.steps.len() == before + 1 && fs::remove_dir(file(&at)).is_ok() {
+            done.steps.pop();
+        }
+    }
+    done.stopped = progress.stop.load(Relaxed);
+    if by_itself {
+        done.troubles.clear();
+    }
+}
+
+/// Whether nobody has it open right now, such as a browser that is still loading it.
+fn is_free(path: &Path) -> bool {
+    fs::File::options().read(true).share_mode(0).open(file(path)).is_ok()
+}
+
+/// So many are made at the same time. Each may need a lot of memory.
+const MAKERS: usize = 3;
+
+/// Makes new files. Each is whole and checked before it gets its name.
+fn make(what: &[New], folder: Option<&(Path, Vec<u16>)>, by: &Maker, progress: &Progress, done: &mut Done) {
+    let own = match folder.map(|(into, name)| new_folder(into, name).map(|m| m.0).map_err(|why| (into, why))) {
+        None => None,
+        Some(Ok(at)) => Some(at),
+        Some(Err((into, why))) => return done.troubles.push(Trouble { path: into.clone(), why }),
+    };
+    progress.all.store(what.len() as u64, Relaxed);
+    let next = AtomicUsize::new(0);
+    let results: Mutex<Vec<(usize, Result<Path, Why>)>> = Mutex::default();
+    let help = || {
+        while progress.goes_on() {
+            let n = next.fetch_add(1, Relaxed);
+            let Some(one) = what.get(n) else { break };
+            progress.begin(&one.from);
+            let made = by.0(n, progress).and_then(|bytes| if progress.stop.load(Relaxed) { Err(Why::Stopped) } else { Ok(bytes) }).and_then(|bytes| {
+                let date = fs::metadata(file(&one.from)).ok().filter(|_| one.dated).and_then(|m| m.modified().ok()).unwrap_or_else(std::time::SystemTime::now);
+                put_beside(&join(own.as_ref().unwrap_or(&one.into), &one.name), &bytes, date)
+            });
+            results.lock().unwrap().push((n, made));
+            progress.files.fetch_add(1, Relaxed);
+        }
+    };
+    let helpers = MAKERS.min(what.len()).min(std::thread::available_parallelism().map_or(1, |n| n.get().div_ceil(2)));
+    if helpers > 1 {
+        std::thread::scope(|s| (0..helpers).for_each(|_| drop(s.spawn(help))));
+    } else {
+        help();
+    }
+    // They get their names in the order in which they were asked for, or the numbers would be mixed up.
+    let mut results = results.into_inner().unwrap();
+    results.sort_by_key(|r| r.0);
+    if let Some(at) = &own {
+        done.steps.push(Step::Made { at: at.clone() });
+    }
+    for (n, made) in results {
+        let one = &what[n];
+        let named = made.and_then(|half| {
+            let into = own.as_ref().unwrap_or(&one.into);
+            let named = if names::trouble_with_name(&one.name).is_some() { Err(Why::BadName) } else { with_free_name(into, &one.name, false, |to| win::rename(&long(&half), &long(to))) };
+            if named.is_err() {
+                let _ = fs::remove_file(file(&half));
+            }
+            named
+        });
+        match named {
+            Ok((to, numbered)) => {
+                done.numbered += numbered as usize;
+                done.steps.push(Step::Copied { to });
+            }
+            Err(Why::Stopped) => {}
+            Err(why) => done.troubles.push(Trouble { path: one.from.clone(), why }),
+        }
+    }
+    done.stopped = progress.stop.load(Relaxed);
+    if let Some(at) = own
+        && done.steps.len() == 1
+        && fs::remove_dir(file(&at)).is_ok()
+    {
+        done.steps.clear();
+    }
+}
+
 /// "plan.lnk" for "plan.txt". It leads to the thing, which stays where it is.
 fn shortcut(path: &Path, into: &Path) -> Result<(Path, bool), Why> {
     let folder = fs::symlink_metadata(file(path)).map_err(|e| why(number(&e)))?.is_dir();
@@ -1146,6 +1376,9 @@ fn carry_over(picked: &[(&Path, Vec<Thing>)], into: &Path, moving: bool, progres
                     done.numbered += *numbered as usize;
                 } else {
                     done.note(*numbered, to, join(into, name_of(path)));
+                }
+                if !moving {
+                    done.came.push((path.to_vec(), to.clone()));
                 }
                 done.steps.push(if moving { Step::Moved { from: path.to_vec(), to: to.clone() } } else { Step::Copied { to: to.clone() } });
             }
@@ -1523,7 +1756,7 @@ fn undo(steps: &[Step], rules: &Rules, progress: &Progress, done: &mut Done) {
             }
             Step::ReadOnly { at, on } => (at, rules.allow(at).and_then(|()| read_only(at, !on)).map(|_| (Step::ReadOnly { at: at.clone(), on: !on }, at, at.clone()))),
             Step::Hidden { at, on } => (at, rules.allow(at).and_then(|()| hide(at, !on)).map(|_| (Step::Hidden { at: at.clone(), on: !on }, at, at.clone()))),
-            Step::Turned { at, right } => (at, rules.allow(at).and_then(|()| turn(at, !right)).map(|()| (Step::Turned { at: at.clone(), right: !right }, at, at.clone()))),
+            Step::Turned { at, way } => (at, rules.allow(at).and_then(|()| turn(at, way.back())).map(|()| (Step::Turned { at: at.clone(), way: way.back() }, at, at.clone()))),
             Step::Made { at } => (at, fs::remove_dir(file(at)).map(|()| (Step::Removed { at: at.clone() }, at, at.clone())).map_err(|e| why(number(&e)))),
             Step::Removed { at } => (at, parent(at).ok_or(Why::Drive).and_then(|into| new_folder(into, name_of(at))).map(|(new, _)| (Step::Made { at: new.clone() }, at, new))),
         };

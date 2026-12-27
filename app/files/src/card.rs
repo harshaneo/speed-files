@@ -113,6 +113,7 @@ pub fn icon_of_place(pane: &Pane, index: &Index) -> Icon {
         Place::Twice(_) => kinds::TWICE,
         Place::Hollow(_) => kinds::HOLLOW,
         Place::Gone(_) => kinds::GONE,
+        Place::Grown(_) => kinds::BIGGEST,
         Place::Label(n) => kinds::label(*n).icon,
         Place::Compare(..) => kinds::COMPARE,
         Place::Zip(_, inside) if inside.is_empty() => kinds::file(Kind::Zip),
@@ -313,8 +314,8 @@ impl Files {
                 card.facts.push(("In the bin", say::count(binned)));
                 return card;
             }
-            Place::Hollow(_) | Place::Label(_) => {
-                card.facts.push((if let Place::Label(_) = pane.place { "Things" } else { "Folders" }, say::count(page.rows.len())));
+            Place::Hollow(_) | Place::Label(_) | Place::Grown(_) => {
+                card.facts.push((if let Place::Label(_) | Place::Grown(_) = pane.place { "Things" } else { "Folders" }, say::count(page.rows.len())));
                 return card;
             }
             Place::Compare(..) => {

@@ -176,6 +176,11 @@ pub fn read(name: &str) -> Option<Vec<u8>> {
     fs::read(file(name)?).ok()
 }
 
+/// When one of our files was written last.
+pub fn changed(name: &str) -> Option<std::time::SystemTime> {
+    fs::metadata(file(name)?).ok()?.modified().ok()
+}
+
 /// The old one stays until the new one is whole, whatever happens in between.
 pub fn write(name: &str, bytes: &[u8]) -> bool {
     let Some(file) = file(name) else { return false };
@@ -208,6 +213,12 @@ pub fn load_stick(serial: u32) -> Option<Vec<u8>> {
     read(&stick(serial))
 }
 
+/// The lists of all of them, by their serial numbers.
+pub fn all_sticks() -> Vec<(u32, Vec<u8>)> {
+    let serial = |file: &PathBuf| u32::from_str_radix(file.file_stem()?.to_str()?.rsplit(' ').next()?, 16).ok();
+    sticks().into_iter().filter_map(|file| Some((serial(&file)?, fs::read(&file).ok()?))).collect()
+}
+
 pub fn save_stick(serial: u32, list: &[u8]) -> bool {
     let done = write(&stick(serial), list);
     sticks().iter().skip(MOST_STICKS).for_each(|old| {
@@ -220,6 +231,12 @@ pub fn forget_sticks() {
     sticks().iter().for_each(|old| {
         let _ = fs::remove_file(old);
     });
+}
+
+pub fn remove(name: &str) {
+    if let Some(file) = file(name) {
+        let _ = fs::remove_file(file);
+    }
 }
 
 /// Where the list of the drives is.

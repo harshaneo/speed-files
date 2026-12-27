@@ -9,6 +9,8 @@ use crate::draw::{EDGE, PLAIN, SMALL, Scene, TALL, ease, number, scroll_bar};
 use crate::hands::{Ask, Do, text};
 use crate::know::{self, Known, State};
 use crate::number::{Number, in_groups};
+use crate::origin::Origin;
+use crate::virus::Check;
 use crate::page::{Place, drive_name};
 use crate::{Act, Files, key, say, twice};
 use speed_base::index::{FOLDER, Index};
@@ -32,6 +34,35 @@ pub enum Part {
     Fact(&'static str, String),
     /// A file, a folder or a drive, with a short note under its name and how big it is.
     Thing { name: String, note: String, amount: String, bar: Option<f32> },
+    /// A line that can be pressed. With `on` it is a choice that is made or not.
+    Choice { on: Option<bool>, one: bool, name: String, note: String, amount: String, bar: Option<f32>, act: Act },
+    /// Black and white squares, so many in a row, and the words under them. A phone reads them.
+    Squares { side: usize, dark: Vec<bool>, says: String },
+}
+
+impl Part {
+    /// One of the lines that can be picked, by its number.
+    pub fn choice(on: bool, name: impl Into<String>, note: impl Into<String>, amount: impl Into<String>, n: usize) -> Part {
+        Part::Choice { on: Some(on), one: false, name: name.into(), note: note.into(), amount: amount.into(), bar: None, act: Act::Do(Do::Tick(n)) }
+    }
+
+    /// One of a few, of which one counts.
+    pub fn one_of(on: bool, name: impl Into<String>, note: impl Into<String>, n: usize) -> Part {
+        Part::Choice { on: Some(on), one: true, name: name.into(), note: note.into(), amount: String::new(), bar: None, act: Act::Do(Do::Tick(n)) }
+    }
+
+    /// A line that does something when it is pressed.
+    pub fn line(name: impl Into<String>, note: impl Into<String>, amount: impl Into<String>, n: usize) -> Part {
+        Part::Choice { on: None, one: false, name: name.into(), note: note.into(), amount: amount.into(), bar: None, act: Act::Do(Do::Tick(n)) }
+    }
+}
+
+/// A dialog that knows itself what its lines and buttons do. All of them are `Do::Tick` with a number.
+pub trait Dialog {
+    /// None closes it.
+    fn sheet(&self, files: &Files) -> Option<Sheet>;
+    /// The line or the button with this number was pressed. True closes the dialog.
+    fn press(&mut self, n: usize, files: &mut Files) -> bool;
 }
 
 /// A whole dialog.
@@ -56,6 +87,12 @@ pub enum Talk {
     Slow(Watching),
     /// The number that belongs to one file.
     Number(Number),
+    /// Where one file or folder is from.
+    Origin(Origin),
+    /// Whether there are viruses in something.
+    Check(Check),
+    /// One that knows itself what to do.
+    Own(Box<dyn Dialog>),
 }
 
 /// How the dialog stands on the screen.
@@ -72,7 +109,11 @@ pub struct Shown {
     tall: f32,
     /// Where the keys were before.
     was: Act,
+    /// Everything the keys can reach: the lines that can be pressed, then the buttons.
     buttons: Vec<Act>,
+    lines: usize,
+    /// The keys went to a line, so it has to be in view.
+    follow: bool,
 }
 
 /// Things that something is about to happen to, counted when it is asked: the biggest first.
@@ -229,6 +270,18 @@ impl Files {
         self.window.redraw();
     }
 
+    /// A line or a button of a dialog that knows itself what it does.
+    pub fn press_talk(&mut self, n: usize) {
+        if let Some(Talk::Own(mut own)) = self.talk.take() {
+            let over = own.press(n, self);
+            // It may have opened another one, which then takes its place.
+            if !over && self.talk.is_none() {
+                self.talk = Some(Talk::Own(own));
+            }
+        }
+        self.window.redraw();
+    }
+
     /// Measures what the drives and we do, from now on.
     fn watch_drives(&self) -> Watching {
         let through = self.shelf.drives().iter().map(|d| if d.kind == DriveKind::Network { Through::Network } else { Through::Drive(d.letter, drive_name(d), d.kind) }).collect();
@@ -299,7 +352,7 @@ impl Files {
                 }
                 Ask::Memory(seen) => {
                     let mut parts = vec![Part::Words("When something is deleted, moved or gets another name, Speed Files keeps its name, where it was, its size and its dates. It never keeps what is in a file.".into())];
-                    parts.push(Part::Words("All of it stays on this PC. For drives you pull out it keeps a list of the names on them, to see what went in the meantime. Forgetting takes those lists away too.".into()));
+                    parts.push(Part::Words("All of it stays on this PC. For drives you pull out it keeps a list of the names on them, to see what went in the meantime. For \u{201c}Where is this from?\u{201d} it keeps from where to where you copied and moved things with it. For “What filled my drive?” it notes once a day how big your big folders are. Forgetting takes all of that away too.".into()));
                     let on = self.view.diary.is_on();
                     parts.push(Part::Words(match seen {
                         _ if !on => "Right now nothing is remembered. The page only shows what is in the recycle bin.".into(),
@@ -399,7 +452,38 @@ impl Files {
                 Sheet { which: 7, title: title.into(), parts, buttons }
             }
             Talk::Slow(watch) => self.slow_sheet(watch)?,
+            Talk::Own(own) => own.sheet(self)?,
             Talk::Number(number) => number_sheet(number),
+            Talk::Origin(origin) => {
+                let title = format!("Where is {} from?", say::cut(&text(name_of(&origin.path)), 60));
+                let mut buttons = vec![act("Close", Do::Hide)];
+                let parts = match origin.found() {
+                    None => vec![Part::Words("Looking at what is written down about it.".into())],
+                    Some(report) => {
+                        if report.address.is_some() {
+                            buttons.push(act("Copy the address", Do::CopyOrigin));
+                        }
+                        report.parts
+                    }
+                };
+                Sheet { which: 14, title, parts, buttons }
+            }
+            Talk::Check(check) => {
+                let mut buttons = vec![act(if check.is_over() { "Close" } else { "Stop" }, Do::Hide)];
+                if check.is_over() {
+                    let bad = check.bad().len();
+                    if bad > 0 {
+                        buttons.push(act(if bad == 1 { "Put it in the recycle bin" } else { "Put them in the recycle bin" }, Do::BinBad));
+                    }
+                    if check.is_file() {
+                        buttons.push(act("Ask VirusTotal", Do::AskWebsite));
+                    }
+                    if check.has_second() {
+                        buttons.push(act("Second opinion", Do::AskSecond));
+                    }
+                }
+                Sheet { which: 15, title: check.title(), parts: check.parts(), buttons }
+            }
         })
     }
 
@@ -507,18 +591,20 @@ impl Files {
                 }
             }
             Some(sheet) => {
-                let buttons: Vec<Act> = sheet.buttons.iter().map(|b| b.1).collect();
+                let first = sheet.buttons[0].1;
+                let lines = || sheet.parts.iter().filter_map(|p| if let Part::Choice { act, .. } = p { Some(*act) } else { None });
+                let buttons: Vec<Act> = lines().chain(sheet.buttons.iter().map(|b| b.1)).collect();
                 if self.shown.as_ref().is_none_or(|s| s.which != sheet.which) {
                     let was = self.shown.take().map_or(self.focus, |s| s.was);
-                    self.shown = Some(Shown { which: sheet.which, since: Instant::now(), scroll: 0.0, far: 0.0, view: Rect::default(), handle: (0.0, 0.0), tall: 0.0, was, buttons: Vec::new() });
+                    self.shown = Some(Shown { which: sheet.which, since: Instant::now(), scroll: 0.0, far: 0.0, view: Rect::default(), handle: (0.0, 0.0), tall: 0.0, was, buttons: Vec::new(), lines: 0, follow: false });
                     self.hands.menu = None;
-                    self.focus = buttons[0];
+                    self.focus = first;
                 }
                 if !buttons.contains(&self.focus) {
-                    self.focus = buttons[0];
+                    self.focus = first;
                 }
                 if let Some(shown) = &mut self.shown {
-                    shown.buttons = buttons;
+                    (shown.buttons, shown.lines) = (buttons, lines().count());
                 }
             }
         }
@@ -533,7 +619,10 @@ impl Files {
             let now = shown.buttons.iter().position(|b| *b == self.focus).unwrap_or(0);
             shown.buttons[(now + if back { n - 1 } else { 1 }) % n]
         };
+        shown.follow = true;
         match k {
+            key::UP | key::DOWN if shown.lines > 0 => self.focus = step(k == key::UP),
+            32 if shown.buttons[..shown.lines].contains(&self.focus) => self.act(self.focus, Default::default()),
             key::ESCAPE => self.end_talk(),
             key::ENTER => self.act(self.focus, Default::default()),
             key::TAB => self.focus = step(shift),
@@ -557,6 +646,7 @@ impl Files {
 
     pub fn talk_wheel(&mut self, by: f32) {
         if let Some(shown) = &mut self.shown {
+            shown.follow = false;
             shown.scroll = (shown.scroll + by * 76.0).clamp(0.0, shown.far);
             self.window.redraw();
         }
@@ -710,7 +800,82 @@ fn piece(s: &mut Scene, part: &Part, x: f32, y: f32, w: f32, first: bool, draw: 
             }
             tall
         }
+        Part::Choice { .. } => choice(s, part, x, y, w, draw),
+        Part::Squares { side, dark, says } => squares(s, *side, dark, says, x, y, w, draw),
     }
+}
+
+/// The box in front of a line that can be picked, and the room it takes.
+const BOX: f32 = 22.0;
+const BESIDE: f32 = 36.0;
+
+/// A line that can be pressed. The whole of it, not only the box.
+fn choice(s: &mut Scene, part: &Part, x: f32, y: f32, w: f32, draw: bool) -> f32 {
+    let Part::Choice { on, one, name, note, amount, bar, act } = part else { return 0.0 };
+    let left = if on.is_some() { BESIDE } else { 0.0 };
+    let right = s.p.words(&wide(amount), PLAIN, Some((w * 0.4, 1)));
+    let room = w - left - if amount.is_empty() { 0.0 } else { right.w + 20.0 };
+    let words = s.p.words(&wide(name), PLAIN, Some((room, 1)));
+    let under = (!note.is_empty()).then(|| s.p.words(&wide(note), SMALL, Some((w - left, 0))));
+    let bars = if bar.is_some() { 18.0 } else { 0.0 };
+    let tall = (words.h + bars + under.as_ref().map_or(0.0, |u| u.h + 1.0) + 14.0).max(40.0).round();
+    if !draw {
+        return tall;
+    }
+    let r = rect(x - 8.0, y, w + 16.0, tall);
+    let (ink, soft) = (s.c.ink, s.c.soft);
+    if s.over == Some(*act) {
+        s.p.fill(r, s.c.hover);
+    }
+    let mut top = y + (tall - words.h - bars - under.as_ref().map_or(0.0, |u| u.h + 1.0)) / 2.0;
+    if let Some(on) = on {
+        let square = rect(x, (top + (words.h - BOX) / 2.0).round(), BOX, BOX);
+        if *one {
+            s.p.frame(square, 2.0, if *on { s.c.hand } else { soft });
+            if *on {
+                s.p.fill(rect(square.x + 6.0, square.y + 6.0, BOX - 12.0, BOX - 12.0), s.c.hand);
+            }
+        } else if *on {
+            s.p.fill(square, s.c.hand);
+            s.check(square.x + BOX / 2.0, square.y + BOX / 2.0, 1.0, s.c.on);
+        } else {
+            s.p.frame(square, 2.0, soft);
+        }
+    }
+    s.p.write(&words, x + left, top, ink);
+    s.p.write(&right, x + w - right.w, top, ink);
+    if on.is_none() && (bar.is_none() || s.over == Some(*act)) {
+        s.p.line(x, top + words.baseline + 7.0, words.w, 2.0, ink);
+    }
+    top += words.h;
+    if let Some(part) = bar {
+        let colours = (s.c.rest, s.c.hand);
+        s.bar(rect(x + left, top + 4.0, w - left, 10.0), *part, colours);
+        top += bars;
+    }
+    if let Some(under) = &under {
+        s.p.write(under, x + left, top + 1.0, soft);
+    }
+    s.show_focus(r, *act, ink);
+    s.spot(r, *act);
+    let all = [&name[..], amount, note].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(". ");
+    s.hear(r, Some(*act), number((*act, name)), Thing { role: match (on, one) { (None, _) => Role::Button, (_, true) => Role::Choice, _ => Role::Tick }, name: all, on: *on, ..Thing::default() });
+    tall
+}
+
+/// How tall the squares are drawn. A phone reads them best on white, with white around them.
+fn squares(s: &mut Scene, side: usize, dark: &[bool], says: &str, x: f32, y: f32, w: f32, draw: bool) -> f32 {
+    let one = (260.0 / (side + 8) as f32).floor().max(3.0);
+    let all = one * (side + 8) as f32;
+    if draw {
+        let r = rect((x + (w - all) / 2.0).round(), y.round() + 8.0, all, all);
+        s.p.fill(r, 0xFFFFFF);
+        for (n, _) in dark.iter().enumerate().filter(|d| *d.1) {
+            s.p.fill(rect(r.x + (n % side + 4) as f32 * one, r.y + (n / side + 4) as f32 * one, one, one), 0x000000);
+        }
+        s.hear_words(r, says);
+    }
+    all + 16.0
 }
 
 /// Draws the dialog on top of everything.
@@ -752,7 +917,18 @@ pub fn draw(s: &mut Scene, sheet: &Sheet, shown: &mut Shown, w: f32, h: f32) {
 
     let view = rect(r.x + 4.0, r.y + above, r.w - 8.0, (r.bottom() - foot - r.y - above).max(0.0));
     shown.far = (body + 20.0 - view.h).max(0.0);
-    shown.scroll = shown.scroll.min(shown.far);
+    if std::mem::take(&mut shown.follow) {
+        // The line the keys are on comes into view.
+        let mut at = 0.0;
+        for (n, part) in sheet.parts.iter().enumerate() {
+            let tall = piece(s, part, 0.0, 0.0, inner, n == 0, false);
+            if matches!(part, Part::Choice { act, .. } if s.focus == Some(*act)) {
+                shown.scroll = shown.scroll.min(at).max(at + tall + 8.0 - view.h);
+            }
+            at += tall;
+        }
+    }
+    shown.scroll = shown.scroll.clamp(0.0, shown.far);
     shown.view = view;
     let room = std::mem::replace(&mut s.room, view);
     s.p.clip(view);

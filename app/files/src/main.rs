@@ -6,6 +6,9 @@
 mod about;
 mod big;
 mod card;
+mod clean;
+mod book;
+mod crop;
 mod cause;
 mod compare;
 mod crash;
@@ -17,6 +20,7 @@ mod drawings;
 mod elsewhere;
 mod field;
 mod glance;
+mod grow;
 mod hands;
 mod inside;
 mod kept;
@@ -26,22 +30,30 @@ mod items;
 mod more;
 mod number;
 mod one;
+mod origin;
 mod page;
 mod past;
 mod panel;
+mod phone;
 mod pasted;
 mod read;
+mod rules;
 mod say;
 mod shape;
+mod squares;
+mod stick;
 mod tabs;
 mod talk;
+mod tidy;
+mod turn;
 mod tools;
 mod twice;
+mod virus;
 
 use field::Field;
 use hands::{Do, Hands};
 use page::{Filter, Page, Place, Search, Sort, View};
-use speed_change::{Job, Progress, Rules, Step, is_in, join, name_of, parent};
+use speed_change::{Job, Progress, Rules, Step, Way, is_in, join, name_of, parent};
 use speed_base::index::{FOLDER, Id, Index, LINK, TOP};
 use speed_base::shelf::{Keeping, Sticks, Shelf};
 use speed_base::windows::leads_to;
@@ -95,6 +107,8 @@ enum Act {
     Slide(usize),
     /// The empty part of a pane.
     Pane(usize),
+    /// A photo that is being cut, with the frame over it.
+    Frame,
     NewTab,
     Tab(usize),
     Shut(usize),
@@ -556,6 +570,13 @@ struct Files {
     hands: Hands,
     /// The dialog that is open, and how it stands on the screen.
     talk: Option<talk::Talk>,
+    /// A photo that is being cut.
+    crop: Option<crop::Crop>,
+    /// The pages of a PDF, instead of the list.
+    book: Option<book::Book>,
+    /// What it does by itself, because the person said so once.
+    tidying: tidy::Tidying,
+    sticks: stick::Sticks,
     shown: Option<talk::Shown>,
 }
 
@@ -612,11 +633,18 @@ impl Files {
             title: Vec::new(),
             hands: Hands::default(),
             talk: None,
+            crop: None,
+            book: None,
+            tidying: tidy::Tidying::new(),
+            sticks: stick::Sticks::default(),
             shown: None,
         };
         files.view.diary.open(files.shelf.clone(), files.view.net.clone(), move || bell.ring());
         let bell = files.window.bell();
         files.view.net.open(files.shelf.clone(), move || bell.ring());
+        if !guest {
+            files.view.growth.open(files.shelf.clone());
+        }
         files.arrived();
         files
     }
@@ -635,7 +663,7 @@ impl Files {
     /// After any change of place: tell the shelf what is on the screen, so it keeps that right first.
     fn arrived(&mut self) {
         self.stale = true;
-        self.big = None;
+        (self.big, self.crop, self.book) = (None, None, None);
         self.opened = None;
         self.said.clear();
         (self.hands.menu, self.hands.naming) = (None, None);
@@ -711,6 +739,9 @@ impl Files {
         }
         if let Place::Hollow(_) = pane.place {
             pane.sort = Sort::Name;
+        }
+        if let Place::Grown(_) = pane.place {
+            pane.filter.time = Some(page::Since::Week);
         }
         (pane.field, pane.addressing) = (Field::default(), false);
         pane.start();
@@ -1002,7 +1033,7 @@ impl Files {
             self.turn_to(pane);
         }
         match act {
-            Act::Field(_) | Act::Bar(_) | Act::Slide(_) | Act::Panel | Act::Said | Act::Name | Act::Sheet | Act::Rail => {}
+            Act::Field(_) | Act::Bar(_) | Act::Slide(_) | Act::Panel | Act::Said | Act::Name | Act::Sheet | Act::Rail | Act::Frame => {}
             // A press beside it closes what only tells something. A question wants an answer.
             Act::Around if self.hands.ask.is_some() => {}
             Act::Around => self.end_talk(),
@@ -1087,7 +1118,12 @@ impl Files {
             }
             Act::To(pane, what) => {
                 self.focus = Act::Row(pane, self.tabs[self.tab].panes[pane].held);
-                self.do_in_hand(what);
+                // While one thing fills the window it is about that one, whatever is picked behind it.
+                let shown = self.me().card.path.clone();
+                match shown.filter(|_| self.big.is_some()) {
+                    Some(path) => self.do_to(what, vec![path]),
+                    None => self.do_in_hand(what),
+                }
             }
             Act::EndFind => {
                 self.end_find();
@@ -1156,6 +1192,11 @@ impl Files {
         }
         self.window.point(match over {
             _ if self.hands.drag.is_some() => Pointer::Arrow,
+            Some(Act::Frame) => match (&self.crop, &self.book) {
+                (Some(crop), _) => crop.pointer(self.mouse.0, self.mouse.1),
+                (_, Some(book)) => book.pointer(self.mouse.0, self.mouse.1),
+                _ => Pointer::Arrow,
+            },
             Some(Act::Field(_) | Act::Address(_) | Act::Find(_) | Act::Name) => Pointer::Text,
             Some(Act::Pane(_) | Act::Panel | Act::Row(..) | Act::Said | Act::Menu | Act::Bar(_) | Act::Look(_) | Act::Slide(_) | Act::Sheet | Act::Around | Act::Rail | Act::Minimise | Act::Maximise | Act::Close) | None => Pointer::Arrow,
             _ => Pointer::Hand,
@@ -1275,6 +1316,13 @@ impl Files {
         self.window.redraw();
         match spot {
             Some(Act::Row(..)) => self.may_drag((x, y)),
+            Some(Act::Frame) => {
+                if let Some(crop) = &mut self.crop {
+                    crop.down(x, y);
+                } else if let Some(book) = &mut self.book {
+                    book.down(x, y);
+                }
+            }
             Some(Act::Bar(pane)) => {
                 self.turn_to(pane);
                 let (top, tall) = self.me().handle();
@@ -1583,6 +1631,9 @@ impl Files {
         self.caret_since = Instant::now();
         self.window.redraw();
         self.spaced = false;
+        if self.crop.is_some() && self.crop_key(k, held) || self.book.is_some() && self.book_key(k, held) {
+            return;
+        }
         if self.big.is_some() && self.hands.ask.is_none() && self.big_key(k, held) {
             return;
         }
@@ -1678,7 +1729,7 @@ impl Files {
             (0x4E, true) => self.do_it(if held.shift { Do::NewFolder } else { Do::NewWindow }), // N
             (key::F11, _) => self.window.cover_all(),
             (0x50, true) => self.do_it(Do::Print), // P
-            (0x52, true) => self.do_it(Do::Turn(!held.shift)), // R
+            (0x52, true) => self.do_it(Do::Turn(if held.shift { Way::Left } else { Way::Right })), // R
             (key::BACKSPACE, _) if empty => {
                 if !again && !self.me().addressing {
                     self.step(true);
@@ -1774,6 +1825,12 @@ impl Files {
         }
         if self.hands.naming.is_some() {
             return self.name_typed(&[c]);
+        }
+        if self.crop.is_some() || self.book.is_some() {
+            if c == 32 && matches!(self.focus, Act::Do(_)) {
+                self.act(self.focus, Held::default());
+            }
+            return;
         }
         // On a row, the space bar shows it big, or picks it while you are picking. On a button, it presses it.
         if c == 32 && std::mem::take(&mut self.spaced) {
@@ -2005,6 +2062,12 @@ impl App for Files {
                     self.hover();
                 } else if let Some(Act::Bar(pane)) = self.pressed {
                     self.drag_bar(pane, y);
+                } else if let (Some(Act::Frame), Some(crop)) = (self.pressed, &mut self.crop) {
+                    crop.drag(x, y);
+                    self.window.redraw();
+                } else if let (Some(Act::Frame), Some(book)) = (self.pressed, &mut self.book) {
+                    book.drag(x, y);
+                    self.window.redraw();
                 } else if let Some(Act::Slide(pane)) = self.pressed {
                     self.slide(pane, y);
                 } else if let Some(Act::Field(_) | Act::Name) = self.pressed {
@@ -2025,6 +2088,12 @@ impl App for Files {
             Event::Up { x, y, held } => {
                 let pressed = self.pressed.take();
                 self.window.redraw();
+                if let Some(crop) = &mut self.crop {
+                    crop.up();
+                }
+                if let Some(book) = &mut self.book {
+                    book.up();
+                }
                 if self.drop_it() {
                     return;
                 }
@@ -2034,6 +2103,7 @@ impl App for Files {
                     self.opened = None;
                     match act {
                         Act::Row(pane, row) => self.click_row(pane, row, held),
+                        Act::Do(Do::Leaf(n)) => self.leaf(n, held.shift),
                         Act::Place(..) | Act::Open(_) | Act::Way(..) => self.act(act, held),
                         act => self.act(act, Held::default()),
                     }
@@ -2041,6 +2111,12 @@ impl App for Files {
             }
             Event::Lost => {
                 self.pressed = None;
+                if let Some(crop) = &mut self.crop {
+                    crop.up();
+                }
+                if let Some(book) = &mut self.book {
+                    book.up();
+                }
                 self.drag_lost();
             }
             Event::Wheel { x, y, by, held } => {
@@ -2050,6 +2126,13 @@ impl App for Files {
                 }
                 if self.hands.menu.is_none() && self.wheel_reads(x, y, by) {
                     return;
+                }
+                if self.crop.is_some() {
+                    return;
+                }
+                if let Some(book) = &mut self.book {
+                    book.wheel(by);
+                    return self.window.redraw();
                 }
                 if let Some(gone) = self.big {
                     // One click of the wheel is one thing further.
@@ -2111,8 +2194,12 @@ impl App for Files {
                     self.tell(words);
                 }
                 self.hear();
+                self.crop_heard();
+                self.book_heard();
                 self.others_heard();
                 self.name_the_app();
+                self.tidy_up();
+                self.meet_sticks();
                 self.stale = true;
                 self.window.redraw();
             }
@@ -2241,15 +2328,18 @@ fn main() {
     let mut ours = None;
     open_window("Speed Files", [1240.0, 860.0], [480.0, 420.0], |window| {
         let files = Files::new(window, place, guest);
-        ours = Some((files.shelf.clone(), files.keeper.clone(), files.view.diary.clone()));
+        ours = Some((files.shelf.clone(), files.keeper.clone(), files.view.diary.clone(), files.view.origins.clone(), files.view.growth.clone()));
         Box::new(files)
     });
     // The window is gone by now, so nobody waits for this.
-    if let Some((shelf, keeper, diary)) = ours {
+    if let Some((shelf, keeper, diary, origins, growth)) = ours {
         keeper.finish();
+        origins.close(&shelf.drives());
         diary.put_away(&shelf);
+        growth.note(&shelf);
         shelf.put_away();
     }
+    speed_window::leave()
 }
 
 #[cfg(test)]

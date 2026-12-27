@@ -6,7 +6,28 @@
 mod shape;
 mod windows;
 
-pub use windows::{Bell, Contrast, Paint, Picture, Pictures, Pointer, Want, Window, Words, contrast_wanted, extras_of, facts_of, let_in_front, Copied, print_file, ask_admin, run_as_admin, copy_files, copy_text, dark_wanted, fonts_from, forget_files, has_files, has_picture, has_text, motion_wanted, open_window, open_with, paste_files, paste_picture, paste_text, put_on_desktop, run_file, start_of_text, when_it_breaks};
+pub use windows::{picture_about, picture_as, Bell, Contrast, Paint, Picture, Pictures, Pointer, Want, Window, Words, contrast_wanted, extras_of, facts_of, seal_of, Shield, guards, unlisted_guard, virus_list_date, let_in_front, Copied, print_file, ask_admin, run_as_admin, run_with_right, copy_files, copy_text, dark_wanted, fonts_from, forget_files, has_files, has_picture, has_text, motion_wanted, open_window, leave, open_with, paste_files, paste_picture, paste_text, put_on_desktop, run_file, start_of_text, when_it_breaks};
+
+/// What a picture is turned into.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Shape {
+    Jpg,
+    Png,
+    /// A PNG that cannot be seen through, for a page of paper.
+    Paper,
+}
+
+/// A picture as a file, and what is known of it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Made {
+    pub bytes: Vec<u8>,
+    pub wide: u32,
+    pub high: u32,
+    /// So many pictures are in the file it comes from. A film of pictures (GIF) and a scan can have more.
+    pub pages: u32,
+    /// The colours it means (an ICC profile). Empty if they are the usual ones.
+    pub colours: Vec<u8>,
+}
 
 /// Something that Windows or another app adds to a right click.
 #[derive(Clone, Debug, PartialEq)]
@@ -30,9 +51,35 @@ pub struct Facts {
     pub taken: Option<u64>,
     pub title: Option<String>,
     pub author: Option<String>,
+    /// Who saved it the last time, and the app and the company it was made in.
+    pub saved_by: Option<String>,
+    pub app: Option<String>,
+    pub company: Option<String>,
     pub owner: Option<String>,
     /// All who may change it.
     pub may: Vec<String>,
+}
+
+/// An antivirus program, as Windows knows it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Guard {
+    pub name: String,
+    pub on: bool,
+    /// Whether its list of viruses is new enough, as it says itself.
+    pub fresh: bool,
+}
+
+/// Who put their name to a program, so that nobody can change it without that being seen.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Seal {
+    /// There is none, or it is kept somewhere else, as for most of Windows itself.
+    None,
+    /// It is whole, and Windows trusts whoever it is.
+    Good(String),
+    /// The file was changed after it was signed.
+    Broken,
+    /// Windows does not know them, or does not trust them any more.
+    Doubtful(String),
 }
 
 /// A place on the screen. Sizes are the same on every screen; sharper screens just use more dots for them.
@@ -140,6 +187,8 @@ pub enum Role {
     Button,
     /// One of a few, of which one is on.
     Choice,
+    /// Something that can be ticked, whatever else is ticked.
+    Tick,
     Tab,
     Row,
     /// A line of a menu.

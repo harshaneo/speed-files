@@ -13,7 +13,7 @@
 
 On the left it asks **What do you want to do?** and offers what fits the thing you picked. Your folders and drives are right below. Your files are in the middle, and a look inside the one you picked is on the right. Everything stays in its place, so you never have to search for a button.
 
-It is one small file of less than 4 MB. Nothing gets installed, it has no ads and no account, and it does not send anything over the internet.
+It is one small file of less than 5 MB. Nothing gets installed, it has no ads and no account, and it does not send anything over the internet.
 
 > **This is an alpha version.** It moves, renames and deletes real files. Please try it on files you have a copy of.
 
@@ -68,6 +68,36 @@ It works by giving each file a second name in a hidden folder on the same drive.
 
 **Look further back** reads the list that Windows itself keeps of changes on your drives. Windows asks you for an administrator's yes. How far back it goes is different for every drive, from an hour to months.
 
+### Where is this from?
+
+Right-click a file or a folder and choose **Where is this from?** You see the website it was downloaded from, the drive or phone it was copied from, the zip it was in, and the names that are written in it: who made it, who saved it last, with which app or camera, and who signed it.
+
+Windows does not write down which drive a file came from. So Speed Files knows it for what you copy or move with it, since version 0.1.16.
+
+### Check for viruses
+
+Right-click a file, a folder or a drive. The antivirus that is on your PC looks at it, whichever it is, and Speed Files changes nothing. If there is none, or it is off, it says that nothing was checked.
+
+Windows Defender and ESET are asked through their own checkers. Any other antivirus is shown the files one by one, through Windows. That is a lighter look than a full scan in its own window, and files over 256 MB are left out. It says how many were.
+
+For a single file you can also open its page on VirusTotal, where about 70 checkers say what they think of it. Only the number that belongs to the file (SHA-256) goes there, never the file. **Second opinion** opens the page of ESET's free scanner, which looks through a PC once and does not keep watch.
+
+### Folders that tidy themselves
+
+Right-click a folder and choose **Tidy this folder**. Say which files get a folder of their own, for example videos in Downloads. You see how many there are before anything moves. Do it once, or keep it tidy: then every new file is put away as soon as it is whole, as long as Speed Files is open. Undo puts everything back.
+
+Right-click a USB drive and choose **When this is plugged in** to say what should happen then: copy what is new on it to your PC, or the other way round. It only copies, and where both have a file, the newer one takes the place of the older. The older one goes to the recycle bin, but most USB drives have none: there it is gone.
+
+### Photos and PDFs
+
+Right-click photos and choose **Turn them into** to make JPG, PNG or a PDF of them, one or many at once. The old ones stay. HEIC and WebP need Microsoft's free extensions.
+
+Right-click a PDF and choose **Turn, take out or sign pages**. There you can also make each page its own file. You sign it with your mouse or pen. Pick several PDFs and choose **Join** to make one of them. The PDF itself is never changed: what you make is a new file next to it.
+
+### Send to my phone
+
+Pick files, right-click and choose **Send to my phone**. Point the phone's camera at the square code, and the phone loads them over your Wi-Fi. It needs no app, and nothing goes through the internet. The phone gets only what you picked, and only while the window is open. It is not encrypted, so use it at home and not in a café.
+
 ### Your drives, and the room that is left
 
 The first page shows how full each drive is, and how much room there is on all of them together. The bar turns red when a drive is nearly full.
@@ -75,6 +105,10 @@ The first page shows how full each drive is, and how much room there is on all o
 To see what takes the most room, right-click a drive or a folder and choose **Biggest files**.
 
 ![The first page with six folders, four drives and the free space of each. 3.4 TB are free in all.](pictures/drives.png)
+
+**What filled my drive?** shows what grew in the last days, and where. For that Speed Files notes once a day how big your big folders are, only on your PC. Until it has done so for a few days it goes by the dates of your files.
+
+**Clean up** lists old temporary files, reports of programs that broke, what browsers keep of pages, the recycle bin, and what is left of programs that are gone. Only what you tick goes. What a program has open always stays. It is no registry cleaner: those free next to nothing and can break Windows.
 
 ### Two folders side by side
 
@@ -128,7 +162,7 @@ Blue sky is the one in most pictures here. The others are Green field, Red eveni
 - **Sorting, both ways.** Choose Newest, A to Z, Biggest or Kind. Press the same one again to turn it round.
 - **Addresses.** Copy one here or in another app, right-click the address and choose **Go to the copied address**.
 - **Where you were.** Right-click **Back** or **Forward** to see the last 12 places.
-- **Photos.** Turn them to the right or left with `Ctrl R` and `Ctrl Shift R`. JPEG photos lose nothing. Make one the picture on your desktop, or print it.
+- **Photos.** Crop, turn and flip JPG and PNG photos. What stays does not get worse. Make one the picture on your desktop, or print it.
 - **Paste as a new file.** Copied words or a copied picture become a file.
 - **Check a download.** See its number (SHA-256) and compare it with the one you copied.
 - **Undo.** Moving, copying, renaming and deleting to the recycle bin can be taken back with `Ctrl Z`.
@@ -137,16 +171,21 @@ All files in these pictures are made up.
 
 ## What happens to your files
 
-- A new file never takes the place of an old one by itself. If a name is taken, the new one gets a number.
+- A new file never takes the place of an old one by itself. If a name is taken, the new one gets a number. Older files are only replaced where you choose that, for example when you make two folders the same or set a rule for **When this is plugged in**.
 - Deleting puts things in the recycle bin. Some places have none, such as shared folders. There it asks you first, with names and sizes, because deleting is then for good.
+- **Clean up** deletes old temporary files for good. Folders that programs left behind go to the recycle bin.
 - A move to another drive copies and checks first. Only then does the old file go.
 
 ## What it keeps on your PC
 
-Speed Files does not send anything over the internet. It keeps a few small files in `%LOCALAPPDATA%\speed.exe`:
+Speed Files does not send anything over the internet. Only if you press **Ask VirusTotal**, your browser opens a page with the number of that file in its address, and **Second opinion** opens a page of ESET. **Send to my phone** stays in your own network. It keeps a few small files in `%LOCALAPPDATA%\speed.exe`:
 
 - a list of the names, sizes and dates of what is on your drives, so that it can find them at once. It never holds what is in your files
 - names, places, sizes and dates of files that went away, for **Where did it go?** You can turn that off or make it forget everything, under **What this page remembers**
+- from where to where you copied and moved things with it, for **Where is this from?** The same switch turns that off
+- once a day the sizes of your big folders, for **What filled my drive?**
+- your rules for folders and drives
+- a copy of every line that **Clean up** took out of the list of programs, so that it can be put back
 - the lists of the last eight drives you pulled out, so that it still knows them when they come back
 - your tabs, your chosen folders, kept searches, colour labels and your look
 - `Speed Files crash.txt`, only if something went wrong
@@ -199,6 +238,11 @@ The crash file says where in the code it broke. It does not hold the names of yo
 - phones on a cable, and taking out a USB drive
 - files that OneDrive keeps online
 - **Look further back** with the administrator's yes, and drives that are really pulled out
+- a rule for **When this is plugged in** with a real USB drive
+- **Send to my phone** with a real phone. We only fetched the files on the PC itself
+- HEIC and WebP photos, with Microsoft's extensions for them
+- **Clean up** where Windows asks for permission, and emptying the recycle bin with it
+- the virus check with Windows Defender, and with a real virus. With ESET NOD32 it found the harmless test file
 - printing, and making a photo the desktop picture
 - a very fast screen, such as 144 Hz
 - running next to a real game

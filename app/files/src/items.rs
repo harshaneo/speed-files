@@ -27,7 +27,7 @@ fn ways(pane: &Pane, i: usize) -> [Buttons; 3] {
     let (mut sorts, mut shapes, mut more) = (Vec::new(), Vec::new(), Vec::new());
     // What starts like a typed address stands by its name.
     let gone = matches!(pane.place, Place::Gone(_));
-    if page.body == Body::List && !gone && (page.sifts || !pane.finding()) {
+    if page.body == Body::List && !gone && (!matches!(pane.place, Place::Grown(_)) || pane.finding()) && (page.sifts || !pane.finding()) {
         let now = pane.sorted_by();
         if pane.finding() {
             sorts.push((Sort::Best.says().into(), Act::Sort(i, Sort::Best), now == Sort::Best));
@@ -48,6 +48,11 @@ fn ways(pane: &Pane, i: usize) -> [Buttons; 3] {
         more.push(("What this page remembers".into(), Act::For(i, Do::Memory), false));
         more.push(("The safety net".into(), Act::For(i, Do::Net), false));
         more.push(("Look further back".into(), Act::For(i, Do::Further), false));
+    }
+    if matches!(pane.place, Place::Grown(_)) && !pane.finding() {
+        let time = pane.filter.time;
+        more.push((SINCE.iter().find(|t| t.0 == time).map_or("", |t| t.1).into(), Act::Sift(i, 1), time.is_some()));
+        more.push((crate::clean::CLEAN.into(), Act::For(i, Do::Clean), false));
     }
     if page.sifts {
         let filter = pane.filter;

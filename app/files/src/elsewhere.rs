@@ -166,6 +166,11 @@ impl Elsewhere {
     pub fn real(&self, path: &[u16]) -> Option<Path> {
         self.real.lock().unwrap().get(path).cloned()
     }
+
+    /// The other way round: where something is that Windows calls like this.
+    pub fn shown(&self, real: &[u16]) -> Option<Path> {
+        self.real.lock().unwrap().iter().find(|r| r.1 == real).map(|r| r.0.clone())
+    }
 }
 
 /// Reads a place. None if it is as it was before.

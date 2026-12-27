@@ -4,6 +4,7 @@
 //! middle your things (`items.rs`, `one.rs`), on the right what is in your hand (`about.rs`). They never change places.
 
 use crate::Look;
+use crate::crop::{self, Crop};
 use crate::drawings::Drawing;
 use crate::elsewhere::From;
 use crate::field::Field;
@@ -206,7 +207,7 @@ impl Scene<'_, '_> {
     /// Something that can be pressed.
     pub fn hear_button(&mut self, r: Rect, act: Act, name: String, on: bool) {
         let (role, on, name) = match act {
-            Act::Sort(..) | Act::Shape(..) | Act::Do(Do::Hidden(_)) | Act::For(_, Do::Kind(_) | Do::Time(_) | Do::Inside(_)) => (Role::Choice, Some(on), name),
+            Act::Sort(..) | Act::Shape(..) | Act::Do(Do::Hidden(_) | Do::CropAs(_)) | Act::For(_, Do::Kind(_) | Do::Time(_) | Do::Inside(_)) => (Role::Choice, Some(on), name),
             Act::Tab(_) => (Role::Tab, Some(on), name),
             _ if on => (Role::Button, None, format!("{name}, on")),
             _ => (Role::Button, None, name),
@@ -354,7 +355,7 @@ impl Scene<'_, '_> {
     pub fn photo(&self, id: speed_base::index::Id, size: f32) -> Option<Want> {
         let e = self.index.get(id);
         let is = self.photos && !e.is(FOLDER | ONLINE) && e.size > 0 && matches!(kinds::kind(&names::text(self.index.name(id))), Kind::Photo | Kind::Video | Kind::Pdf);
-        is.then(|| Want { path: page::path(self.index, id), time: e.time, size: if size * self.p.scale() <= 96.0 { 96 } else if size * self.p.scale() <= 256.0 { 256 } else if size * self.p.scale() <= 1100.0 { 1024 } else { 2048 } })
+        is.then(|| Want { path: page::path(self.index, id), time: e.time, page: None, size: if size * self.p.scale() <= 96.0 { 96 } else if size * self.p.scale() <= 256.0 { 256 } else if size * self.p.scale() <= 1100.0 { 1024 } else { 2048 } })
     }
 }
 
@@ -496,7 +497,25 @@ impl Files {
         for pane in &mut tab.panes {
             pane.read.away();
         }
-        if self.big.is_some() {
+        // The photo that is being cut is the one in the hand, or it ends.
+        self.crop = self.crop.take().filter(|c| self.big.is_some() && tab.panes[active].card.path.as_ref() == Some(&c.path));
+        if let Some(crop) = &mut self.crop {
+            let time = tab.panes[active].card.time;
+            if crop.time == 0 {
+                crop.time = time;
+            } else if crop.time != time {
+                *crop = Crop::start(crop.path.clone(), time, crop.was_big, self.window.bell()); // it changed in the meantime
+            }
+            s.room = all;
+            s.p.clip(all);
+            crop::draw(&mut s, crop, &tab.panes[active], all, &self.pictures);
+            s.p.unclip();
+        } else if let Some(book) = &mut self.book {
+            s.room = all;
+            s.p.clip(all);
+            crate::book::draw(&mut s, book, all, &self.pictures);
+            s.p.unclip();
+        } else if self.big.is_some() {
             s.room = all;
             s.p.clip(all);
             big::draw(&mut s, &mut tab.panes[active], active, all, &self.pictures, &self.glance, step);
@@ -593,7 +612,7 @@ impl Files {
         self.tabs = tabs;
         self.pictures.want(wants);
         // A button that is gone cannot hold the keys.
-        if matches!(self.focus, Act::Do(_) | Act::Fold(_) | Act::Address(_) | Act::For(..) | Act::Sift(..) | Act::Quiet | Act::To(..) | Act::Open(_) | Act::Day(..) | Act::Place(..) | Act::Look(_) | Act::EndFind | Act::Big(_) | Act::Next(..)) && !self.spots.iter().any(|s| s.1 == self.focus) {
+        if self.shown.is_none() && matches!(self.focus, Act::Do(_) | Act::Fold(_) | Act::Address(_) | Act::For(..) | Act::Sift(..) | Act::Quiet | Act::To(..) | Act::Open(_) | Act::Day(..) | Act::Place(..) | Act::Look(_) | Act::EndFind | Act::Big(_) | Act::Next(..)) && !self.spots.iter().any(|s| s.1 == self.focus) {
             self.focus = Act::Field(self.at());
         }
         let typing = hands.naming.is_some() || matches!(self.focus, Act::Field(_));
@@ -664,7 +683,7 @@ fn status(s: &mut Scene, pane: &Pane, i: usize, y: f32, w: f32, narrow: bool, re
 /// The drive this page is on, or else the one Windows is on.
 fn drive_of(pane: &Pane) -> Option<&Drive> {
     let at = match &pane.place {
-        Place::At(at) | Place::Biggest(at) | Place::Twice(at) | Place::Hollow(at) | Place::Gone(at) | Place::Compare(at, ..) | Place::Zip(at, _) => at.first().copied().filter(|_| at.get(1) == Some(&58)),
+        Place::At(at) | Place::Biggest(at) | Place::Twice(at) | Place::Hollow(at) | Place::Gone(at) | Place::Grown(at) | Place::Compare(at, ..) | Place::Zip(at, _) => at.first().copied().filter(|_| at.get(1) == Some(&58)),
         _ => None,
     };
     let own = || std::env::var("SystemDrive").ok().and_then(|d| d.encode_utf16().next());

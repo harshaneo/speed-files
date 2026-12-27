@@ -112,22 +112,24 @@ const ROOT: usize = 2;
 const PRESS: usize = 3;
 const FILL: usize = 4;
 const PICK: usize = 5;
+const TICK: usize = 6;
 
 /// The faces of a thing: what it can be asked, and what can be done with it.
-const FACES: [Guid; 6] = [
+const FACES: [Guid; 7] = [
     Guid(0xD6DD68D1, 0x86FD, 0x4332, [0x86, 0x66, 0x9A, 0xBE, 0xDE, 0xA2, 0xD2, 0x4C]),
     Guid(0xF7063DA8, 0x8359, 0x439C, [0x92, 0x97, 0xBB, 0xC5, 0x29, 0x9A, 0x7D, 0x87]),
     Guid(0x620CE2A5, 0xAB8F, 0x40A9, [0x86, 0xCB, 0xDE, 0x3C, 0x75, 0x59, 0x9B, 0x58]),
     Guid(0x54FCB24B, 0xE18E, 0x47A2, [0xB4, 0xD3, 0xEC, 0xCB, 0xE7, 0x75, 0x99, 0xA2]),
     Guid(0xC7935180, 0x6FB3, 0x4201, [0xB1, 0x74, 0x7D, 0xF7, 0x3A, 0xDB, 0xF6, 0x4A]),
     Guid(0x2ACAD808, 0xB2D4, 0x452D, [0xA4, 0x07, 0x91, 0xFF, 0x1A, 0xD1, 0x67, 0xB2]),
+    Guid(0x56D00BD0, 0xC4F4, 0x433C, [0xA8, 0x36, 0x1A, 0x52, 0xA5, 0x7E, 0x08, 0x92]),
 ];
 
 /// It knows only which thing it stands for, and looks it up every time it is asked something.
 #[repr(C)]
 struct Element {
     /// One for every face. Whoever holds a face, holds the address of its place in here.
-    tables: [*const c_void; 6],
+    tables: [*const c_void; 7],
     shares: AtomicU32,
     window: Handle,
     /// 0 is the window itself.
@@ -144,12 +146,13 @@ static ROOT_TABLE: Table<5> = Table([ask::<ROOT> as *const c_void, share_as::<RO
 static PRESS_TABLE: Table<4> = Table([ask::<PRESS> as *const c_void, share_as::<PRESS> as *const c_void, unshare::<PRESS> as *const c_void, press as *const c_void]);
 static FILL_TABLE: Table<6> = Table([ask::<FILL> as *const c_void, share_as::<FILL> as *const c_void, unshare::<FILL> as *const c_void, fill as *const c_void, value as *const c_void, never as *const c_void]);
 static PICK_TABLE: Table<8> = Table([ask::<PICK> as *const c_void, share_as::<PICK> as *const c_void, unshare::<PICK> as *const c_void, pick_only as *const c_void, pick as *const c_void, unpick as *const c_void, is_picked as *const c_void, holder as *const c_void]);
+static TICK_TABLE: Table<5> = Table([ask::<TICK> as *const c_void, share_as::<TICK> as *const c_void, unshare::<TICK> as *const c_void, tick as *const c_void, is_ticked as *const c_void]);
 
 /// Makes one share of a new element. Gives its address as the face that is asked for.
 fn make(window: Handle, id: u64, face: usize) -> Object {
-    let tables = [SIMPLE_TABLE.0.as_ptr().cast(), PIECE_TABLE.0.as_ptr().cast(), ROOT_TABLE.0.as_ptr().cast(), PRESS_TABLE.0.as_ptr().cast(), FILL_TABLE.0.as_ptr().cast(), PICK_TABLE.0.as_ptr().cast()];
+    let tables = [SIMPLE_TABLE.0.as_ptr().cast(), PIECE_TABLE.0.as_ptr().cast(), ROOT_TABLE.0.as_ptr().cast(), PRESS_TABLE.0.as_ptr().cast(), FILL_TABLE.0.as_ptr().cast(), PICK_TABLE.0.as_ptr().cast(), TICK_TABLE.0.as_ptr().cast()];
     let element = Box::into_raw(Box::new(Element { tables, shares: AtomicU32::new(1), window, id }));
-    // SAFETY: a face is one of the six places at its start.
+    // SAFETY: a face is one of the seven places at its start.
     unsafe { element.cast::<*const c_void>().add(face).cast() }
 }
 
@@ -252,9 +255,10 @@ unsafe extern "system" fn options(_: Object, into: *mut i32) -> i32 {
 
 fn can(thing: &Thing, face: usize) -> bool {
     match face {
-        PRESS => matches!(thing.role, Role::Button | Role::Choice | Role::Tab | Role::Row | Role::Line),
+        PRESS => matches!(thing.role, Role::Button | Role::Choice | Role::Tick | Role::Tab | Role::Row | Role::Line),
         FILL => thing.role == Role::Field,
-        _ => thing.on.is_some(),
+        TICK => thing.role == Role::Tick,
+        _ => thing.on.is_some() && thing.role != Role::Tick,
     }
 }
 
@@ -266,6 +270,7 @@ unsafe extern "system" fn pattern(this: Object, which: i32, into: *mut Object) -
             10000 => PRESS,
             10002 => FILL,
             10010 => PICK,
+            10015 => TICK,
             _ => return FINE,
         };
         if look_at::<SIMPLE, _>(this, |_, thing| Some(can(thing, face))) == Some(true) {
@@ -281,6 +286,7 @@ fn kind_of(role: Role) -> i32 {
         Role::Words => 50020,
         Role::Button => 50000,
         Role::Choice => 50013,
+        Role::Tick => 50002,
         Role::Tab => 50019,
         Role::Row => 50007,
         Role::Line => 50011,
@@ -474,6 +480,20 @@ unsafe extern "system" fn never(_: Object, into: *mut i32) -> i32 {
     FINE
 }
 
+unsafe extern "system" fn tick(this: Object) -> i32 {
+    // SAFETY: passed on.
+    unsafe { touch::<TICK>(this, Touch::Press) }
+}
+
+unsafe extern "system" fn is_ticked(this: Object, into: *mut i32) -> i32 {
+    // SAFETY: as documented, with a place to write to.
+    unsafe {
+        let found = look_at::<TICK, _>(this, |_, thing| thing.on);
+        *into = (found == Some(true)) as i32;
+        if found.is_some() { FINE } else { GONE }
+    }
+}
+
 unsafe extern "system" fn pick_only(this: Object) -> i32 {
     // SAFETY: passed on.
     unsafe { touch::<PICK>(this, Touch::Pick { on: true, only: true }) }
@@ -646,7 +666,7 @@ mod tests {
         // SAFETY: the element is ours, and is not used after its last share is given back.
         unsafe {
             let first = make(null_mut(), 7, SIMPLE);
-            for face in [PIECE, PRESS, FILL, PICK] {
+            for face in [PIECE, PRESS, FILL, PICK, TICK] {
                 assert_eq!(ask::<SIMPLE>(first, &FACES[face], &mut other), FINE);
                 assert_eq!(other, first.cast::<*const c_void>().add(face).cast());
                 assert_eq!(call!(other, 2, () -> u32,), 1);

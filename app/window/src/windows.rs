@@ -205,6 +205,9 @@ unsafe extern "system" {
 #[link(name = "ole32")]
 unsafe extern "system" {
     fn CoInitializeEx(reserved: *mut c_void, how: u32) -> i32;
+    fn CoCreateInstance(what: *const Guid, outer: Object, how: u32, kind: *const Guid, object: *mut Object) -> i32;
+    fn CoTaskMemFree(memory: *mut c_void);
+    fn CoUninitialize();
     fn OleInitialize(reserved: *mut c_void) -> i32;
     fn RegisterDragDrop(window: Handle, target: *const Catcher) -> i32;
     fn RevokeDragDrop(window: Handle) -> i32;
@@ -214,10 +217,13 @@ unsafe extern "system" {
 #[link(name = "advapi32")]
 unsafe extern "system" {
     fn RegGetValueW(root: Handle, key: *const u16, value: *const u16, flags: u32, kind: *mut u32, into: *mut c_void, bytes: *mut u32) -> i32;
+    fn RegOpenKeyExW(root: Handle, key: *const u16, options: u32, access: u32, into: *mut Handle) -> i32;
+    fn RegEnumKeyExW(key: Handle, n: u32, name: *mut u16, long: *mut u32, reserved: *mut u32, class: *mut u16, class_long: *mut u32, time: *mut c_void) -> i32;
+    fn RegCloseKey(key: Handle) -> i32;
 }
 
 #[repr(C)]
-#[derive(PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 struct Guid(u32, u16, u16, [u8; 8]);
 
 const D2D_FACTORY: Guid = Guid(0x06152247, 0x6F50, 0x465A, [0x92, 0x45, 0x11, 0x8B, 0xFD, 0x3B, 0x60, 0x07]);
@@ -248,13 +254,17 @@ macro_rules! call {
 #[path = "reader/windows.rs"]
 mod reader;
 
+#[path = "photo/windows.rs"]
+mod photo;
+pub use photo::{picture_about, picture_as};
+
 #[path = "more/windows.rs"]
 mod more;
 pub use more::{extras_of, let_in_front};
 
 #[path = "facts/windows.rs"]
 mod facts;
-pub use facts::facts_of;
+pub use facts::{Shield, facts_of, guards, seal_of, unlisted_guard, virus_list_date};
 
 /// A Windows object that we hold one share of.
 struct Shared(Object);
@@ -1281,6 +1291,12 @@ impl Window {
             Pointer::Arrow => 32512usize,
             Pointer::Text => 32513,
             Pointer::Hand => 32649,
+            Pointer::Around => 32646,
+            Pointer::Across => 32644,
+            Pointer::Down => 32645,
+            Pointer::Slant => 32642,
+            Pointer::Rise => 32643,
+            Pointer::Cross => 32515,
         };
         unsafe { SetCursor(LoadCursorW(null_mut(), name as *const u16)) };
     }
@@ -1315,6 +1331,15 @@ pub enum Pointer {
     Arrow,
     Text,
     Hand,
+    /// Something can be moved everywhere.
+    Around,
+    /// An edge can be pulled: left and right, up and down, from the upper left to the lower right, or the other way.
+    Across,
+    Down,
+    Slant,
+    Rise,
+    /// Something new can be drawn.
+    Cross,
 }
 
 #[derive(Clone, Copy)]
@@ -2274,6 +2299,56 @@ pub fn print_file(path: &[u16], then: impl FnOnce(bool) + Send + 'static) {
     run(path, Some(ended("print")), then);
 }
 
+impl Window {
+    /// Windows' own window for choosing a folder, on top of this one. `then` gets the folder, or nothing.
+    pub fn pick_folder(&self, title: &str, start: &[u16], then: impl FnOnce(Option<Vec<u16>>) + Send + 'static) {
+        const PICKER: Guid = Guid(0xDC1C5A9C, 0xE88A, 0x4DDE, [0xA5, 0xA1, 0x60, 0xF8, 0x2A, 0x20, 0xAE, 0xF7]);
+        const OPEN_DIALOG: Guid = Guid(0xD57C7288, 0xD4AD, 0x4768, [0xBE, 0x02, 0x9D, 0x96, 0x95, 0x32, 0xD9, 0x60]);
+        const ITEM: Guid = Guid(0x43826D1E, 0xE718, 0x42EE, [0xBC, 0x55, 0xA1, 0xE2, 0x61, 0xC3, 0x7B, 0xFE]);
+        const ONLY_FOLDERS_ON_DRIVES: u32 = 0x20 | 0x40;
+        const AS_A_PATH: u32 = 0x8005_8000;
+        if let Some(test) = made_up("SPEED_TEST_PICK") {
+            return then(Some(test.encode_utf16().collect()));
+        }
+        let (title, start) = (ended(title), start.iter().copied().chain([0]).collect::<Vec<u16>>());
+        let owner = self.0 as usize;
+        std::thread::spawn(move || {
+            // SAFETY: the kinds and the numbers of the functions are as in Windows' ShObjIdl_core.h. Every object is
+            // given back once, every text ends in 0, and the path is copied before its memory goes back.
+            let picked = unsafe {
+                CoInitializeEx(null_mut(), 2);
+                let mut object = null_mut();
+                let made = CoCreateInstance(&PICKER, null_mut(), 1, &OPEN_DIALOG, &mut object);
+                Shared::take(made, object).and_then(|dialog| {
+                    let mut options = 0u32;
+                    call!(dialog.0, 10, (*mut u32) -> i32, &mut options);
+                    call!(dialog.0, 9, (u32) -> i32, options | ONLY_FOLDERS_ON_DRIVES);
+                    call!(dialog.0, 17, (*const u16) -> i32, title.as_ptr());
+                    let mut folder = null_mut();
+                    let found = SHCreateItemFromParsingName(start.as_ptr(), null_mut(), &ITEM, &mut folder);
+                    if let Some(folder) = Shared::take(found, folder) {
+                        call!(dialog.0, 12, (Object) -> i32, folder.0);
+                    }
+                    if call!(dialog.0, 3, (Handle) -> i32, owner as Handle) < 0 {
+                        return None;
+                    }
+                    let mut item = null_mut();
+                    let item = Shared::take(call!(dialog.0, 20, (*mut Object) -> i32, &mut item), item)?;
+                    let mut text: *mut u16 = null_mut();
+                    if call!(item.0, 5, (u32, *mut *mut u16) -> i32, AS_A_PATH, &mut text) < 0 || text.is_null() {
+                        return None;
+                    }
+                    let long = (0..).take_while(|&n| *text.add(n) != 0).count();
+                    let path = std::slice::from_raw_parts(text, long).to_vec();
+                    CoTaskMemFree(text.cast());
+                    Some(path)
+                })
+            };
+            then(picked);
+        });
+    }
+}
+
 /// Makes a photo the picture behind everything on the desktop. It takes a moment.
 pub fn put_on_desktop(path: &[u16]) -> bool {
     const PICTURE: u32 = 0x14;
@@ -2297,6 +2372,20 @@ fn run(path: &[u16], how: Option<Vec<u16>>, then: impl FnOnce(bool) + Send + 'st
             (result, std::io::Error::last_os_error().raw_os_error())
         };
         then(result > 32 || (how.is_some() && error == Some(SAID_NO)));
+    });
+}
+
+/// Runs one of Windows' own tools with these words as an administrator, without a window. Windows asks the person first.
+/// `then` hears whether it was started.
+pub fn run_with_right(program: &str, words: &str, then: impl FnOnce(bool) + Send + 'static) {
+    let (program, words, how) = (ended(program), ended(words), ended("runas"));
+    std::thread::spawn(move || {
+        // SAFETY: all texts end in 0 and live through the call.
+        let result = unsafe {
+            CoInitializeEx(null_mut(), 6);
+            ShellExecuteW(null_mut(), how.as_ptr(), program.as_ptr(), words.as_ptr(), null(), 0)
+        };
+        then(result > 32);
     });
 }
 
@@ -2390,6 +2479,8 @@ pub struct Want {
     pub time: u64,
     /// The longest side, in dots of the screen.
     pub size: u32,
+    /// Of a PDF: which page, and how often it is turned to the right by a quarter. None is the usual picture of a file.
+    pub page: Option<(u32, u8)>,
 }
 
 #[derive(Default)]
@@ -2488,11 +2579,24 @@ static NEXT: AtomicU64 = AtomicU64::new(1);
 
 fn fetch(want: &Want) -> Option<Picture> {
     let pdf = want.path.len() > 4 && String::from_utf16_lossy(&want.path[want.path.len() - 4..]).eq_ignore_ascii_case(".pdf");
+    if let Some((_, turns)) = want.page {
+        return first_page(want).map(|p| (0..turns % 4).fold(p, |p, _| turned(p)));
+    }
     // Windows only has pictures of PDFs if some app makes them, but it can read them itself.
     small(want).or_else(|| if pdf { first_page(want) } else { None })
 }
 
-/// The first page of a PDF, read by the part of Windows that is made for it.
+/// The same picture, turned to the right by a quarter.
+fn turned(p: Picture) -> Picture {
+    let (w, h) = (p.width as usize, p.height as usize);
+    let mut dots = Vec::with_capacity(p.dots.len());
+    for x in 0..w {
+        (0..h).rev().for_each(|y| dots.extend_from_slice(&p.dots[(y * w + x) * 4..][..4]));
+    }
+    Picture { id: NEXT.fetch_add(1, Relaxed), width: p.height, height: p.width, dots }
+}
+
+/// The first page of a PDF, or the one that is wanted, read by the part of Windows that is made for it.
 fn first_page(want: &Want) -> Option<Picture> {
     type Text = *mut c_void;
     const DOCUMENTS: Guid = Guid(0x433A0B5F, 0xC007, 0x4788, [0x90, 0xF2, 0x08, 0x14, 0x3D, 0x92, 0x25, 0x99]);
@@ -2554,7 +2658,7 @@ fn first_page(want: &Want) -> Option<Picture> {
         let mut object = null_mut();
         let document = Shared::take(call!(opening.0, 8, (*mut Object) -> i32, &mut object), object)?;
         let mut object = null_mut();
-        let page = Shared::take(call!(document.0, 6, (u32, *mut Object) -> i32, 0, &mut object), object)?;
+        let page = Shared::take(call!(document.0, 6, (u32, *mut Object) -> i32, want.page.map_or(0, |p| p.0), &mut object), object)?;
         let mut size = [0f32; 2];
         if call!(page.0, 10, (*mut [f32; 2]) -> i32, &mut size) < 0 || size[0] < 1.0 || size[1] < 1.0 {
             return None;
@@ -2675,6 +2779,20 @@ struct FaultRecord {
 
 static BROKE: OnceLock<fn(&str)> = OnceLock::new();
 
+/// Ends the program right here. Everything has to be saved by now.
+///
+/// Windows' own reader for PDFs keeps a graphics device in the background. Ending the usual way takes the drivers out
+/// one by one, and some then trip over what it still holds: the window is long gone, but Windows notes a crash.
+pub fn leave() -> ! {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn TerminateProcess(process: *mut c_void, code: u32) -> i32;
+    }
+    // SAFETY: -1 always means this program itself.
+    unsafe { TerminateProcess(-1isize as *mut c_void, 0) };
+    std::process::exit(0)
+}
+
 /// Calls `tell` with the place, if something breaks so badly that Windows ends the program. Only the first call counts.
 pub fn when_it_breaks(tell: fn(&str)) {
     if BROKE.set(tell).is_ok() {
@@ -2779,11 +2897,16 @@ mod tests {
         starts.iter().for_each(|s| text += &format!("{s:010} 00000 n \n"));
         text += &format!("trailer<</Size 5/Root 1 0 R>>\nstartxref\n{list}\n%%EOF");
         std::fs::write(room.0.join("a.pdf"), text).unwrap();
-        let picture = first_page(&Want { path, time: 0, size: 96 }).expect("Windows reads PDFs");
+        let picture = first_page(&Want { path: path.clone(), time: 0, size: 96, page: None }).expect("Windows reads PDFs");
         assert_eq!((picture.width, picture.height), (48, 96));
         let dot = |x: usize, y: usize| &picture.dots[(y * 48 + x) * 4..][..4];
         assert_eq!((dot(24, 20), dot(24, 80)), (&[255, 255, 255, 255][..], &[0, 0, 255, 255][..]));
-        assert!(first_page(&Want { path: room.file("b.pdf"), time: 0, size: 96 }).is_none(), "that one only says it is a PDF");
+        // Turned to the right, the field is on the left.
+        let page = |n, turns| fetch(&Want { path: path.clone(), time: 0, size: 96, page: Some((n, turns)) });
+        let side = page(0, 1).unwrap();
+        assert_eq!((side.width, side.height, &side.dots[(24 * 96 + 20) * 4..][..4]), (96, 48, &[0, 0, 255, 255][..]));
+        assert!(page(1, 0).is_none(), "it has only one");
+        assert!(first_page(&Want { path: room.file("b.pdf"), time: 0, size: 96, page: None }).is_none(), "that one only says it is a PDF");
     }
 
     #[test]
@@ -2828,7 +2951,7 @@ mod tests {
     fn no_picture_is_no_trouble() {
         ready();
         let room = Room::new("no picture");
-        let gone = Want { path: room.0.join("gone.jpg").to_string_lossy().encode_utf16().collect(), time: 0, size: 96 };
+        let gone = Want { path: room.0.join("gone.jpg").to_string_lossy().encode_utf16().collect(), time: 0, size: 96, page: None };
         assert!(fetch(&gone).is_none());
     }
 

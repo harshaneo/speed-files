@@ -4,6 +4,8 @@
 //! PDFs come from everywhere, and many are a little broken. So the list of what is where is never trusted: everything
 //! is found by looking through the whole file.
 
+pub mod pages;
+
 use crate::windows;
 use crate::zip::{Trouble, inflate};
 use std::collections::{HashMap, HashSet};
@@ -287,6 +289,59 @@ struct Pdf<'a> {
 /// Whether the words of a PDF could be read. None is for one that needs a password, or that is none at all. It stops
 /// when `out` holds `enough`, and says whether it did.
 pub fn read(data: &[u8], enough: usize, out: &mut String) -> Option<bool> {
+    with(data, |pdf| {
+        let mut writer = Writer { pdf, out, enough, steps: 0, fonts: HashMap::new(), end: None, size: 1.0 };
+        let pages = pdf.pages();
+        let mut cut = false;
+        for (n, (page, resources)) in pages.iter().enumerate() {
+            writer.page(page, resources);
+            if writer.full() {
+                cut = n + 1 < pages.len() || writer.out.len() > enough;
+                break;
+            }
+        }
+        cut
+    })
+}
+
+/// Who wrote a PDF and with which apps, as it says itself.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Made {
+    pub author: Option<String>,
+    /// The app it was written in, and the one that made a PDF of it.
+    pub app: Option<String>,
+    pub maker: Option<String>,
+}
+
+pub fn made(data: &[u8]) -> Option<Made> {
+    with(data, |pdf| {
+        let Some(Thing::Ref(id)) = find_last(data, b"/Info").and_then(|at| Reader::new(data, at).next(DEEP)) else { return Made::default() };
+        let Some((about, _)) = pdf.at(id) else { return Made::default() };
+        // What is packed together with others was unlocked with them.
+        let lock = pdf.lock.as_ref().filter(|_| matches!(pdf.at.get(&id), Some(Place::File(_))));
+        let text = |name: &str| {
+            let Some(Thing::Text(mut text)) = pdf.within(&about, name) else { return None };
+            if let Some(lock) = lock {
+                text = pdf.unlock(lock, id, text)?;
+                if !matches!(lock, Lock::Rc4(_)) {
+                    let more = *text.last()? as usize; // it was filled up with so many
+                    text.truncate(text.len().saturating_sub(more.min(16)));
+                }
+            }
+            let words = match &text[..] {
+                [0xFE, 0xFF, rest @ ..] => String::from_utf16_lossy(&rest.as_chunks::<2>().0.iter().map(|&c| u16::from_be_bytes(c)).collect::<Vec<_>>()),
+                [0xEF, 0xBB, 0xBF, rest @ ..] => String::from_utf8_lossy(rest).into_owned(),
+                plain => plain.iter().map(|&b| windows_letter(b)).collect(),
+            };
+            let words: String = words.chars().filter(|c| !c.is_control()).take(200).collect();
+            Some(words.trim().to_string()).filter(|w| !w.is_empty())
+        };
+        Made { author: text("Author"), app: text("Creator"), maker: text("Producer") }
+    })
+}
+
+/// Opens it, with all that is packed in it.
+fn with<T>(data: &[u8], see: impl FnOnce(&Pdf) -> T) -> Option<T> {
     data.windows(5).take(1024).position(|w| w == b"%PDF-")?;
     let (at, lists) = places(data);
     let mut first = Pdf { data, packed: &[], at, lock: None };
@@ -313,18 +368,7 @@ pub fn read(data: &[u8], enough: usize, out: &mut String) -> Option<bool> {
             at.insert(id, place);
         }
     }
-    let pdf = Pdf { data, packed: &packed, at, lock };
-    let mut writer = Writer { pdf: &pdf, out, enough, steps: 0, fonts: HashMap::new(), end: None, size: 1.0 };
-    let pages = pdf.pages();
-    let mut cut = false;
-    for (n, (page, resources)) in pages.iter().enumerate() {
-        writer.page(page, resources);
-        if writer.full() {
-            cut = n + 1 < pages.len() || writer.out.len() > enough;
-            break;
-        }
-    }
-    Some(cut)
+    Some(see(&Pdf { data, packed: &packed, at, lock }))
 }
 
 /// Where each thing starts, and which of them are lists of things.
@@ -427,8 +471,8 @@ impl<'a> Pdf<'a> {
         thing.get(name).map(|t| self.get(t))
     }
 
-    /// What a thing says about itself, and its bytes, unpacked.
-    fn stream(&self, id: u32) -> Option<(Thing<'a>, Vec<u8>)> {
+    /// What a thing says about itself, and its bytes as they stand in the file.
+    fn raw(&self, id: u32) -> Option<(Thing<'a>, &'a [u8])> {
         let (about, Some(end)) = self.at(id)? else { return None };
         let mut r = Reader::new(self.data, end);
         r.skip();
@@ -443,7 +487,13 @@ impl<'a> Pdf<'a> {
             self.data.get(to..).is_some_and(|rest| rest[..rest.len().min(20)].windows(9).any(|w| w == b"endstream"))
         });
         let to = said.or_else(|| self.data[from..].windows(9).position(|w| w == b"endstream").map(|n| from + n)).unwrap_or(self.data.len());
-        let mut bytes = self.data[from..to].to_vec();
+        Some((about, &self.data[from..to]))
+    }
+
+    /// The same, with its bytes unpacked.
+    fn stream(&self, id: u32) -> Option<(Thing<'a>, Vec<u8>)> {
+        let (about, bytes) = self.raw(id)?;
+        let mut bytes = bytes.to_vec();
         if let Some(lock) = &self.lock
             && !about.get("Type").is_some_and(|t| t.is("XRef"))
         {

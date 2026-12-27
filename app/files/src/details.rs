@@ -16,7 +16,7 @@ pub struct Details {
     pub locked: Option<bool>,
 }
 
-fn at(time: u64) -> String {
+pub fn at(time: u64) -> String {
     let d = local(time);
     format!("{} {} {}, {:02}:{:02}", d.day, say::MONTHS[(d.month as usize).clamp(1, 12) - 1], d.year, d.hour, d.minute)
 }

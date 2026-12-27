@@ -3,6 +3,7 @@
 use crate::compare::{self, Compare, Which};
 use crate::diary::{Diary, Gone, Seen};
 use crate::net::Net;
+use crate::origin::Origins;
 use crate::elsewhere::{self, Elsewhere, From, Key, Own};
 use crate::inside::{Asked, Inside, Look};
 use crate::kinds::Kind;
@@ -16,6 +17,7 @@ use speed_base::shelf::Shelf;
 use speed_base::windows::{Drive, DriveKind, Known, local, now};
 use speed_base::names;
 use speed_change::{Path, Rules, join, name_of, parent};
+use crate::grow::{self, Growth};
 use speed_window::wide;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -45,6 +47,8 @@ pub enum Place {
     Hollow(Vec<u16>),
     /// What went away from a drive or folder, and where it is now, in the same way.
     Gone(Vec<u16>),
+    /// What grew in the last days, in the same way.
+    Grown(Vec<u16>),
     /// Everything with this colour label. The number is its place in `kinds::LABELS`.
     Label(u8),
     /// What is different in two folders, and whether every byte is compared.
@@ -184,13 +188,15 @@ pub struct View {
     pub compare: Compare,
     pub diary: Diary,
     pub net: Net,
+    pub origins: Origins,
+    pub growth: Growth,
 }
 
 impl View {
     pub fn new(wishes: crate::kept::Wishes, tell: impl Fn() + Copy + Send + Sync + 'static) -> View {
         let crate::kept::Wishes { hidden, pins, shapes, labels, searches, forgets, net, .. } = wishes;
         let net = Net::new(net, pins.clone());
-        View { hidden, pins, shapes, labels, searches, elsewhere: Elsewhere::new(tell), inside: Inside::new(tell), twice: Twice::new(tell), compare: Compare::new(tell), diary: Diary::new(!forgets), net }
+        View { hidden, pins, shapes, labels, searches, elsewhere: Elsewhere::new(tell), inside: Inside::new(tell), twice: Twice::new(tell), compare: Compare::new(tell), diary: Diary::new(!forgets), net, origins: Origins::new(!forgets), growth: Growth::new(!forgets) }
     }
 }
 
@@ -346,6 +352,8 @@ pub struct Page {
     pub compared: Option<Arc<compare::Look>>,
     /// The rows with a colour label.
     pub labels: HashMap<Id, u8>,
+    /// By how much a row grew. That is said in place of how big it is.
+    pub grown: HashMap<Id, String>,
 }
 
 impl Default for Page {
@@ -375,6 +383,7 @@ impl Default for Page {
             pairs: None,
             compared: None,
             labels: HashMap::new(),
+            grown: HashMap::new(),
         }
     }
 }
@@ -479,6 +488,7 @@ impl Maker<'_> {
             (Place::Twice(_), _) => wide("Files you have twice"),
             (Place::Hollow(_), _) => wide("Empty folders"),
             (Place::Gone(_), _) => wide(WENT),
+            (Place::Grown(at), _) => wide(if at.len() > 2 { grow::GREW } else { grow::FILLED }),
             (Place::Label(n), _) => wide(kinds::label(*n).name),
             (Place::Compare(a, b, _), _) => {
                 let [a, b] = compare::names_of(&[a.clone(), b.clone()]);
@@ -925,7 +935,7 @@ pub fn make(shelf: &Arc<Shelf>, index: &Index, view: &View, place: &mut Place, t
     }
     // Where to look, if not everywhere.
     let within = match &*place {
-        Place::Biggest(at) | Place::Twice(at) | Place::Hollow(at) | Place::Gone(at) => index.lookup(at).filter(|_| !at.is_empty()),
+        Place::Biggest(at) | Place::Twice(at) | Place::Hollow(at) | Place::Gone(at) | Place::Grown(at) => index.lookup(at).filter(|_| !at.is_empty()),
         _ => id.filter(|_| filter.here && typed.is_some()),
     };
     let only = |id: Id, e: &Entry| e.time >= since && e.size >= filter.size && within.is_none_or(|folder| index.is_within(id, folder)) && filter.fits_kind(std::str::from_utf8(index.name(id)).unwrap_or(""), e.is(FOLDER));
@@ -946,7 +956,7 @@ pub fn make(shelf: &Arc<Shelf>, index: &Index, view: &View, place: &mut Place, t
                 way
             });
         }
-        (Place::Biggest(at) | Place::Twice(at) | Place::Hollow(at) | Place::Gone(at), _) => {
+        (Place::Biggest(at) | Place::Twice(at) | Place::Hollow(at) | Place::Gone(at) | Place::Grown(at), _) => {
             page.way = within.map_or_else(Vec::new, |id| maker.way(id));
             page.way.push(within.map_or(home, |id| (maker.title(id), Place::At(at.clone()))));
         }
@@ -1125,6 +1135,27 @@ pub fn make(shelf: &Arc<Shelf>, index: &Index, view: &View, place: &mut Place, t
                 maker.groups(&ids, list_by, 0, &mut page.groups);
             }
             page.rows = ids.into_iter().map(|id| maker.row(id)).collect();
+        }
+    } else if let Place::Grown(at) = &*place {
+        page.spread = true;
+        let gone = within.is_none() && !at.is_empty();
+        if gone || counting || shelf.is_checking() {
+            page.body = Body::Empty(if gone && !counting && !shelf.is_checking() { "This folder is not there any more." } else { "Reading your drives." });
+        } else {
+            let known: Vec<Id> = maker.known.iter().map(|k| k.1).collect();
+            let all = grow::grown(index, &maker.drives, &view.growth, within, filter.time, since, &known);
+            page.about = all.about;
+            page.body = if all.lines.is_empty() { Body::Empty("Nothing that takes much room.") } else { Body::List };
+            let plus = if all.sizes { "" } else { "+" };
+            for (id, more) in all.lines {
+                let bulk = say::bulk(more).to_string();
+                if page.groups.last().is_none_or(|last| last.name != bulk) {
+                    page.groups.push(Group { name: bulk, from: page.rows.len() });
+                }
+                page.grown.insert(id, format!("{plus}{}", say::size(more)));
+                // How full a drive is would hide by how much it grew.
+                page.rows.push(Row { drive: None, ..maker.row(id) });
+            }
         }
     } else if let Place::Gone(at) = &*place {
         gone_page(&mut page, view, at, None);
@@ -1381,7 +1412,8 @@ pub fn what(page: &Page, index: &Index, row: Row) -> String {
     let e = index.get(row.id);
     if page.spread {
         if e.parent == TOP {
-            return "in This PC".into();
+            // On this page a drive stands for what grew in many small places on it.
+            return if page.grown.is_empty() { "in This PC" } else { "all over the drive" }.into();
         }
         let up = page.drives.iter().find(|d| index.get(e.parent).parent == TOP && index.name(e.parent) == [d.letter as u8, b':']);
         return format!("in {}", up.map_or_else(|| names::text(index.name(e.parent)), drive_name));
@@ -1416,6 +1448,9 @@ pub fn inside(page: &Page, index: &Index, row: Row) -> String {
 
 /// How big it is. A plus means there is more in it that we may not see.
 pub fn size(page: &Page, index: &Index, row: Row) -> String {
+    if let Some(more) = page.grown.get(&row.id).filter(|_| row.extra.is_none()) {
+        return more.clone();
+    }
     if let Some(extra) = row.extra {
         return page.extras[extra].size.clone();
     }

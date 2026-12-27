@@ -12,7 +12,7 @@ pub mod names;
 mod office;
 pub mod order;
 pub mod packs;
-mod pdf;
+pub mod pdf;
 pub mod recent;
 pub mod scan;
 pub mod shelf;

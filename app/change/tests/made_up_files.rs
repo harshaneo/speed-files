@@ -624,7 +624,7 @@ fn turned_photos() {
     fs::set_permissions(room.file("c.jpg"), read_only).unwrap();
     let made = fs::metadata(room.file("a.jpg")).unwrap().creation_time();
     let mut history = History::default();
-    let job = Job::Turn { what: ["a.jpg", "b.jpg", "c.jpg"].map(|n| room.at(n)).to_vec(), right: true };
+    let job = Job::Turn { what: ["a.jpg", "b.jpg", "c.jpg"].map(|n| room.at(n)).to_vec(), way: Way::Right };
     let done = go(&job, false);
     assert_eq!((whys(&done), done.steps.len()), (vec![Why::CannotTurn, Why::NotAllowed], 1));
     history.keep(&job, &done);
@@ -642,6 +642,42 @@ fn turned_photos() {
     let again = history.redo();
     kept(&mut history, again, false);
     assert_eq!(fs::read(room.file("a.jpg")).unwrap(), turned);
+}
+
+#[test]
+fn cut_photos() {
+    let room = Room::new("cut");
+    let photo = include_bytes!("../src/made-up/whole.jpg");
+    fs::write(room.file("sea.jpg"), photo).unwrap();
+    room.put("no.png", "no photo at all");
+    let part = Cut { x: 16, y: 32, wide: 80, high: 60 };
+    let done = well(&Job::Cut { what: room.at("sea.jpg"), part, over: false }, false);
+    assert_eq!(done.steps, [Step::Copied { to: room.at("sea cropped.jpg") }]);
+    let new = fs::read(room.file("sea cropped.jpg")).unwrap();
+    let head = photos::Head::of(&new).unwrap();
+    assert_eq!((head.wide, head.high, fs::read(room.file("sea.jpg")).unwrap() == photo), (80, 60, true));
+    // The next one gets a number, as any name that is taken.
+    assert_eq!(well(&Job::Cut { what: room.at("sea.jpg"), part, over: false }, false).steps, [Step::Copied { to: room.at("sea cropped (2).jpg") }]);
+    // In its place: the old one is in the recycle bin, and both ways back lead there.
+    let mut history = History::default();
+    let job = Job::Cut { what: room.at("sea.jpg"), part, over: true };
+    let done = go(&job, false);
+    assert!(done.troubles.is_empty() && matches!(&done.steps[..], [Step::Binned { from, .. }, Step::Copied { to }] if from == to), "{done:?}");
+    history.keep(&job, &done);
+    assert_eq!(fs::read(room.file("sea.jpg")).unwrap(), new);
+    let back = history.undo();
+    kept(&mut history, back, false);
+    assert!(fs::read(room.file("sea.jpg")).unwrap() == photo);
+    let again = history.redo();
+    kept(&mut history, again, false);
+    assert_eq!(fs::read(room.file("sea.jpg")).unwrap(), new);
+    let back = history.undo();
+    kept(&mut history, back, false);
+    // What cannot be cut stays as it is, and nothing unfinished is left behind.
+    for (name, part) in [("no.png", part), ("sea.jpg", Cut { x: 3, ..part }), ("sea.jpg", Cut { wide: 9999, ..part })] {
+        assert_eq!(whys(&go(&Job::Cut { what: room.at(name), part, over: true }, false)), [Why::CannotTurn]);
+    }
+    assert_eq!((room.all().len(), fs::read(room.file("sea.jpg")).unwrap() == photo), (4, true));
 }
 
 /// Does a job and keeps it, as the app does.
@@ -1292,4 +1328,97 @@ fn out_of_the_safety_net() {
     assert!(!net::let_go(&locked) && room.file("work/locked.txt").exists());
     net::tidy(&plan, &own);
     assert_eq!(fs::read_dir(room.file("own")).unwrap().count(), 0);
+}
+
+#[test]
+fn a_folder_is_sorted_and_put_back() {
+    let room = Room::new("sort");
+    for (name, text) in [("a.mp4", "film"), ("b.mp4", "other film"), ("c.pdf", "page"), ("open.mp4", "being written"), ("Videos/a.mp4", "an older one"), ("stays.txt", "x")] {
+        room.put(name, text);
+    }
+    let before = room.all();
+    let mut history = History::default();
+    let sort = |by_itself: bool| Job::Sort { into: room.at(""), what: vec![(wide("Videos"), vec![room.at("a.mp4"), room.at("b.mp4"), room.at("open.mp4"), room.at("gone.mp4")]), (wide("Documents"), vec![room.at("c.pdf")]), (wide("Music"), vec![room.at("gone.mp3")])], by_itself };
+    let open = fs::File::open(room.file("open.mp4")).unwrap();
+    // By itself: what is open waits, what is gone is no trouble, and no folder is made for nothing.
+    let job = sort(true);
+    let done = go(&job, false);
+    assert!(done.troubles.is_empty() && !done.stopped, "{done:?}");
+    history.keep(&job, &done);
+    let after = room.all();
+    assert_eq!(after.keys().map(String::as_str).collect::<Vec<_>>(), ["Documents", r"Documents\c.pdf", "Videos", r"Videos\a (2).mp4", r"Videos\a.mp4", r"Videos\b.mp4", "open.mp4", "stays.txt"]);
+    assert_eq!((room.text("Videos/a.mp4"), room.text("Videos/a (2).mp4")), ("an older one".into(), "film".into()));
+    let undo = history.undo();
+    kept(&mut history, undo, false);
+    assert_eq!(room.all(), before);
+    let redo = history.redo();
+    kept(&mut history, redo, false);
+    assert_eq!(room.all(), after);
+    drop(open);
+    // Asked for: then it says what was not there.
+    assert_eq!(whys(&go(&sort(false), false)).len(), 5);
+    assert!(room.file("Videos/open.mp4").exists() && !room.file("Music").exists());
+}
+
+#[test]
+fn made_files_get_free_names_and_keep_the_date() {
+    let room = Room::new("make");
+    ["1.heic", "2.heic", "bad.heic", "1.jpg"].iter().for_each(|n| room.put(n, n));
+    let before = room.all();
+    let new = |name: &str| New { from: room.at(&format!("{name}.heic")), into: room.at(""), name: wide(&format!("{name}.jpg")), dated: true };
+    let by = Maker(std::sync::Arc::new(|n, _| [Ok(b"one".to_vec()), Ok(b"two".to_vec()), Err(Why::CannotRead)][n].clone()));
+    let job = Job::Make { what: vec![new("1"), new("2"), new("bad")], folder: None, by: by.clone() };
+    let mut history = History::default();
+    let done = go(&job, false);
+    history.keep(&job, &done);
+    assert_eq!((whys(&done), done.numbered), (vec![Why::CannotRead], 1));
+    assert_eq!(done.steps, [Step::Copied { to: room.at("1 (2).jpg") }, Step::Copied { to: room.at("2.jpg") }]);
+    assert_eq!((room.text("1.jpg"), room.text("1 (2).jpg"), room.text("2.jpg")), ("1.jpg".into(), "one".into(), "two".into()));
+    let date = |n: &str| fs::metadata(room.file(n)).unwrap().last_write_time();
+    assert_eq!(date("2.jpg"), date("2.heic"));
+    let undo = history.undo();
+    kept(&mut history, undo, false);
+    assert_eq!(room.all(), before);
+    // In a folder of their own, which is not left behind if nothing came of it.
+    let folder = Some((room.at(""), wide("Pages")));
+    let done = go(&Job::Make { what: vec![new("1"), new("2")], folder: folder.clone(), by }, false);
+    assert_eq!((done.steps.len(), room.text("Pages/1.jpg"), room.text("Pages/2.jpg")), (3, "one".into(), "two".into()));
+    let none = Maker(std::sync::Arc::new(|_, _| Err(Why::CannotRead)));
+    assert_eq!(go(&Job::Make { what: vec![new("1")], folder: Some((room.at(""), wide("Nothing"))), by: none }, false).steps, []);
+    assert!(!room.file("Nothing").exists());
+}
+
+#[test]
+fn only_what_is_new_is_brought() {
+    let room = Room::new("bring");
+    for (name, text) in [("stick/new.txt", "new"), ("stick/Trip/1.jpg", "one"), ("stick/Trip/2.jpg", "two"), ("stick/both.txt", "newer"), ("stick/old.txt", "older"), ("stick/same.txt", "same"), ("stick/System Volume Information/x", "windows"), ("pc/both.txt", "was"), ("pc/old.txt", "the newer one"), ("pc/same.txt", "same"), ("pc/mine.txt", "mine")] {
+        room.put(name, text);
+    }
+    let date = |name: &str, seconds: u64| fs::File::options().write(true).open(room.file(name)).unwrap().set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000 + seconds)).unwrap();
+    for (name, at) in [("stick/both.txt", 100), ("pc/both.txt", 0), ("stick/old.txt", 0), ("pc/old.txt", 100), ("stick/same.txt", 1), ("pc/same.txt", 3600)] {
+        date(name, at);
+    }
+    let news = whats_new(&room.at("stick"), &room.at("pc"), &Progress::default()).unwrap();
+    assert_eq!((news.new, news.changed, news.left, news.shut, news.size), (3, 1, 1, 0, 14));
+    let before = room.all();
+    let mut history = History::default();
+    let bring = |into: &str| Job::Bring { from: room.at("stick"), into: room.at(into) };
+    let done = go(&bring("pc"), false);
+    assert!(done.troubles.is_empty(), "{done:?}");
+    history.keep(&bring("pc"), &done);
+    assert_eq!(["both.txt", "old.txt", "same.txt", "mine.txt", "new.txt", "Trip/2.jpg"].map(|n| room.text(&format!("pc/{n}"))), ["newer", "the newer one", "same", "mine", "new", "two"]);
+    assert!(!room.file("pc/System Volume Information").exists());
+    // The second time there is nothing left to do.
+    assert_eq!(go(&bring("pc"), false), Done::default());
+    let undo = history.undo();
+    kept(&mut history, undo, false);
+    assert_eq!(room.all(), before);
+    // A folder that is not there yet is made, and goes again when it is undone.
+    let done = go(&bring("fresh"), false);
+    history.keep(&bring("fresh"), &done);
+    assert_eq!(room.text("fresh/Trip/1.jpg"), "one");
+    let undo = history.undo();
+    kept(&mut history, undo, false);
+    assert_eq!(room.all(), before);
+    assert_eq!(whys(&go(&Job::Bring { from: room.at("nowhere"), into: room.at("pc") }, false)), [Why::NotHere]);
 }

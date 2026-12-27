@@ -96,7 +96,8 @@ pub fn look_inside(s: &mut Scene, pane: &Pane, i: usize, r: Rect, (pictures, gla
         s.spot(r, Act::Big(i));
     }
     if let Some(want) = card.photo.and_then(|id| s.photo(id, r.w)) {
-        return photo(s, r, want, pictures);
+        photo(s, r, want, pictures);
+        return;
     }
     if let Some(icon) = card.icon.filter(|_| twice && !big) {
         let inner = read::frame(s, r, false);
@@ -138,7 +139,8 @@ pub fn look_inside(s: &mut Scene, pane: &Pane, i: usize, r: Rect, (pictures, gla
     }
 }
 
-fn photo(s: &mut Scene, r: Rect, want: Want, pictures: &Pictures) {
+/// Gives where the photo itself is, if there is one already.
+pub fn photo(s: &mut Scene, r: Rect, want: Want, pictures: &Pictures) -> Option<Rect> {
     let mut got = pictures.get(&want);
     let mut stretch = 1.5;
     if got.is_none() {
@@ -164,8 +166,10 @@ fn photo(s: &mut Scene, r: Rect, want: Want, pictures: &Pictures) {
             s.p.fill(inner, s.c.panel);
             s.p.picture(&picture, to);
             s.hear_words(to, "A look at it");
+            return Some(to);
         }
     }
+    None
 }
 
 /// A drive fills up like a tank.
