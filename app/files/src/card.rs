@@ -1,0 +1,410 @@
+//! What there is to know about the thing in your hand, or about the page itself if nothing is, and the seven things that
+//! can be done then. It is worked out only when something about it changed.
+
+use crate::draw::{number, plain};
+use crate::drawings::{Drawing, sign};
+use crate::elsewhere::{self, From};
+use crate::hands::Do;
+use crate::kinds::{self, Icon, Kind};
+use crate::page::{self, Body, Page, Place, Row};
+use crate::{Act, Files, Pane, say};
+use speed_base::index::{CLOSED, FOLDER, HIDDEN, Id, Index, LINK, ONLINE, READ, TOP};
+use speed_base::names;
+use speed_base::windows::{local, now};
+use speed_change::{Path, Rules, join, name_of, parent};
+use speed_window::wide;
+
+/// So many names are looked up of what is in a folder.
+const NAMES: usize = 200;
+/// So many of them are shown with their pictures.
+const FEW: usize = 9;
+/// A folder with more than this in it is not counted to the end.
+const DEEP: usize = 20_000;
+/// More picked things than this are not looked into.
+const PICKED: usize = 200;
+
+/// One line of what can be done. Without an act it cannot be done now, but it keeps its place.
+#[derive(Clone)]
+pub struct Job {
+    pub sign: Drawing,
+    pub words: String,
+    pub act: Option<Act>,
+}
+
+#[derive(Default)]
+pub struct Card {
+    key: u64,
+    /// The row it is about.
+    pub row: usize,
+    pub path: Option<Path>,
+    /// The person has this in the hand. Otherwise it is about the page.
+    pub held: bool,
+    pub title: String,
+    pub facts: Vec<(&'static str, String)>,
+    pub icon: Option<Icon>,
+    /// How full a drive is, and how much is free.
+    pub tank: Option<(f32, String)>,
+    /// Photos, films and PDFs have a picture.
+    pub photo: Option<Id>,
+    /// The names of what is in it.
+    pub lines: Vec<String>,
+    pub rest: Option<String>,
+    /// The first of these with their drawings, and four photos if there are so many.
+    pub few: Vec<(Icon, String)>,
+    pub four: Vec<Id>,
+    /// Why there is nothing to see.
+    pub none: &'static str,
+    pub time: u64,
+    /// Text can be read from here.
+    pub read: Option<(Path, u64)>,
+    /// What was looked for in it.
+    pub words: Vec<Vec<u8>>,
+    /// Everything there is to know was asked for.
+    pub about: bool,
+    pub can_tell: bool,
+    pub jobs: Vec<Job>,
+}
+
+fn upper(text: &str) -> String {
+    let mut letters = text.chars();
+    letters.next().map_or(String::new(), |first| first.to_uppercase().collect::<String>() + letters.as_str())
+}
+
+/// What a row is called on the screen.
+pub fn row_name(page: &Page, index: &Index, n: usize) -> Vec<u16> {
+    let row = page.rows[n];
+    match (row.known, row.drive) {
+        (Some(known), _) if page.body == Body::Home => wide(kinds::known_name(known)),
+        (_, Some(drive)) => wide(&page::drive_name(&page.drives[drive])),
+        _ => page.extra(n).map_or_else(|| page::name(index, row.id), |extra| extra.name.clone()),
+    }
+}
+
+/// The drawing of anything in a list.
+pub fn icon_of_id(index: &Index, id: Id) -> Icon {
+    let e = index.get(id);
+    if e.is(FOLDER) {
+        return kinds::folder(None, e.is(LINK), e.is(CLOSED), !e.is(READ) || index.inside(id).len() > 0);
+    }
+    kinds::file(kinds::kind(std::str::from_utf8(index.name(id)).unwrap_or("")))
+}
+
+pub fn icon_of(page: &Page, index: &Index, row: Row) -> Icon {
+    if let Some(extra) = row.extra {
+        return page.extras[extra].icon;
+    }
+    if let Some(drive) = row.drive {
+        return kinds::drive(page.drives[drive].kind, page.drives[drive].can_leave);
+    }
+    if row.known.is_some() {
+        return kinds::folder(row.known, false, false, index.inside(row.id).len() > 0);
+    }
+    icon_of_id(index, row.id)
+}
+
+/// The drawing of the place a side shows, for its title and its tab.
+pub fn icon_of_place(pane: &Pane, index: &Index) -> Icon {
+    match &pane.place {
+        _ if pane.finding() => kinds::FOUND,
+        Place::Home => kinds::THIS_PC,
+        Place::JustUsed => kinds::USED,
+        Place::Biggest(_) => kinds::BIGGEST,
+        Place::Zip(_, inside) if inside.is_empty() => kinds::file(Kind::Zip),
+        Place::Zip(..) => kinds::folder(None, false, false, true),
+        place => pane.page.spots.iter().find(|s| s.place == *place).map_or_else(|| kinds::folder(None, false, false, pane.page.own.is_some() || matches!(place, Place::At(at) if index.lookup(at).is_some_and(|id| index.inside(id).len() > 0))), |s| s.icon),
+    }
+}
+
+fn is_photo(index: &Index, id: Id) -> bool {
+    let e = index.get(id);
+    !e.is(FOLDER | ONLINE) && e.size > 0 && kinds::kind(std::str::from_utf8(index.name(id)).unwrap_or("")) == Kind::Photo
+}
+
+impl Card {
+    /// The names of these things, with the drawings of the first ones.
+    fn show(&mut self, index: &Index, ids: &[Id], all: usize, photos: bool) {
+        self.lines = ids.iter().take(NAMES).map(|&id| names::text(index.name(id))).collect();
+        self.rest = (all > NAMES).then(|| format!("And {} more.", say::count(all - NAMES)));
+        self.few = ids.iter().take(FEW).map(|&id| (icon_of_id(index, id), names::text(index.name(id)))).collect();
+        if photos {
+            self.four = ids.iter().take(NAMES).copied().filter(|&id| is_photo(index, id)).take(4).collect();
+            if self.four.len() < 4 {
+                self.four.clear();
+            }
+        }
+    }
+
+    /// What is in a folder: the newest first. One with very many is not sorted for this.
+    fn look_in(&mut self, index: &Index, id: Id, hidden: bool, photos: bool) {
+        const MOST: usize = 5000;
+        let mut ids: Vec<Id> = if hidden { index.inside(id).take(MOST).collect() } else { index.shown(id).take(MOST).collect() };
+        let all = if ids.len() < MOST { ids.len() } else { index.inside(id).len() };
+        let first = NAMES.min(ids.len());
+        if first < ids.len() {
+            ids.select_nth_unstable_by_key(first, |&id| std::cmp::Reverse(index.get(id).time));
+            ids.truncate(first);
+        }
+        ids.sort_unstable_by_key(|&id| std::cmp::Reverse(index.get(id).time));
+        self.show(index, &ids, all, photos);
+    }
+}
+
+impl Files {
+    /// Brings what is said about every side up to date.
+    pub fn prepare(&mut self, index: &Index) {
+        self.others_left();
+        for i in 0..self.tabs[self.tab].panes.len() {
+            let pane = &self.tabs[self.tab].panes[i];
+            let key = number((pane.stamp, pane.held, pane.picked.len(), pane.picked_size, pane.picking, pane.touched, self.tabs[self.tab].panes.len(), (now() / 600_000_000, self.view.pins.len(), self.shelf.is_counting(), self.details, self.glance.turn(), self.hands.history.can_undo())));
+            if pane.card.key != key {
+                let what = if pane.holds() || !pane.picked.is_empty() { self.in_hand_of(index, i) } else { Vec::new() };
+                let jobs = self.jobs(index, i, &what);
+                let card = Card { key, row: pane.held, jobs, ..self.card(index, i, &what) };
+                self.tabs[self.tab].panes[i].card = card;
+            }
+        }
+    }
+
+    fn card(&self, index: &Index, i: usize, what: &[Path]) -> Card {
+        let pane = &self.tabs[self.tab].panes[i];
+        let page = &pane.page;
+        let its = page.index(index);
+        let today = local(now());
+        let photos = !matches!(page.from(), Some(From::Zip | From::Phone));
+        let mut card = Card { none: "Nothing to look at yet.", ..Card::default() };
+        if pane.picked.len() > 1 {
+            let ids: Vec<Id> = pane.picked.iter().take(PICKED).filter_map(|p| its.lookup(p)).collect();
+            card.held = true;
+            card.title = format!("{} picked", say::many(pane.picked.len(), "thing"));
+            card.show(its, &ids, pane.picked.len(), photos);
+            if pane.picked_size > 0 {
+                card.facts.push(("Together", say::size(pane.picked_size)));
+            }
+            // With folders among them, it helps to know how much that really is.
+            if pane.picked.len() <= PICKED && page.from().is_none() {
+                let (mut files, mut deep, mut cut) = (0, false, false);
+                for &id in &ids {
+                    if its.get(id).flags & (FOLDER | LINK) == FOLDER && its.get(id).is(READ) {
+                        let all = its.deep(id, page.hidden, DEEP);
+                        (files, deep, cut) = (files + all.0, true, cut || all.2);
+                    } else {
+                        files += 1;
+                    }
+                }
+                if deep && !cut && files > 0 {
+                    card.facts.push(("In all", say::many(files, "file")));
+                }
+            }
+            return card;
+        }
+        // One thing: what is picked, or what is in the hand.
+        let picked = pane.picked.first().and_then(|p| its.lookup(p)).and_then(|id| page.rows.iter().position(|r| r.id == id && r.extra.is_none()));
+        let Some(n) = picked.or((!what.is_empty() || (pane.holds() && page.extra(pane.held).is_some())).then_some(pane.held)).filter(|&n| n < page.rows.len()) else {
+            return self.card_of_page(index, i, card);
+        };
+        let row = page.rows[n];
+        card.held = true;
+        card.title = plain(&row_name(page, its, n));
+        card.icon = Some(icon_of(page, its, row));
+        if let Some(extra) = page.extra(n) {
+            card.facts.push(("Kind", upper(&extra.what)));
+            card.none = "Open it to see what is in it.";
+            return card;
+        }
+        let e = *its.get(row.id);
+        let path = page::path(its, row.id);
+        if let Some(drive) = row.drive {
+            card.drive(&page.drives[drive..=drive]);
+        } else {
+            let name = names::text(its.name(row.id));
+            let folder = e.is(FOLDER);
+            card.facts.push(("Kind", if folder { "Folder".into() } else { kinds::called(&name) }));
+            if folder {
+                let mut holds = upper(&page::inside(page, its, row));
+                // How much is in it all the way down, if that is more than what one sees first.
+                if !e.is(LINK) && page.from().is_none() {
+                    let (files, folders, cut) = its.deep(row.id, page.hidden, DEEP);
+                    if folders > 0 && files > 0 {
+                        holds += &if cut { ", very many files in all".into() } else { format!(", {} in all", say::many(files, "file")) };
+                    }
+                }
+                card.facts.push(("Holds", holds));
+            }
+            let size = page::size(page, its, row);
+            if !size.is_empty() {
+                card.facts.push(("Size", upper(&size)));
+            }
+            let when = say::when(e.time, today);
+            if !when.is_empty() {
+                card.facts.push(("Changed", upper(&when)));
+            }
+            if row.known.is_none() && e.parent != TOP {
+                card.facts.push(("In", self.called_place(page, its, e.parent)));
+            }
+            let also = [(ONLINE, "Kept online"), (HIDDEN, "Hidden")].iter().filter(|a| e.is(a.0)).map(|a| a.1).collect::<Vec<_>>().join(", ");
+            if !also.is_empty() {
+                card.facts.push(("Also", also));
+            }
+            card.none = match () {
+                _ if folder => "Nothing in this folder.",
+                _ if e.is(ONLINE) => "Kept online, so there is no preview.",
+                _ if e.size == 0 => "This file is empty.",
+                _ => "No preview for this one.",
+            };
+            if !folder && photos && !elsewhere::is_zip(&wide(&name)) && !e.is(ONLINE) && e.size > 0 {
+                let sheet = kinds::kind(&name) == Kind::Sheet;
+                card.photo = matches!(kinds::kind(&name), Kind::Photo | Kind::Video | Kind::Pdf).then_some(row.id);
+                if pane.finding() && pane.filter.inside {
+                    card.words = speed_base::words::plain(&plain(pane.field.text()));
+                }
+                card.read = (!sheet && speed_base::words::how(&name).is_some()).then(|| (path.clone(), e.time));
+            }
+        }
+        if e.is(FOLDER) && !e.is(LINK) {
+            card.look_in(its, row.id, page.hidden, photos);
+        }
+        // Only what is on a drive has more to tell.
+        card.can_tell = !matches!(page.from(), Some(From::Zip | From::Phone));
+        card.about = self.details && card.can_tell;
+        (card.path, card.time) = (Some(path), e.time);
+        card
+    }
+
+    fn called_place(&self, page: &Page, index: &Index, id: Id) -> String {
+        let e = index.get(id);
+        let drive = page.drives.iter().find(|d| e.parent == TOP && index.name(id) == [d.letter as u8, b':']);
+        drive.map_or_else(|| names::text(index.name(id)), page::drive_name)
+    }
+
+    /// Nothing is in the hand, so it is about the page.
+    fn card_of_page(&self, index: &Index, i: usize, mut card: Card) -> Card {
+        let pane = &self.tabs[self.tab].panes[i];
+        let page = &pane.page;
+        let its = page.index(index);
+        card.title = plain(&page.title);
+        card.icon = Some(icon_of_place(pane, index));
+        if pane.finding() {
+            card.title = "Found".into();
+            card.facts.push(("Files", say::count(page.rows.len())));
+            return card;
+        }
+        let at = match &pane.place {
+            Place::Home => {
+                let stay: Vec<_> = page.drives.iter().filter(|d| !d.can_leave && d.kind == speed_base::windows::DriveKind::Fixed).cloned().collect();
+                card.drive(&stay);
+                return card;
+            }
+            Place::At(at) => its.lookup(at),
+            Place::Zip(zip, inside) => its.lookup(&if inside.is_empty() { zip.clone() } else { join(zip, inside) }),
+            Place::JustUsed | Place::Biggest(_) => {
+                card.facts.push(("Files", say::count(page.rows.len())));
+                let all: u64 = page.rows.iter().filter(|r| r.extra.is_none()).map(|r| its.get(r.id).size).sum();
+                card.facts.push(("Together", say::size(all)));
+                return card;
+            }
+        };
+        let Some(id) = at else { return card };
+        let e = *its.get(id);
+        if let Some(drive) = page.drives.iter().position(|d| page.own.is_none() && e.parent == TOP && its.name(id) == [d.letter as u8, b':']) {
+            card.drive(&page.drives[drive..=drive]);
+            return card;
+        }
+        card.facts.push(("Kind", if matches!(pane.place, Place::Zip(..)) { "Zip" } else { "Folder" }.into()));
+        card.facts.push(("Holds", say::many(page.rows.len(), "thing")));
+        if e.size > 0 {
+            card.facts.push(("Size", say::size(e.size)));
+        }
+        let when = say::when(e.time, local(now()));
+        if !when.is_empty() {
+            card.facts.push(("Changed", upper(&when)));
+        }
+        if let Some((up, _)) = page.way.last().filter(|_| page.way.len() > 1) {
+            card.facts.push(("In", plain(up)));
+        }
+        card.look_in(its, id, page.hidden, !matches!(page.from(), Some(From::Zip | From::Phone)));
+        card
+    }
+
+    /// Always seven, so what stands below them never moves.
+    fn jobs(&self, index: &Index, i: usize, what: &[Path]) -> Vec<Job> {
+        let pane = &self.tabs[self.tab].panes[i];
+        let page = &pane.page;
+        let job = |sign: Drawing, words: &str, act: Act| Job { sign, words: words.into(), act: Some(act) };
+        let only = |on: bool, job: Job| Job { act: job.act.filter(|_| on), ..job };
+        let (here, to) = (|act: Do| Act::For(i, act), |act: Do| Act::To(i, act));
+        let find = job(sign::FIND, "Find a file", Act::Find(i));
+        let undo = only(self.hands.history.can_undo(), job(sign::UNDO, "Take the last thing back", here(Do::Undo)));
+        let own = page.from();
+        if what.is_empty() {
+            if pane.made_in().is_some() {
+                let some = (0..page.rows.len()).any(|n| pane.can_pick(n));
+                return vec![
+                    job(sign::FOLDER, "Make a new folder", here(Do::NewFolder)),
+                    job(sign::NOTE, "Write a new note", here(Do::NewFile)),
+                    find,
+                    only(some, job(sign::PICK, "Pick everything", here(Do::PickAll))),
+                    only(some && own.is_none(), job(sign::BIG, "See the biggest in here", here(Do::Biggest))),
+                    job(sign::ADDRESS, "Copy this address", here(Do::CopyPath)),
+                    undo,
+                ];
+            }
+            let two = self.tabs[self.tab].panes.len() == 2;
+            return vec![
+                find,
+                only(pane.place != Place::JustUsed, job(sign::USED, "See what you just used", Act::JustUsed)),
+                if matches!(pane.place, Place::Zip(..)) { job(sign::UNZIP, "Unpack all of it", here(Do::Unpack)) } else { only(pane.place != Place::Biggest(Vec::new()), job(sign::BIG, "See the biggest files", here(Do::Biggest))) },
+                job(sign::ADDRESS, "Go to an address", Act::Address(i)),
+                job(sign::TAB, "Open another tab", Act::NewTab),
+                job(sign::SIDE, if two { "See one place only" } else { "See two places at once" }, Act::Sides),
+                undo,
+            ];
+        }
+        let one = if let [one] = what { Some(one) } else { None };
+        let its = page.index(index);
+        let e = one.and_then(|one| its.lookup(one)).map(|id| *its.get(id));
+        let folder = e.is_none_or(|e| e.is(FOLDER));
+        let ours = matches!(own, None | Some(From::Net));
+        if let Some(one) = one.filter(|one| page.body == Body::Home || parent(one).is_none()) {
+            let leaves = one.len() == 2 && page.drives.iter().any(|d| d.can_leave && one[0] == d.letter as u16);
+            return vec![
+                job(sign::OPEN, "Open it", Act::Open(i)),
+                job(sign::TAB, "Open it in a new tab", to(Do::InTab)),
+                only(e.is_some() && own.is_none(), job(sign::BIG, "See the biggest in it", to(Do::Biggest))),
+                job(sign::ADDRESS, "Copy its address", to(Do::CopyPath)),
+                find,
+                if leaves { job(sign::EJECT, "Take it out safely", to(Do::TakeOut)) } else { job(sign::USED, "See what you just used", Act::JustUsed) },
+                undo,
+            ];
+        }
+        let rules = Rules::of_this_pc();
+        let may = ours && what.iter().all(|p| rules.allow(p).is_ok());
+        let zip = one.is_some_and(|one| !folder && ours && elsewhere::is_zip(name_of(one)));
+        let it = if one.is_some() { "it".into() } else { format!("all {}", say::count(what.len())) };
+        vec![
+            if one.is_some() { job(sign::OPEN, if zip { "Look inside" } else { "Open it" }, Act::Open(i)) } else { job(sign::PICK, "Pick nothing", here(Do::Clear)) },
+            only(may, job(sign::RENAME, &format!("Rename {it}"), to(Do::Rename))),
+            only(may, job(sign::MOVE, &format!("Move {it}"), to(Do::Move))),
+            job(sign::COPY, &format!("Copy {it}"), to(Do::Copy)),
+            if zip { job(sign::UNZIP, "Unpack it", to(Do::Unpack)) } else { only(may, job(sign::ZIP, &format!("Make a zip of {it}"), to(Do::Pack))) },
+            match one {
+                None => undo,
+                Some(_) if page.spread => job(sign::FOLDER, "Show its folder", to(Do::Show)),
+                Some(_) => job(sign::ADDRESS, "Copy its address", to(Do::CopyPath)),
+            },
+            only(may, job(sign::DELETE, &format!("Delete {it}"), to(Do::Delete))),
+        ]
+    }
+}
+
+impl Card {
+    /// How full these drives are together.
+    fn drive(&mut self, drives: &[speed_base::windows::Drive]) {
+        let (total, free) = drives.iter().fold((0, 0), |all, d| (all.0 + d.total, all.1 + d.free.min(d.total)));
+        if total == 0 {
+            return;
+        }
+        let used = ((total - free) as f64 / total as f64) as f32;
+        self.tank = Some((used.clamp(0.01, 1.0), say::size(free)));
+        self.facts.extend([("Free", say::size(free)), ("In use", say::size(total - free)), ("Room in all", say::size(total))]);
+    }
+}

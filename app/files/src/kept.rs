@@ -4,6 +4,7 @@
 use std::fs;
 use std::path::PathBuf;
 
+use crate::shape::Shape;
 use speed_window::wide;
 
 const LIST: &str = "Speed Files list.bin";
@@ -16,12 +17,25 @@ const HEAD: &str = "Speed Files places 1";
 pub struct Wishes {
     pub hidden: bool,
     pub pins: Vec<Vec<u16>>,
-    /// The folders shown as tiles, and those in them that are lists again.
-    pub tiles: Vec<(Vec<u16>, bool)>,
+    /// The folders with a shape of their own, and those in them that have another one again.
+    pub shapes: Vec<(Vec<u16>, Shape)>,
+    /// The parts of the side panel that are closed.
+    pub folded: [bool; 2],
 }
 
 /// More folders than this are not remembered. The oldest go first.
-const TILES: usize = 300;
+const SHAPES: usize = 300;
+
+const FOLDED: [&str; 2] = ["closed do", "closed go"];
+
+fn word(shape: Shape) -> &'static str {
+    match shape {
+        Shape::Tiles => "tiles",
+        Shape::List => "list",
+        Shape::Big => "big",
+        Shape::One => "one",
+    }
+}
 
 impl Wishes {
     fn pack(&self) -> Vec<u16> {
@@ -29,12 +43,17 @@ impl Wishes {
         if self.hidden {
             text.extend(wide("\r\nhidden"));
         }
+        for (folded, word) in self.folded.iter().zip(FOLDED) {
+            if *folded {
+                text.extend(wide(&format!("\r\n{word}")));
+            }
+        }
         for pin in &self.pins {
             text.extend(wide("\r\nfolder\t"));
             text.extend(pin);
         }
-        for (path, tiles) in &self.tiles[self.tiles.len().saturating_sub(TILES)..] {
-            text.extend(wide(if *tiles { "\r\ntiles\t" } else { "\r\nlist\t" }));
+        for (path, shape) in &self.shapes[self.shapes.len().saturating_sub(SHAPES)..] {
+            text.extend(wide(&format!("\r\n{}\t", word(*shape))));
             text.extend(path);
         }
         text
@@ -48,18 +67,21 @@ impl Wishes {
         let mut wishes = Wishes::default();
         for line in lines {
             wishes.hidden |= line == wide("hidden");
+            for (folded, word) in wishes.folded.iter_mut().zip(FOLDED) {
+                *folded |= line == wide(word);
+            }
             if let Some(pin) = line.strip_prefix(&wide("folder\t")[..])
                 && matches!(pin, [_, 58, 92, _, ..] | [92, 92, _, ..])
                 && !pin.contains(&0)
             {
                 wishes.pins.push(pin.to_vec());
             }
-            for (word, tiles) in [("tiles\t", true), ("list\t", false)] {
-                if let Some(path) = line.strip_prefix(&wide(word)[..])
+            for shape in Shape::ALL {
+                if let Some(path) = line.strip_prefix(&wide(&format!("{}\t", word(shape)))[..])
                     && matches!(path, [_, 58, ..] | [92, 92, _, ..] | [42, _, ..])
                     && !path.contains(&0)
                 {
-                    wishes.tiles.push((path.to_vec(), tiles));
+                    wishes.shapes.push((path.to_vec(), shape));
                 }
             }
         }
@@ -110,7 +132,7 @@ mod tests {
 
     #[test]
     fn wishes() {
-        let some = Wishes { hidden: true, pins: vec![wide(r"C:\Work\මගේ 😀"), wide(r"\\server\share")], tiles: vec![(wide("D:"), true), (wide(r"D:\Old"), false), (wide("*found"), true)] };
+        let some = Wishes { hidden: true, pins: vec![wide(r"C:\Work\මගේ 😀"), wide(r"\\server\share")], shapes: vec![(wide("D:"), Shape::Big), (wide(r"D:\Old"), Shape::List), (wide("*found"), Shape::Tiles), (wide(r"D:\Old\Photos"), Shape::One)], folded: [false, true] };
         assert_eq!(Wishes::unpack(&some.pack()), Some(some));
         assert_eq!(Wishes::unpack(&wide(&format!("{HEAD}\r\nfolder\tC:relative\r\nfolder\t"))), Some(Wishes::default()));
         assert_eq!(Wishes::unpack(&[]), None);

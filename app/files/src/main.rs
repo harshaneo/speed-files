@@ -3,10 +3,13 @@
 //! Moving, copying, renaming and deleting are asked for in `hands.rs`, and done by the part called `change`, by its rules.
 #![windows_subsystem = "windows"]
 
+mod about;
+mod big;
+mod card;
 mod crash;
 mod details;
-mod dial;
 mod draw;
+mod drawings;
 mod elsewhere;
 mod field;
 mod glance;
@@ -14,12 +17,16 @@ mod hands;
 mod inside;
 mod kept;
 mod kinds;
+mod items;
 mod more;
+mod one;
 mod page;
+mod panel;
 mod read;
 mod say;
-mod stick;
+mod shape;
 mod tabs;
+mod tools;
 
 use field::Field;
 use hands::{Do, Hands};
@@ -34,8 +41,8 @@ use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
-use dial::GAP;
 use page::Row;
+use shape::{Lay, Shape};
 use tabs::Keeper;
 
 /// Everything that can be pressed. The first number is the pane it is in.
@@ -44,8 +51,7 @@ enum Act {
     Field(usize),
     Way(usize, usize),
     Sort(usize, Sort),
-    /// Pictures next to each other instead of a list, or a list again.
-    Tiles(usize, bool),
+    Shape(usize, Shape),
     /// The kind, the time, or where to look, for found things. Opens a menu.
     Sift(usize, usize),
     Row(usize, usize),
@@ -53,22 +59,30 @@ enum Act {
     Big(usize),
     /// The next thing, or the one before it, while one is that big.
     Next(usize, bool),
-    /// The word in the hand that opens what it holds.
+    /// Opens what is in the hand.
     Open(usize),
-    /// A place on the dial.
+    /// Picks a row besides what is picked already, or lets go of it.
+    Check(usize, usize),
+    /// A place in the side panel.
     Place(usize, usize),
-    /// The name of a group on the dial, to jump to another one.
+    /// The name of a group, to jump to another one.
     Day(usize, usize),
-    /// The dial itself. Dragging it moves the list.
-    Dial(usize),
+    Back,
+    Forward,
+    Up,
+    /// To where a name is typed to find it.
+    Find(usize),
+    /// Turns the way to this place into its address, to type another one.
+    Address(usize),
+    /// One of the two parts of the side panel opens or closes.
+    Fold(usize),
+    /// The empty part of the side panel.
+    Panel,
     /// The scroll bar.
     Bar(usize),
     /// What is read of the thing in the hand, and the scroll bar of that.
     Look(usize),
     Slide(usize),
-    /// The joystick, and its four ways: back, forward, and the hand up and down.
-    Knob(usize),
-    Stick(usize, usize),
     /// The empty part of a pane.
     Pane(usize),
     NewTab,
@@ -101,11 +115,10 @@ enum Act {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Look {
     Windows,
-    Light,
-    Red,
-    RedBlack,
-    /// The same, with buttons that stand up.
-    RedBlack3d,
+    Sky,
+    Field,
+    Evening,
+    Night,
 }
 
 /// A place you were at, as you left it.
@@ -135,10 +148,8 @@ struct Pane {
     /// How tall everything is, and how much of it fits.
     tall: f32,
     view: f32,
-    /// Shown as tiles. So many of them stand in one line, and so tall is a line. In a list that is one, and a row.
-    tiles: bool,
-    cols: usize,
-    gap: f32,
+    /// Where everything stands. Set by drawing.
+    lay: Lay,
     /// Where the list is on the screen. Set by drawing.
     area: Rect,
     /// The row the hand is on. There always is one, if there is any row.
@@ -149,23 +160,22 @@ struct Pane {
     touched: bool,
     /// Bring the held row into view with the next drawing.
     show: bool,
-    /// Where the hand is from the top of the list, and how fast it moves.
-    hand: (f32, f32),
     /// Every press on a row picks it.
     picking: bool,
-    /// Whether the dial has no room for all places, and whether the page was made for that.
-    short: bool,
-    /// Where the dial begins and how it is bent, if it reaches up to the top.
-    dial: Option<(f32, dial::Curve)>,
-    made_short: bool,
     /// Goes up whenever the page was worked out again.
     stamp: u32,
-    /// What is said about the thing in the hand.
-    card: dial::Card,
+    /// What there is to know about the thing in the hand.
+    card: card::Card,
     /// How far that was read.
     read: read::Reader,
-    /// When this page came up. It rolls in once.
+    /// When this page came up.
     came: Instant,
+    /// What is typed is an address, so it stands where the way was.
+    addressing: bool,
+    /// The files, without the folders, for looking at them one by one. The first number is the `stamp` they are from.
+    films: (u32, Vec<usize>),
+    /// How far the small ones below the big one have moved.
+    film_scroll: f32,
     /// What is typed as it was drawn, to know which letter was clicked.
     title: Cell<Option<(Words, f32, f32)>>,
     /// By path, so they stay picked when the page is sorted another way.
@@ -173,10 +183,7 @@ struct Pane {
     picked_size: u64,
     /// Where a range of picked rows starts.
     anchor: Option<usize>,
-    /// How far each row was from its new place when the page changed. They glide there.
-    glide: HashMap<Id, f32>,
-    glide_since: Instant,
-    /// When the hand last went a step, with the keys or the joystick.
+    /// When the hand last went a step.
     stepped: Option<Instant>,
     /// How this page was sorted and what was looked for.
     asked: (Sort, Filter, Vec<u16>),
@@ -197,29 +204,24 @@ impl Pane {
             goal: 0.0,
             tall: 0.0,
             view: 0.0,
-            tiles: false,
-            cols: 1,
-            gap: GAP,
+            lay: Lay::default(),
             area: Rect::default(),
             held: 0,
             wish: None,
             touched: false,
             show: true,
-            hand: (f32::NAN, 0.0),
             picking: false,
-            short: false,
-            dial: None,
-            made_short: false,
             stamp: 0,
-            card: dial::Card::default(),
+            card: card::Card::default(),
             read: read::Reader::default(),
             came: Instant::now(),
+            addressing: false,
+            films: (0, Vec::new()),
+            film_scroll: 0.0,
             title: Cell::new(None),
             picked: BTreeSet::new(),
             picked_size: 0,
             anchor: None,
-            glide: HashMap::new(),
-            glide_since: Instant::now(),
             stepped: None,
             asked: (Sort::Newest, Filter::default(), Vec::new()),
         }
@@ -233,8 +235,8 @@ impl Pane {
         if self.finding() { self.found_sort } else { self.sort }
     }
 
-    /// Works the page out again. With `settle`, rows glide from where they were.
-    fn refresh(&mut self, shelf: &Arc<Shelf>, index: &Index, view: &View, settle: bool) {
+    /// Works the page out again.
+    fn refresh(&mut self, shelf: &Arc<Shelf>, index: &Index, view: &View) {
         let by = self.sorted_by();
         let typed = (!self.field.is_blank()).then(|| self.field.text());
         let known = self.page.age == shelf.age();
@@ -252,27 +254,18 @@ impl Pane {
         let around: Vec<(usize, Id)> = if walks { (self.held.saturating_sub(8)..self.page.rows.len().min(self.held + 9)).filter(|&n| n != self.held).filter_map(|n| Some((n, now(&self.page.rows[n])?))).collect() } else { Vec::new() };
         self.asked = asked;
         let was = self.held;
-        let mut before = HashMap::new();
-        if settle && known && !self.tiles {
-            for (n, row) in self.page.rows.iter().enumerate() {
-                let top = self.row_top(n);
-                if top + GAP > self.scroll
-                    && top < self.scroll + self.view
-                    && let Some(id) = now(row)
-                {
-                    before.insert(id, top);
-                }
-            }
-        }
         let before_this = std::mem::take(&mut self.page);
-        self.page = page::make(shelf, index, view, &mut self.place, typed, by, self.filter, self.short, Some(&before_this));
-        (self.made_short, self.stamp) = (self.short, self.stamp.wrapping_add(1));
-        let tiles = self.page.body == page::Body::List && dial::tiles::wanted(&view.tiles, &dial::tiles::key(self));
-        if tiles != self.tiles {
+        self.page = page::make(shelf, index, view, &mut self.place, typed, by, self.filter, Some(&before_this));
+        self.stamp = self.stamp.wrapping_add(1).max(1);
+        let shape = shape::of(self, &view.shapes);
+        if shape != self.lay.shape {
             // Where the scrolling was means nothing any more. What is in the hand stays in sight.
-            (self.tiles, self.show) = (tiles, true);
-            (self.cols, self.gap) = (1, GAP);
-            before.clear();
+            (self.lay.shape, self.show) = (shape, true);
+        }
+        self.films = Default::default();
+        if shape == Shape::One {
+            let list = self.page.index(index);
+            self.films = (self.stamp, (0..self.page.rows.len()).filter(|&n| self.page.rows[n].extra.is_none() && !list.get(self.page.rows[n].id).is(FOLDER)).collect());
         }
         // The numbers only mean the same in the same list.
         let same = match (&own, &self.page.own) {
@@ -282,7 +275,6 @@ impl Pane {
         };
         if !same {
             anchor = None;
-            before.clear();
         }
         self.anchor = anchor.and_then(|id| self.page.rows.iter().position(|r| r.id == id));
         self.recount(index);
@@ -292,9 +284,9 @@ impl Pane {
             let moved = around.iter().filter_map(|(n, id)| Some(*places.get(id)? as isize - *n as isize)).collect();
             self.held = walks_on(was, self.held, moved).min(self.page.rows.len().saturating_sub(1));
         }
-        if settle && !self.tiles {
-            let way: HashMap<Id, f32> = self.page.rows.iter().enumerate().filter_map(|(n, r)| Some((r.id, before.get(&r.id)? - self.row_top(n)))).collect();
-            (self.glide, self.glide_since) = (way, Instant::now());
+        // One by one, what is shown is what is in the hand.
+        if let Some(&film) = self.films.1.get(self.films.1.partition_point(|&n| n < self.held)).or(self.films.1.last()) {
+            (self.held, self.touched) = (film, true);
         }
     }
 
@@ -354,12 +346,18 @@ impl Pane {
     /// A page that was not here before starts at its top, with its first thing in the hand.
     fn start(&mut self) {
         (self.scroll, self.goal, self.held, self.wish) = (0.0, 0.0, 0, None);
-        (self.touched, self.show, self.hand, self.came, self.stepped) = (false, true, (f32::NAN, 0.0), Instant::now(), None);
+        (self.touched, self.show, self.came, self.stepped, self.film_scroll) = (false, true, Instant::now(), None, 0.0);
     }
 
-    /// Top of a row, from the top of the list.
+    /// Top of a row, from the top of the page.
     fn row_top(&self, row: usize) -> f32 {
-        dial::PAD + (row / self.cols) as f32 * self.gap
+        self.lay.spot(row).1
+    }
+
+    /// The person chose what is in the hand, or it is the best of what was found. Until then all that can be done is about
+    /// the page itself.
+    fn holds(&self) -> bool {
+        (self.touched || self.finding()) && !self.page.rows.is_empty()
     }
 
     /// Top and height of the scroll bar's handle, on the screen.
@@ -375,24 +373,26 @@ impl Pane {
 
     /// Scrolls just far enough to see the row, and nothing at all if it is in sight.
     fn show_row(&mut self, row: usize) {
-        let top = self.row_top(row);
-        let air = dial::PAD.min((self.view - self.gap).max(0.0) / 2.0);
-        if top - air < self.goal {
-            self.scroll_to(top - air);
-        } else if top + self.gap + air > self.goal + self.view {
-            self.scroll_to(top + self.gap + air - self.view);
-        }
+        self.show_near(row, 8.0);
     }
 
-    /// The same for the keys: the next row is in sight as well, so nobody walks in the dark.
+    /// The same for the keys: some of the next line is in sight as well, so nobody walks in the dark.
     fn show_more(&mut self, row: usize) {
-        let gap = self.gap;
-        let ahead = GAP.min((self.view / gap - 2.0).max(0.0) * gap / 2.0);
-        let top = self.row_top(row);
-        if top - ahead < self.goal {
-            self.scroll_to(top - ahead);
-        } else if top + gap + ahead > self.goal + self.view {
-            self.scroll_to(top + gap + ahead - self.view);
+        self.show_near(row, 48.0);
+    }
+
+    fn show_near(&mut self, row: usize, air: f32) {
+        if self.lay.shape == Shape::One {
+            return;
+        }
+        let (top, tall) = (self.row_top(row), self.lay.h);
+        let air = air.min((self.view - tall).max(0.0) / 2.0);
+        // Above the first line stand the name of the group and the title.
+        let up = if self.lay.blocks.first().is_some_and(|b| b.first >= top) { 0.0 } else { top - air };
+        if top - air < self.goal {
+            self.scroll_to(up);
+        } else if top + tall + air > self.goal + self.view {
+            self.scroll_to(top + tall + air - self.view);
         }
     }
 }
@@ -455,6 +455,9 @@ struct Files {
     aloud: Heard,
     aloud_acts: Vec<Option<Act>>,
     header: f32,
+    /// Which parts of the side panel are closed, how far it is scrolled, and how far it can be.
+    folded: [bool; 2],
+    panel: (f32, f32),
     /// What the mouse is on.
     over: Option<Act>,
     mouse: (f32, f32),
@@ -469,8 +472,6 @@ struct Files {
     caret_since: Instant,
     /// The row the last click took, in case it turns out to be a double click.
     opened: Option<(usize, usize)>,
-    /// The page was made for a dial with more or less room, and is being made again.
-    drawn_wrong: bool,
     /// A message at the bottom.
     said: String,
     /// The same, from another thread.
@@ -489,7 +490,7 @@ impl Files {
         let wishes = kept::Wishes::load();
         let mut files = Files {
             window,
-            view: View { hidden: wishes.hidden, pins: wishes.pins, tiles: wishes.tiles, elsewhere: elsewhere::Elsewhere::new(move || bell.ring()), inside: inside::Inside::new(move || bell.ring()) },
+            view: View { hidden: wishes.hidden, pins: wishes.pins, shapes: wishes.shapes, elsewhere: elsewhere::Elsewhere::new(move || bell.ring()), inside: inside::Inside::new(move || bell.ring()) },
             shelf: Shelf::open(None, Some(Keeping { load: kept::load, save: kept::save }), move || bell.ring()),
             glance: glance::Glance::new(move || bell.ring()),
             pictures: Pictures::new(bell),
@@ -508,7 +509,9 @@ impl Files {
             spots: Vec::new(),
             aloud: Heard::default(),
             aloud_acts: Vec::new(),
-            header: 50.0,
+            header: 112.0,
+            folded: wishes.folded,
+            panel: (0.0, 0.0),
             over: None,
             mouse: (-1.0, -1.0),
             pressed: None,
@@ -518,7 +521,6 @@ impl Files {
             active: true,
             caret_since: Instant::now(),
             opened: None,
-            drawn_wrong: false,
             said: String::new(),
             heard: Arc::default(),
             last_frame: Instant::now(),
@@ -631,7 +633,6 @@ impl Files {
         (pane.field, pane.filter, pane.found_sort) = stay.search;
         pane.start();
         (pane.scroll, pane.goal, pane.wish) = (stay.scroll, stay.scroll, stay.held);
-        self.stick_kick(if back { stick::BACK } else { stick::FORWARD });
         self.arrived();
     }
 
@@ -852,7 +853,7 @@ impl Files {
     /// Which pane something belongs to.
     fn pane_of(act: Act) -> Option<usize> {
         match act {
-            Act::Field(p) | Act::Way(p, _) | Act::Sort(p, _) | Act::Tiles(p, _) | Act::Sift(p, _) | Act::Row(p, _) | Act::Open(p) | Act::Place(p, _) | Act::Day(p, _) | Act::Dial(p) | Act::For(p, _) | Act::To(p, _) | Act::Bar(p) | Act::Look(p) | Act::Slide(p) | Act::Pane(p) | Act::Knob(p) | Act::Stick(p, _) | Act::Big(p) | Act::Next(p, _) => Some(p),
+            Act::Field(p) | Act::Way(p, _) | Act::Sort(p, _) | Act::Shape(p, _) | Act::Check(p, _) | Act::Find(p) | Act::Address(p) | Act::Sift(p, _) | Act::Row(p, _) | Act::Open(p) | Act::Place(p, _) | Act::Day(p, _) | Act::For(p, _) | Act::To(p, _) | Act::Bar(p) | Act::Look(p) | Act::Slide(p) | Act::Pane(p) | Act::Big(p) | Act::Next(p, _) => Some(p),
             _ => None,
         }
     }
@@ -862,18 +863,43 @@ impl Files {
             self.turn_to(pane);
         }
         match act {
-            Act::Field(_) | Act::Bar(_) | Act::Slide(_) | Act::Pane(_) | Act::Dial(_) | Act::Knob(_) | Act::Said | Act::Name => {}
+            Act::Field(_) | Act::Bar(_) | Act::Slide(_) | Act::Panel | Act::Said | Act::Name => {}
+            Act::Pane(_) if self.big.is_some() => {}
+            Act::Pane(_) => {
+                let me = self.me();
+                me.let_go();
+                me.touched = false;
+            }
+            Act::Back => self.step(true),
+            Act::Forward => self.step(false),
+            Act::Up => self.up(),
+            Act::Fold(n) => {
+                self.folded[n] = !self.folded[n];
+                self.keep_wishes();
+            }
+            Act::Find(at) => {
+                let me = self.me();
+                if std::mem::take(&mut me.addressing) {
+                    me.field = Field::default();
+                    self.typed_over();
+                }
+                self.focus = Act::Field(at);
+                self.caret_since = Instant::now();
+            }
+            Act::Address(at) => {
+                let me = self.me();
+                let address = me.address().unwrap_or_default();
+                me.field = Field::default();
+                me.field.put(&address);
+                me.field.mark_all();
+                me.addressing = true;
+                self.focus = Act::Field(at);
+                self.typed_over();
+            }
+            Act::Check(pane, row) => self.click_row(pane, row, Held { ctrl: true, ..held }),
             Act::Look(_) if self.big.is_some() => {}
             Act::Look(_) | Act::Big(_) => self.big = if self.big.is_some() { None } else { self.can_be_big().then_some(0.0) },
             Act::Next(_, on) => self.big_step(if on { 1 } else { -1 }),
-            Act::Stick(_, to) => match to {
-                stick::BACK => self.step(true),
-                stick::FORWARD => self.step(false),
-                _ => {
-                    self.stick_kick(to);
-                    self.move_light(if to == stick::UP { -1 } else { 1 }, Held::default());
-                }
-            },
             Act::Sift(pane, which) => {
                 if let Some(at) = self.under(act) {
                     self.open_choice(pane, which, at);
@@ -913,8 +939,7 @@ impl Files {
                 self.do_in_hand(what);
             }
             Act::EndFind => {
-                self.me().field = Field::default();
-                self.typed_over();
+                self.end_find();
             }
             Act::Do(what) | Act::For(_, what) => self.do_it(what),
             Act::Item(i) => self.menu_item(i),
@@ -931,13 +956,12 @@ impl Files {
                 pane.anchor = None;
                 self.stale = true;
             }
-            Act::Tiles(_, tiles) if tiles == self.me().tiles => {}
-            Act::Tiles(_, tiles) => {
-                let key = dial::tiles::key(self.me());
-                dial::tiles::choose(&mut self.view.tiles, key, tiles);
+            Act::Shape(_, shape) if shape == self.me().lay.shape => {}
+            Act::Shape(_, shape) => {
+                let key = shape::key(self.me());
+                shape::choose(&mut self.view.shapes, key, shape);
                 self.keep_wishes();
-                let pane = self.me();
-                (pane.show, pane.hand, pane.came) = (true, (f32::NAN, 0.0), Instant::now());
+                self.me().show = true;
                 self.stale = true;
             }
             Act::Row(pane, row) => self.open_row(pane, row, held.ctrl),
@@ -978,8 +1002,8 @@ impl Files {
         }
         self.window.point(match over {
             _ if self.hands.drag.is_some() => Pointer::Arrow,
-            Some(Act::Field(_) | Act::Name) => Pointer::Text,
-            Some(Act::Pane(_) | Act::Dial(_) | Act::Said | Act::Menu | Act::Bar(_) | Act::Look(_) | Act::Slide(_) | Act::Minimise | Act::Maximise | Act::Close) | None => Pointer::Arrow,
+            Some(Act::Field(_) | Act::Address(_) | Act::Find(_) | Act::Name) => Pointer::Text,
+            Some(Act::Pane(_) | Act::Panel | Act::Row(..) | Act::Said | Act::Menu | Act::Bar(_) | Act::Look(_) | Act::Slide(_) | Act::Minimise | Act::Maximise | Act::Close) | None => Pointer::Arrow,
             _ => Pointer::Hand,
         });
     }
@@ -1022,11 +1046,11 @@ impl Files {
         match button {
             Button::Right => {
                 match spot {
-                    Some(Act::Row(pane, row)) => self.open_menu(pane, Some(row), (x, y)),
+                    Some(Act::Row(pane, row) | Act::Check(pane, row)) => self.open_menu(pane, Some(row), (x, y)),
                     Some(Act::Open(pane) | Act::Look(pane) | Act::Big(pane)) => self.open_menu(pane, Some(self.tabs[self.tab].panes[pane].held), (x, y)),
                     Some(Act::Pane(pane)) if self.big.is_some() => self.open_menu(pane, Some(self.tabs[self.tab].panes[pane].held), (x, y)),
                     Some(Act::Place(pane, n)) => self.open_place_menu(pane, n, (x, y)),
-                    Some(Act::Pane(pane) | Act::Dial(pane) | Act::Day(pane, _) | Act::Field(pane)) => self.open_menu(pane, None, (x, y)),
+                    Some(Act::Pane(pane) | Act::Day(pane, _) | Act::Field(pane)) => self.open_menu(pane, None, (x, y)),
                     _ => {}
                 }
                 return;
@@ -1047,11 +1071,6 @@ impl Files {
             }
             Button::Left => {}
         }
-        if let Some(act @ (Act::Knob(_) | Act::Stick(..))) = spot {
-            self.window.hold_mouse();
-            (self.pressed, self.opened) = (spot, None);
-            return self.stick_down(act, x, y, twice);
-        }
         if twice {
             // The first click took a row in the hand, the second one means: open it. The list may have moved a little
             // since then, so it is the row of the first click, not the one that is under the mouse now.
@@ -1060,7 +1079,7 @@ impl Files {
                 return;
             }
             // After any other first click, the second must not press what came up under the mouse.
-            if matches!(spot, Some(Act::Open(_))) || (!matches!(spot, Some(Act::Field(_))) && self.me().came.elapsed().as_millis() < 700) {
+            if matches!(spot, Some(Act::Open(_))) || (!matches!(spot, Some(Act::Field(_) | Act::Back | Act::Forward | Act::Up)) && self.me().came.elapsed().as_millis() < 700) {
                 return;
             }
         }
@@ -1069,10 +1088,6 @@ impl Files {
         self.window.redraw();
         match spot {
             Some(Act::Row(..)) => self.may_drag((x, y)),
-            Some(Act::Dial(pane)) => {
-                self.turn_to(pane);
-                self.grip = y + self.me().goal;
-            }
             Some(Act::Bar(pane)) => {
                 self.turn_to(pane);
                 let (top, tall) = self.me().handle();
@@ -1108,23 +1123,12 @@ impl Files {
         self.window.redraw();
     }
 
-    /// The dial turns with the mouse, and the list with the dial.
-    fn drag_dial(&mut self, pane: usize, y: f32) {
-        let to = self.grip - y;
-        let pane = &mut self.tabs[self.tab].panes[pane];
-        pane.scroll_to(to);
-        pane.scroll = pane.goal;
-        self.window.redraw();
-    }
-
     // ---------- Keys ----------
 
     fn typed_over(&mut self) {
         let pane = self.me();
-        let came = pane.came;
         pane.start();
-        // Every letter gives a new page. It only has to be right, it does not have to roll in.
-        (pane.found_sort, pane.came) = (Sort::Best, came);
+        pane.found_sort = Sort::Best;
         self.focus = Act::Field(self.at());
         self.caret_since = Instant::now();
         self.said.clear();
@@ -1132,24 +1136,40 @@ impl Files {
         self.window.redraw();
     }
 
-    /// Moves the hand up and down the rows. Above the first one is the place to type.
-    fn row_step(&mut self, by: isize) {
+    /// Ends the search, or the typing of an address.
+    fn end_find(&mut self) {
+        let me = self.me();
+        (me.field, me.addressing) = (Field::default(), false);
+        self.typed_over();
+    }
+
+    /// Moves the hand by so many things, or by so many lines. Above the first line is the place to type.
+    fn row_step(&mut self, by: isize, lines: bool) {
         let at = self.at();
         let me = self.me();
         let rows = me.page.rows.len();
         if rows == 0 {
             return;
         }
-        let (on, cols) = (me.held.min(rows - 1) as isize, me.cols as isize);
-        if by < 0 && (on == 0 || (by == -cols && on < cols)) {
+        let on = me.held.min(rows - 1);
+        let to = if me.lay.shape == Shape::One {
+            let films = &me.films.1;
+            let n = films.partition_point(|&f| f < on);
+            films.get(if me.touched { n.saturating_add_signed(by) } else { n }.min(films.len().saturating_sub(1))).copied()
+        } else if !me.touched && by > 0 && !matches!(by, 1_000_000_000) {
+            Some(on) // nothing was in the hand yet, so the first step takes the first thing
+        } else if lines {
+            me.lay.line_step(on, by).filter(|_| me.touched)
+        } else if by < 0 && (on == 0 || !me.touched) {
+            None
+        } else {
+            Some(on.saturating_add_signed(by).min(rows - 1))
+        };
+        let Some(to) = to else {
             me.scroll_to(0.0);
             self.focus = Act::Field(at);
             return self.window.redraw();
-        }
-        let mut to = (on + by).clamp(0, rows as isize - 1) as usize;
-        if cols > 1 && by >= cols && to as isize / cols == on / cols {
-            to = on as usize; // there is no line below this one
-        }
+        };
         (me.held, me.touched, me.wish) = (to, true, None);
         me.stepped = Some(Instant::now());
         me.show_more(to);
@@ -1162,7 +1182,7 @@ impl Files {
         let mut stops: Vec<Act> = Vec::new();
         for &(_, act) in &self.spots {
             // Enter opens what is in the hand, so its own button is no stop.
-            let skip = matches!(act, Act::Open(_) | Act::Dial(_) | Act::Knob(_) | Act::Said | Act::Bar(_) | Act::Slide(_) | Act::Pane(_) | Act::Minimise | Act::Maximise | Act::Close) || (matches!(act, Act::Row(..)) && stops.last().is_some_and(|a| matches!(a, Act::Row(..))));
+            let skip = matches!(act, Act::Open(_) | Act::Check(..) | Act::Panel | Act::Said | Act::Bar(_) | Act::Slide(_) | Act::Pane(_) | Act::Minimise | Act::Maximise | Act::Close) || (matches!(act, Act::Row(..)) && stops.last().is_some_and(|a| matches!(a, Act::Row(..))));
             if !skip && !stops.contains(&act) {
                 stops.push(act);
             }
@@ -1245,12 +1265,12 @@ impl Files {
     }
 
     /// Moves the hand, and with Shift picks everything on the way.
-    fn move_light(&mut self, by: isize, held: Held) {
+    fn move_light(&mut self, by: isize, lines: bool, held: Held) {
         let from = self.me().held;
         if !held.shift {
             self.me().anchor = None;
         }
-        self.row_step(by);
+        self.row_step(by, lines);
         if held.shift {
             self.stretch(Some(from));
         }
@@ -1306,12 +1326,10 @@ impl Files {
         }
         let typing = matches!(self.focus, Act::Field(_));
         let empty = self.me().field.is_empty();
-        let page = {
-            let pane = self.me();
-            ((pane.view / pane.gap) as isize - 1).max(1) * pane.cols as isize
-        };
-        // In tiles, the arrows go to all four sides.
-        let (cols, aside) = (self.me().cols as isize, self.me().tiles && (!typing || empty) && !held.ctrl);
+        let lay = &self.me().lay;
+        // Where things stand next to each other, the arrows go to all four sides.
+        let aside = (lay.cols > 1 || lay.shape == Shape::One) && (!typing || empty) && !held.ctrl;
+        let page = ((self.me().view / self.me().lay.gap.max(1.0)) as isize - 1).max(1);
         if !matches!(k, 0x10..=0x12) {
             self.by_keys = true;
         }
@@ -1331,8 +1349,7 @@ impl Files {
             (key::ESCAPE, _) => {
                 if self.let_go_of_one() {
                 } else if !empty {
-                    self.me().field = Field::default();
-                    self.typed_over();
+                    self.end_find();
                 } else if !self.said.is_empty() {
                     self.said.clear();
                 } else if self.hands.carry.take().is_none() && !self.me().back.is_empty() {
@@ -1354,7 +1371,7 @@ impl Files {
                         let shelf = self.shelf.clone();
                         let tab = &mut self.tabs[self.tab];
                         let me = &mut tab.panes[tab.active];
-                        me.refresh(&shelf, &shelf.index.read().unwrap(), &self.view, false);
+                        me.refresh(&shelf, &shelf.index.read().unwrap(), &self.view);
                         match me.page.address.clone() {
                             Some(place) => return self.go(place),
                             None => self.stale = true,
@@ -1368,14 +1385,14 @@ impl Files {
                 }
                 focus => self.act(focus, held),
             },
-            (key::UP, _) => self.move_light(-cols, held),
-            (key::DOWN, _) => self.move_light(cols, held),
-            (key::LEFT, _) if aside => self.move_light(-1, held),
-            (key::RIGHT, _) if aside => self.move_light(1, held),
-            (key::PAGE_UP, _) => self.move_light(-page, held),
-            (key::PAGE_DOWN, _) => self.move_light(page, held),
-            (key::HOME, _) if !typing || empty => self.move_light(-1_000_000_000, held),
-            (key::END, _) if !typing || empty => self.move_light(1_000_000_000, held),
+            (key::UP, _) => self.move_light(-1, true, held),
+            (key::DOWN, _) => self.move_light(1, true, held),
+            (key::LEFT, _) if aside => self.move_light(-1, false, held),
+            (key::RIGHT, _) if aside => self.move_light(1, false, held),
+            (key::PAGE_UP, _) => self.move_light(-page, true, held),
+            (key::PAGE_DOWN, _) => self.move_light(page, true, held),
+            (key::HOME, _) if !typing || empty => self.move_light(-1_000_000_000, false, held),
+            (key::END, _) if !typing || empty => self.move_light(1_000_000_000, false, held),
             (key::MENU, _) => self.menu_by_key(),
             (key::F10, _) if held.shift => self.menu_by_key(),
             (key::F2, _) => self.do_it(Do::Rename),
@@ -1647,10 +1664,6 @@ impl App for Files {
                     self.drag_bar(pane, y);
                 } else if let Some(Act::Slide(pane)) = self.pressed {
                     self.slide(pane, y);
-                } else if let Some(Act::Dial(pane)) = self.pressed {
-                    self.drag_dial(pane, y);
-                } else if self.hands.stick.held {
-                    self.stick_move(x, y);
                 } else if !self.drag(x, y, held) {
                     self.by_keys = false;
                     self.hover();
@@ -1667,9 +1680,6 @@ impl App for Files {
             Event::Up { x, y, held } => {
                 let pressed = self.pressed.take();
                 self.window.redraw();
-                if self.hands.stick.held {
-                    return self.stick_up(true);
-                }
                 if self.drop_it() {
                     return;
                 }
@@ -1686,7 +1696,6 @@ impl App for Files {
             }
             Event::Lost => {
                 self.pressed = None;
-                self.stick_up(false);
                 self.drag_lost();
             }
             Event::Wheel { x, y, by } => {
@@ -1703,10 +1712,18 @@ impl App for Files {
                     }
                     return;
                 }
+                if self.spots.iter().any(|(r, act)| *act == Act::Panel && r.has(x, y)) {
+                    self.panel.0 = (self.panel.0 + by * 76.0).clamp(0.0, self.panel.1);
+                    return self.window.redraw();
+                }
                 let pane = self.spots.iter().find(|(r, act)| matches!(act, Act::Pane(_)) && r.has(x, y)).and_then(|s| Files::pane_of(s.1)).unwrap_or(self.at());
                 let motion = self.motion;
+                if self.tabs[self.tab].panes.get(pane).is_some_and(|p| p.lay.shape == Shape::One) {
+                    self.turn_to(pane);
+                    return self.move_light(if by > 0.0 { 1 } else { -1 }, false, Held::default());
+                }
                 if let Some(pane) = self.tabs[self.tab].panes.get_mut(pane) {
-                    pane.scroll_to(pane.goal + by * if pane.tiles { pane.gap } else { GAP * 3.0 });
+                    pane.scroll_to(pane.goal + by * pane.lay.gap.max(132.0));
                     if !motion {
                         pane.scroll = pane.goal;
                     }
@@ -1753,7 +1770,7 @@ impl App for Files {
     fn part(&self, x: f32, y: f32) -> Part {
         match self.spot(x, y) {
             Some(Act::Maximise) => Part::Maximise,
-            None | Some(Act::Menu | Act::Dial(_)) if y < self.header => Part::Bar,
+            None | Some(Act::Menu) if y < self.header => Part::Bar,
             _ => Part::Inside,
         }
     }
@@ -1769,12 +1786,13 @@ fn kept_look() -> Look {
     look_of(&look_file().and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_default())
 }
 
-const LOOKS: [(&str, Look); 5] = [("windows", Look::Windows), ("light", Look::Light), ("red", Look::Red), ("red-black", Look::RedBlack), ("red-black-3d", Look::RedBlack3d)];
+const LOOKS: [(&str, Look); 5] = [("windows", Look::Windows), ("sky", Look::Sky), ("field", Look::Field), ("evening", Look::Evening), ("night", Look::Night)];
 
 fn look_of(text: &str) -> Look {
-    // Before 0.1.3 there was another dark one.
-    let word = text.split_whitespace().next().map(|w| if w == "dark" { "red-black" } else { w });
-    LOOKS.iter().find(|l| Some(l.0) == word).map_or(Look::Windows, |l| l.1)
+    if text.starts_with("light") {
+        return Look::Sky; // what it was called before 0.1.7. The other looks from then are gone.
+    }
+    LOOKS.iter().find(|l| Some(l.0) == text.split_whitespace().next()).map_or(Look::Windows, |l| l.1)
 }
 
 fn keep_look(look: Look) {
@@ -1799,9 +1817,9 @@ mod look_tests {
         }
         assert_eq!(look_of(""), Look::Windows);
         assert_eq!(look_of("something newer"), Look::Windows);
-        assert_eq!(look_of("dark"), Look::RedBlack);
-        // A trial version wrote more than one word.
-        assert_eq!(look_of("red raised"), Look::Red);
+        for gone in ["dark", "red", "red-black-3d", "red raised"] {
+            assert_eq!(look_of(gone), Look::Windows);
+        }
     }
 }
 
@@ -1895,25 +1913,25 @@ mod tests {
             assert!(since.elapsed().as_secs() < 60, "never done");
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
-        let view = View { hidden: false, pins: Vec::new(), tiles: Vec::new(), elsewhere: elsewhere::Elsewhere::new(|| {}), inside: inside::Inside::new(|| {}) };
+        let view = View { hidden: false, pins: Vec::new(), shapes: Vec::new(), elsewhere: elsewhere::Elsewhere::new(|| {}), inside: inside::Inside::new(|| {}) };
         let mut pane = Pane::new(Place::At(at.clone()));
         shelf.look_at(vec![at.clone()]);
-        pane.refresh(&shelf, &shelf.index.read().unwrap(), &view, false);
+        pane.refresh(&shelf, &shelf.index.read().unwrap(), &view);
         let (mut times, mut n) = (0, 1200);
         while times < 3 {
             assert!(since.elapsed().as_secs() < 60, "never tidied");
             {
                 let index = shelf.index.read().unwrap();
                 times += (pane.page.age != shelf.age()) as usize;
-                pane.refresh(&shelf, &index, &view, true);
+                pane.refresh(&shelf, &index, &view);
                 // It was made from the page before. One that knows nothing of that must be the same.
                 let mut fresh = Pane::new(Place::At(at.clone()));
                 fresh.sort = pane.sort;
-                fresh.refresh(&shelf, &index, &view, false);
+                fresh.refresh(&shelf, &index, &view);
                 let order = |pane: &Pane| pane.page.rows.iter().map(|r| r.id).collect::<Vec<_>>();
                 assert!(order(&pane) == order(&fresh), "{:?}", pane.sort);
                 if n % 5 == 0 {
-                    pane.sort = [Sort::Name, Sort::Newest, Sort::Biggest][n / 5 % 3];
+                    pane.sort = [Sort::Name, Sort::Newest, Sort::Biggest, Sort::Kind][n / 5 % 4];
                 }
                 // In the hand is always the thing with the highest number, which is the first to be past the end.
                 let rows = &pane.page.rows;
@@ -1938,13 +1956,13 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
         let index = shelf.index.read().unwrap();
-        let view = View { hidden: false, pins: Vec::new(), tiles: Vec::new(), elsewhere: elsewhere::Elsewhere::new(|| {}), inside: inside::Inside::new(|| {}) };
+        let view = View { hidden: false, pins: Vec::new(), shapes: Vec::new(), elsewhere: elsewhere::Elsewhere::new(|| {}), inside: inside::Inside::new(|| {}) };
         let big = wide(room.join("Big").to_str().unwrap());
         let show = |place: Place, typed: &str, filter: Filter| {
             let mut pane = Pane::new(place);
             (pane.filter, pane.sort) = (filter, Sort::Biggest);
             pane.field.put(&wide(typed));
-            pane.refresh(&shelf, &index, &view, false);
+            pane.refresh(&shelf, &index, &view);
             let mut names: Vec<String> = pane.page.rows.iter().map(|r| String::from_utf16_lossy(&page::name(&index, r.id))).collect();
             if !typed.is_empty() {
                 names.sort();

@@ -11,7 +11,7 @@ use std::thread::JoinHandle;
 const FILE: &str = "Speed Files tabs.txt";
 /// The first line. The number goes up when the lines below it change.
 const HEAD: &str = "Speed Files tabs 1";
-const SORTS: [(Sort, &str); 3] = [(Sort::Newest, "newest"), (Sort::Name, "name"), (Sort::Biggest, "biggest")];
+const SORTS: [(Sort, &str); 4] = [(Sort::Newest, "newest"), (Sort::Name, "name"), (Sort::Biggest, "biggest"), (Sort::Kind, "kind")];
 
 /// One line for each tab, and below it one for each side:
 /// `side`, whether it is the one that was used last or a hidden one, how it was sorted, and where it was.

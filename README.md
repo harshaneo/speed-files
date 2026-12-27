@@ -7,11 +7,11 @@
 
 # Speed Files
 
-**A file explorer for Windows that is a pleasure to look at.** Type to find anything on your PC, look into a file before you open it, and steer through your folders with a joystick.
+**A file explorer for Windows that you know how to use the moment it opens.** Type to find anything on your PC, look into a file before you open it, and always see what you can do next.
 
-![Speed Files showing a folder. A large dial on the left shows when each file was changed, a blue hand points at a text file, and the text can be read in a frame on the right.](pictures/light.png)
+![Speed Files showing a folder. A panel on the left asks What do you want to do and offers things like Open it, Rename it and Copy it. The files are tiles with coloured drawings, and the text of the picked file can be read in a thick yellow frame on the right.](pictures/documents.png)
 
-The big dial tells you *when*: today, yesterday, last week. The blue hand points at the file you are on. What is inside it shows on the right, so you often don't need to open it at all.
+On the left it asks **What do you want to do?** and offers what fits the thing you picked. Your folders and drives are right below. Your files are in the middle, and a look inside the one you picked is on the right. Everything stays in its place, so you never have to search for a button.
 
 It is one small file of about 2 MB. Nothing gets installed, it has no ads and no account, and it does not send anything over the internet.
 
@@ -30,7 +30,7 @@ Windows may warn you that the app comes from an unknown publisher, because it is
 
 ### Find while you type
 
-There is no search box to look for. Start typing, and names from all your drives show up. It can also look for words inside text files and documents.
+Just start typing, wherever you are, and names from all your drives show up. It can also look for words inside text files and documents.
 
 Small slips are fine: `lighthuose` finds the lighthouse. Names of folders count too, so `pictures boat` finds a boat inside Pictures.
 
@@ -42,27 +42,27 @@ Small slips are fine: `lighthuose` finds the lighthouse. Names of folders count 
 
 You can also choose a kind, a time and a size, and in a folder you can change **Whole PC** to **Only in here**.
 
-![Typing the word light shows seven things that were found, with the best match first](pictures/find.png)
+![Typing the word light shows seven things that were found, with the word marked in yellow in their names](pictures/find.png)
 
 ### Look before you open
 
-Photos, text, documents, slides and folders show in the frame on the right. You can scroll in it, and it remembers where you stopped. Press `Space` to see it as big as the window.
+Photos, text, documents, slides and folders show in the yellow frame on the right. You can scroll in it, and it remembers where you stopped. Press `Space` to see it as big as the window.
 
-![A folder with photos, and one of them in the preview](pictures/photos.png)
+![A folder with photos as tiles, and one of them in the preview](pictures/photos.png)
 
-Choose **Tiles** when you know a picture better than its name.
+See a folder as **Tiles**, as a **List**, as **Big** pictures, or **One by one**, which is good for going through photos.
 
-![The same folder as tiles: nine photos and more below, three in a row, each with its name](pictures/tiles.png)
+![One photo large in the middle, with the next ones in a row below it](pictures/one-by-one.png)
 
 **Details** says the exact size, when a photo was taken and with which camera, and who may change a file. You can make a file read only there.
 
 ### Your drives, and the room that is left
 
-A gauge at the bottom left shows how much is free: on one drive, or on all of them together.
+The first page shows how full each drive is, and how much room there is on all of them together. The bar turns red when a drive is nearly full.
 
 To see what takes the most room, right-click a drive or a folder and choose **Biggest files**.
 
-![The first page with four drives and the free space of each. A gauge shows that 3.4 of 7.1 TB is free.](pictures/drives.png)
+![The first page with six folders, four drives and the free space of each. 3.4 TB are free in all.](pictures/drives.png)
 
 ### Two folders side by side
 
@@ -70,27 +70,20 @@ Move or copy from one to the other without losing your place. There are tabs too
 
 ![Two folders next to each other in one window](pictures/side-by-side.png)
 
-### Four looks
+### Four colours
 
-Light is the one in the pictures above. The other three are red. Choose one under **Look**, or let it follow Windows: light when Windows is light, red and black when it is dark. Contrast themes work as well.
+Blue sky is the one in most pictures here. The others are Green field, Red evening and Night. Choose one under **Look**, or let it follow Windows: blue when Windows is light, night when it is dark. Contrast themes work as well.
 
-**Red and black**
+**Night**
 
-![A folder in the red and black look: a black window, a bright red dial, white words and a white hand](pictures/red-and-black.png)
+![A folder with photos on true black, with a dark blue panel](pictures/night.png)
 
-**Red and black, 3D buttons**
+**Red evening**, here as a list
 
-The same colours, with round buttons that stand up from the page.
-
-![A folder with photos in the same colours, with round white buttons that have a red side below](pictures/red-and-black-3d.png)
-
-**Red and white**
-
-![The first page in the red and white look: a white window, a bright red dial, black words and a black hand](pictures/red-and-white.png)
+![A folder as a list in red and white, with kind, date and size beside each name](pictures/evening.png)
 
 ### And the rest
 
-- **The joystick.** Left goes back, right goes forward, up and down move through the files, and a press opens.
 - **Everyday work.** Move, copy, rename, delete, and make or open zips.
 - **Fast copying.** Many small files are copied side by side.
 - **As administrator.** For programs that need it. Windows asks you first, as always.

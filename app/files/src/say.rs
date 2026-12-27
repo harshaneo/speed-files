@@ -69,20 +69,6 @@ pub fn short(time: u64, now: Local) -> String {
     }
 }
 
-/// How long ago it was, in the middle of a sentence. Both as Windows counts time.
-pub fn ago(time: u64, now: u64) -> String {
-    let minutes = now.saturating_sub(time) / 600_000_000;
-    let (then, today) = (local(time), local(now));
-    match () {
-        _ if minutes < 2 => "a moment ago".into(),
-        _ if minutes < 60 => format!("{minutes} minutes ago"),
-        _ if day(then) == day(today) && minutes < 120 => "an hour ago".into(),
-        _ if day(then) == day(today) => format!("{} hours ago", minutes / 60),
-        _ if day(today) - day(then) > 6 => format!("on {}", when(time, today)),
-        _ => when(time, today),
-    }
-}
-
 /// The group a date belongs to.
 pub fn age(time: u64, now: Local) -> String {
     let d = local(time);
@@ -117,15 +103,6 @@ mod tests {
         assert_eq!((many(1, "thing"), many(0, "thing")), ("1 thing".into(), "0 things".into()));
         let sizes = [(0, "nothing yet"), (1, "1 KB"), (1499, "1 KB"), (999_499, "999 KB"), (999_500, "1.0 MB"), (7_100_000, "7.1 MB"), (9_949_999, "9.9 MB"), (9_950_000, "10 MB"), (53_200_000_000, "53 GB"), (2_000_000_000_000, "2.0 TB")];
         sizes.iter().for_each(|(n, text)| assert_eq!(size(*n), *text));
-    }
-
-    #[test]
-    fn how_long_ago() {
-        let (noon, minute) = (134_000_000_000_000_000, 600_000_000);
-        assert_eq!([0, 1, 42, 70].map(|m| ago(noon - m * minute, noon)), ["a moment ago", "a moment ago", "42 minutes ago", "an hour ago"]);
-        assert_eq!(ago(noon - 3 * 24 * 60 * minute, noon), "3 days ago");
-        assert!(ago(noon - 60 * 24 * 60 * minute, noon).starts_with("on "));
-        assert_eq!(short(noon, local(noon)).len(), 5);
     }
 
     #[test]

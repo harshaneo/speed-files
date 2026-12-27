@@ -1,17 +1,20 @@
 //! What the thing in your hand says inside: its text, or the names of what is in it. It stands in a frame, scrolls by
 //! itself, and is still where you were when you come back to it.
 
-use crate::draw::{PLAIN, Scene, number};
-use crate::{Act, Files, Held, dial};
+use crate::draw::{PLAIN, Scene, number, scroll_bar};
+use crate::{Act, Files, Held};
 use speed_base::words::{first, places};
 use speed_change::Path;
 use speed_window::{Font, Rect, Role, Thing, Words, key, rect, wide};
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-const LINES: Font = Font { size: 20.0, spacing: 0.0, line: 1.65 };
-/// How tall one line is.
-const LINE: f32 = LINES.size * LINES.line;
+/// In a small frame the letters are smaller too, so that a line holds enough of them.
+fn font(w: f32) -> Font {
+    Font { size: if w < 400.0 { 16.0 } else { 20.0 }, spacing: 0.0, line: if w < 400.0 { 1.4 } else { 1.65 } }
+}
+/// About how tall one line is, for scrolling.
+const LINE: f32 = 33.0;
 /// The air inside the frame. On the right there is room for the scroll bar.
 const LEFT: f32 = 14.0;
 const RIGHT: f32 = 22.0;
@@ -23,21 +26,19 @@ const PATIENCE: Duration = Duration::from_millis(3);
 /// Of so many things it is remembered where you were.
 const KEPT: usize = 12;
 
-/// The frame around every preview, in the colour of the dial, so nobody takes what is in it for the page itself. It is
-/// always there and always the same, whatever it holds. Gives the room inside.
+/// The frame around every preview, so nobody takes what is in it for the page itself. It is always there and always the
+/// same, whatever it holds. Gives the room inside, which is like paper.
 pub fn frame(s: &mut Scene, r: Rect, keys: bool) -> Rect {
-    let thick = if r.w < 260.0 { 8.0 } else { 14.0 };
+    let thick = if r.w < 200.0 { 8.0 } else { 14.0 };
     let inner = rect(r.x + thick, r.y + thick, r.w - thick * 2.0, r.h - thick * 2.0);
+    s.p.fill(inner, s.c.paper);
     if s.c.edges {
         s.p.frame(r, 4.0, s.c.ink);
-    } else if s.stands() {
-        s.p.round(r, 24.0, s.c.dial);
-        s.p.round(inner, 12.0, s.c.ground);
     } else {
-        s.p.frame(r, thick, s.c.dial);
+        s.p.frame(r, thick, s.c.sign);
     }
     if keys {
-        s.p.frame(inner, 3.0, s.c.ink);
+        s.p.frame(inner, 3.0, s.c.paper_ink);
     }
     inner
 }
@@ -46,7 +47,7 @@ pub fn frame(s: &mut Scene, r: Rect, keys: bool) -> Rect {
 pub fn only_say(s: &mut Scene, r: Rect, say: &str) {
     let inner = frame(s, r, false);
     let words = s.p.words(&wide(say), PLAIN, Some((inner.w - LEFT * 2.0, 0)));
-    s.p.write(&words, inner.x + LEFT, inner.y + ABOVE + 4.0, s.c.ink);
+    s.p.write(&words, inner.x + LEFT, inner.y + ABOVE + 4.0, s.c.paper_ink);
     s.hear_words(rect(inner.x + LEFT, inner.y + ABOVE + 4.0, words.w, words.h), say);
 }
 
@@ -103,7 +104,7 @@ impl Reading {
     fn line(&self, s: &Scene, text: &Text, n: usize) -> Option<Words> {
         let most = if text.sentences { 0 } else { 1 };
         let line = text.lines.get(n).or(text.end.as_ref()).filter(|l| !l.is_empty())?;
-        Some(s.p.words(&wide(line), LINES, Some((self.w, most))))
+        Some(s.p.words(&wide(line), font(self.w), Some((self.w, most))))
     }
 
     /// Measures as far as this line, and as far down as this. True if that is all there is.
@@ -175,6 +176,8 @@ impl Reader {
         let act = Act::Look(i);
         let keys = s.focus == Some(act);
         let inner = frame(s, r, keys);
+        let paper = s.c.on_paper();
+let page = std::mem::replace(&mut s.c, paper);
         // Lines that go on for too long are hard to follow.
         let w = (inner.w - LEFT - RIGHT).min(WIDEST);
         let count = text.lines.len() + text.end.is_some() as usize;
@@ -240,7 +243,9 @@ impl Reader {
             } else if !text.words.is_empty() {
                 for place in places(&wide(&text.lines[n]), text.words) {
                     s.marked(&words, place.clone(), x, y, s.c.mark, false);
-                    s.marked(&words, place, x, y, s.c.ink, true);
+                    if s.c.edges {
+                        s.marked(&words, place, x, y, s.c.ink, true);
+                    }
                 }
             }
             s.p.write(&words, x, y, s.c.ink);
@@ -252,8 +257,9 @@ impl Reader {
         self.all.truncate(KEPT);
         if self.on {
             let (top, tall) = self.handle();
-            dial::scroll_bar(s, Act::Slide(i), inner.right() - 12.0, top, tall, rect(inner.right() - 18.0, inner.y, r.right() - inner.right() + 18.0, inner.h));
+            scroll_bar(s, Act::Slide(i), inner.right() - 12.0, top, tall, rect(inner.right() - 18.0, inner.y, r.right() - inner.right() + 18.0, inner.h));
         }
+        s.c = page;
     }
 }
 

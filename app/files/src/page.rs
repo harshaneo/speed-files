@@ -4,6 +4,7 @@ use crate::elsewhere::{self, Elsewhere, From, Key, Own};
 use crate::inside::{Asked, Inside, Look};
 use crate::kinds::Kind;
 use crate::{kinds, say};
+use crate::shape::Shape;
 use speed_base::find::{Sift, biggest_only, find_only, newest_only};
 use speed_base::index::{CLOSED, Entry, FOLDER, HIDDEN, Id, Index, LINK, PARTIAL, READ, TOP};
 use speed_base::order::{By, Near, numbers, sort, sort_again};
@@ -14,12 +15,12 @@ use speed_change::{Path, join, name_of, parent};
 use speed_window::wide;
 use std::sync::Arc;
 
-/// Things in a folder up to this many stand together. With more, folders come first.
-const TOGETHER: usize = 24;
+/// Fewer things than this stand in one group, whatever they are sorted by.
+const FEW: usize = 13;
+/// What a photo from a phone needs, to say how many more fit.
+const A_PHOTO: u64 = 5_600_000;
 const JUST_USED: usize = 200;
 const BIGGEST: usize = 200;
-/// How many just used files This PC shows: when all other places are on the dial, and when they have to share the list.
-const RECENT: [usize; 2] = [16, 6];
 /// As Windows counts time.
 const DAY: u64 = 24 * 3600 * 10_000_000;
 const MOST_FOUND: usize = 1000;
@@ -121,8 +122,8 @@ pub struct View {
     pub hidden: bool,
     /// Folders the person keeps on This PC.
     pub pins: Vec<Path>,
-    /// Where tiles are wanted instead of a list, or a list again. See `dial/tiles.rs`.
-    pub tiles: Vec<(Path, bool)>,
+    /// How the person wants to see folders. See `shape.rs`.
+    pub shapes: Vec<(Path, Shape)>,
     pub elsewhere: Elsewhere,
     pub inside: Inside,
 }
@@ -134,6 +135,7 @@ pub enum Sort {
     Name,
     Newest,
     Biggest,
+    Kind,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -151,8 +153,6 @@ pub struct Row {
     pub known: Option<Known>,
     /// It is not in any list, so `Page::extras` says everything about it. Then the number is `TOP`.
     pub extra: Option<usize>,
-    /// A just used file on This PC.
-    pub recent: bool,
 }
 
 /// A row of This PC that leads to a place outside of the list.
@@ -164,7 +164,7 @@ pub struct Extra {
     pub icon: kinds::Icon,
 }
 
-/// A place on the dial.
+/// A place in the side panel.
 #[derive(Clone)]
 pub struct Spot {
     pub name: Vec<u16>,
@@ -356,7 +356,7 @@ impl Maker<'_> {
     }
 
     fn row(&self, id: Id) -> Row {
-        Row { id, drive: self.drive(id), known: self.known_as(id), extra: None, recent: false }
+        Row { id, drive: self.drive(id), known: self.known_as(id), extra: None }
     }
 
     /// The folders the person keeps at hand. One that is not there now, maybe on a drive that was pulled out, comes back
@@ -365,18 +365,19 @@ impl Maker<'_> {
         view.pins.iter().filter_map(|pin| self.index.lookup(pin)).filter(|&id| self.index.get(id).is(FOLDER) && self.known_as(id).is_none())
     }
 
-    /// Every place on the dial.
+    /// Every place in the side panel.
     fn spots(&self, view: &View) -> Vec<Spot> {
         let at = |id: Id, icon: kinds::Icon| Spot { name: self.title(id), place: Place::At(path(self.index, id)), icon };
-        let mut spots = vec![Spot { name: wide("This PC"), place: Place::Home, icon: kinds::this_pc() }];
-        spots.extend(self.known.iter().map(|k| at(k.1, kinds::folder(Some(k.0), false, false))));
-        spots.extend(self.pins(view).map(|id| at(id, kinds::folder(None, false, false))));
+        let full = |id: Id| self.index.inside(id).len() > 0;
+        let mut spots = vec![Spot { name: wide("This PC"), place: Place::Home, icon: kinds::THIS_PC }];
+        spots.extend(self.known.iter().map(|k| at(k.1, kinds::folder(Some(k.0), false, false, full(k.1)))));
+        spots.extend(self.pins(view).map(|id| at(id, kinds::folder(None, false, false, full(id)))));
         let (far, phones) = extras(view);
         let extra = |e: Extra| Spot { name: e.name, place: e.place, icon: e.icon };
         spots.extend(far.into_iter().map(extra));
         spots.extend(self.index.inside(TOP).filter_map(|id| {
             let drive = &self.drives[self.drive(id)?];
-            Some(at(id, kinds::drive(drive.can_leave)))
+            Some(at(id, kinds::drive(drive.kind, drive.can_leave)))
         }));
         spots.extend(phones.into_iter().map(extra));
         spots
@@ -385,14 +386,12 @@ impl Maker<'_> {
     /// Everything in a folder, sorted and in groups. `was` is the page before, which often is nearly the same.
     fn fill(&self, page: &mut Page, mut ids: Vec<Id>, by: Sort, was: Option<&Page>) {
         (page.body, page.by) = (Body::List, Some(by));
-        let mut first = Vec::new();
-        if ids.len() > TOGETHER {
-            (first, ids) = ids.into_iter().partition(|&id| self.index.get(id).is(FOLDER));
-        }
-        let was = was.filter(|was| was.by == Some(by) && was.own.is_none() && was.age == page.age);
+        let mut first: Vec<Id>;
+        (first, ids) = ids.into_iter().partition(|&id| self.index.get(id).is(FOLDER));
+        let was = was.filter(|was| was.by == Some(by) && by != Sort::Kind && was.own.is_none() && was.age == page.age);
         let order = match by {
             Sort::Best | Sort::Newest => By::Newest,
-            Sort::Name => By::Name,
+            Sort::Name | Sort::Kind => By::Name,
             Sort::Biggest => By::Biggest,
         };
         let sorted = |ids: Vec<Id>| match was {
@@ -400,6 +399,9 @@ impl Maker<'_> {
             None => sort(self.index, ids, order),
         };
         (first, ids) = (sorted(first), sorted(ids));
+        if by == Sort::Kind {
+            self.by_kind(&mut ids);
+        }
         if !first.is_empty() {
             page.groups.push(Group { name: "Folders".into(), from: 0 });
         }
@@ -408,13 +410,40 @@ impl Maker<'_> {
         page.numbers = numbers(self.index, &first, order);
         // They are all in one folder, so none is a drive or all are.
         let drives = first.first().is_some_and(|&id| self.index.get(id).parent == TOP);
-        page.rows = first.into_iter().map(|id| Row { id, drive: if drives { self.drive(id) } else { None }, known: self.known_as(id), extra: None, recent: false }).collect();
+        page.rows = first.into_iter().map(|id| Row { id, drive: if drives { self.drive(id) } else { None }, known: self.known_as(id), extra: None }).collect();
+    }
+
+    fn kind(&self, id: Id) -> Kind {
+        kinds::kind(std::str::from_utf8(self.index.name(id)).unwrap_or(""))
+    }
+
+    /// Those of one kind stand together, and stay in the order they were in.
+    fn by_kind(&self, ids: &mut [Id]) {
+        ids.sort_by_cached_key(|&id| (!self.index.get(id).is(FOLDER), self.kind(id)));
     }
 
     /// Cuts sorted things into groups. The names of the groups follow what it is sorted by.
     fn groups(&self, ids: &[Id], by: Sort, from: usize, groups: &mut Vec<Group>) {
         let today = local(now());
         let index = self.index;
+        let folder = |id: Id| index.get(id).is(FOLDER);
+        if ids.len() < FEW {
+            if !ids.is_empty() {
+                groups.push(Group { name: if ids.iter().any(|&id| folder(id)) { "Files and folders" } else { "Files" }.into(), from });
+            }
+            return;
+        }
+        if by == Sort::Kind {
+            let mut last = None;
+            for (i, &id) in ids.iter().enumerate() {
+                let kind = if folder(id) { None } else { Some(self.kind(id)) };
+                if last != Some(kind) {
+                    groups.push(Group { name: kind.map_or("Folders", kinds::group).into(), from: from + i });
+                    last = Some(kind);
+                }
+            }
+            return;
+        }
         if by == Sort::Name {
             const LIKE_THE_LAST: usize = 6;
             let of = |id: Id| {
@@ -462,6 +491,11 @@ impl Maker<'_> {
             Sort::Name => sort(self.index, ids, By::Name),
             Sort::Newest => sort(self.index, ids, By::Newest),
             Sort::Biggest => sort(self.index, ids, By::Biggest),
+            Sort::Kind => {
+                let mut ids = sort(self.index, ids, By::Name);
+                self.by_kind(&mut ids);
+                ids
+            }
         }
     }
 }
@@ -622,27 +656,27 @@ fn extras(view: &View) -> (Vec<Extra>, Vec<Extra>) {
     let far = view.pins.iter().filter(|p| elsewhere::is_far(p));
     let pins = far.map(|pin| {
         let server = pin[2..].split(|&c| c == 92).next().unwrap_or_default();
-        Extra { name: name_of(pin).to_vec(), place: Place::At(pin.clone()), what: format!("on {}", String::from_utf16_lossy(server)), size: String::new(), icon: kinds::folder(None, true, false) }
+        Extra { name: name_of(pin).to_vec(), place: Place::At(pin.clone()), what: format!("on {}", String::from_utf16_lossy(server)), size: String::new(), icon: kinds::folder(None, true, false, true) }
     });
     let phones = view.elsewhere.get(&Key::Folder(elsewhere::all_phones())).map(|own| {
         own.index.inside(own.at).map(|id| {
             let name = name(&own.index, id);
-            Extra { place: Place::At(join(&elsewhere::all_phones(), &name)), name, what: "Phone".into(), size: String::new(), icon: kinds::phone() }
+            Extra { place: Place::At(join(&elsewhere::all_phones(), &name)), name, what: "Phone".into(), size: String::new(), icon: kinds::PHONE }
         }).collect()
     });
     (pins.collect(), phones.unwrap_or_default())
 }
 
 /// Works out the page for a place. A place that is gone becomes the nearest folder that is still there.
-/// `typed` is what is being looked for, if anything, and `filter` what else has to be true for it. `short` says that the
-/// dial has no room for the places, so This PC lists them. `was` is the page that was there before.
+/// `typed` is what is being looked for, if anything, and `filter` what else has to be true for it. `was` is the page that
+/// was there before.
 #[expect(clippy::too_many_arguments)]
-pub fn make(shelf: &Arc<Shelf>, index: &Index, view: &View, place: &mut Place, typed: Option<&[u16]>, by: Sort, filter: Filter, short: bool, was: Option<&Page>) -> Page {
+pub fn make(shelf: &Arc<Shelf>, index: &Index, view: &View, place: &mut Place, typed: Option<&[u16]>, by: Sort, filter: Filter, was: Option<&Page>) -> Page {
     let list_by = if by == Sort::Best { Sort::Newest } else { by };
     let far = elsewhere::key(place);
     if let (None, Some(key)) = (typed, &far) {
         return far_page(shelf, index, view, place, key, list_by).unwrap_or_else(|file| {
-            let page = make(shelf, index, view, place, typed, by, filter, short, None);
+            let page = make(shelf, index, view, place, typed, by, filter, None);
             Page { hold: Some(file), ..page }
         });
     }
@@ -689,8 +723,9 @@ pub fn make(shelf: &Arc<Shelf>, index: &Index, view: &View, place: &mut Place, t
     }
 
     if let Some(typed) = typed {
-        // The folder you are in joins the way back while you type over its name.
-        page.way.push((page.title.clone(), place.clone()));
+        // What you look for is the name of the page now, and the folder you are in is the last step to it.
+        let looked = format!("\u{201c}{}\u{201d}", String::from_utf16_lossy(typed).trim());
+        page.way.push((std::mem::replace(&mut page.title, wide(&looked)), place.clone()));
         if let Some((at, ends)) = address(typed) {
             address_page(&maker, &mut page, view, at, ends);
             page.drives = maker.drives;
@@ -747,27 +782,37 @@ pub fn make(shelf: &Arc<Shelf>, index: &Index, view: &View, place: &mut Place, t
         }
     } else if *place == Place::Home {
         page.body = Body::Home;
-        let recent = newest_only(index, RECENT[short as usize], now() + DAY, sift);
-        maker.groups(&recent, Sort::Newest, 0, &mut page.groups);
-        page.rows = recent.into_iter().map(|id| Row { recent: true, ..maker.row(id) }).collect();
         let (far, phones) = extras(view);
         let put = |page: &mut Page, extra: Extra| {
-            page.rows.push(Row { id: TOP, drive: None, known: None, extra: Some(page.extras.len()), recent: false });
+            page.rows.push(Row { id: TOP, drive: None, known: None, extra: Some(page.extras.len()) });
             page.extras.push(extra);
         };
-        if short {
-            let from = page.rows.len();
-            page.rows.extend(maker.known.iter().map(|k| maker.row(k.1)));
-            page.rows.extend(maker.pins(view).map(|id| maker.row(id)));
-            far.into_iter().for_each(|extra| put(&mut page, extra));
-            if page.rows.len() > from {
-                page.groups.push(Group { name: "Folders".into(), from });
-            }
-        }
-        page.groups.push(Group { name: "Drives".into(), from: page.rows.len() });
-        page.rows.extend(index.inside(TOP).map(|id| maker.row(id)));
+        let begin = |page: &mut Page, name: &str| page.groups.push(Group { name: name.into(), from: page.rows.len() });
+        begin(&mut page, "Your folders");
+        page.rows.extend(maker.known.iter().map(|k| maker.row(k.1)));
+        page.rows.extend(maker.pins(view).map(|id| maker.row(id)));
+        far.into_iter().for_each(|extra| put(&mut page, extra));
+        let leaves = |row: &Row| row.drive.is_some_and(|d| maker.drives[d].can_leave || maker.drives[d].kind == DriveKind::Removable);
+        let (plugged, stay): (Vec<Row>, Vec<Row>) = index.inside(TOP).map(|id| maker.row(id)).partition(leaves);
+        begin(&mut page, "Drives");
+        page.rows.extend(stay);
+        begin(&mut page, "Things you plugged in");
+        page.rows.extend(plugged);
         phones.into_iter().for_each(|extra| put(&mut page, extra));
-        page.about = if counting { "Reading your drives, so sizes still grow".into() } else { format!("What you used last{}", if checking { ". Still checking what changed since last time" } else { "" }) };
+        let all = page.rows.len();
+        let ends: Vec<usize> = page.groups.iter().skip(1).map(|g| g.from).chain([all]).collect();
+        let mut ends = ends.into_iter();
+        page.groups.retain(|g| ends.next().is_some_and(|end| end > g.from));
+        // Only what stays in the PC counts, unless there is nothing but what was plugged in.
+        let stays = |d: &Drive| d.kind == DriveKind::Fixed && !d.can_leave;
+        let any = maker.drives.iter().any(stays);
+        let free: u64 = maker.drives.iter().filter(|d| !any || stays(d)).map(|d| d.free).sum();
+        page.about = match free / A_PHOTO {
+            _ if maker.drives.is_empty() => String::new(),
+            _ if counting => "Reading your drives, so sizes still grow.".into(),
+            0..100 => format!("{} is free. That is nearly full.", say::size(free)),
+            photos => format!("Room for about {} more photos. {} is free.", say::count(round_down(photos as usize)), say::size(free)),
+        };
     } else if *place == Place::JustUsed {
         (page.spread, page.sifts) = (true, true);
         let ids = maker.sorted(newest_only(index, JUST_USED, now() + DAY, sift), list_by);
@@ -803,6 +848,9 @@ pub fn make(shelf: &Arc<Shelf>, index: &Index, view: &View, place: &mut Place, t
         let hidden = index.inside(id).len() - ids.len();
         page.unseen = hidden;
         page.about = folder_about(ids.len(), hidden, e.size, e.is(PARTIAL | CLOSED), counting);
+        if e.time > 0 {
+            page.about += &format!(". Last changed {}.", say::when(e.time, local(now())));
+        }
         if ids.is_empty() {
             page.body = Body::Empty(match () {
                 _ if e.is(CLOSED) => "Windows does not let you look in here.",
@@ -817,6 +865,12 @@ pub fn make(shelf: &Arc<Shelf>, index: &Index, view: &View, place: &mut Place, t
     }
     page.drives = maker.drives;
     page
+}
+
+/// So that a guess does not look like a count: 41,768 becomes 41,000.
+fn round_down(n: usize) -> usize {
+    let step = 10usize.pow(n.max(1).ilog10().saturating_sub(1));
+    n / step * step
 }
 
 fn folder_about(things: usize, hidden: usize, size: u64, at_least: bool, counting: bool) -> String {
@@ -835,7 +889,7 @@ pub fn what(page: &Page, index: &Index, row: Row) -> String {
         return page.extras[extra].what.clone();
     }
     let e = index.get(row.id);
-    if page.spread || row.recent {
+    if page.spread {
         if e.parent == TOP {
             return "in This PC".into();
         }

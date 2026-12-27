@@ -4,8 +4,9 @@
 use crate::elsewhere::{From, in_zip, is_far, is_phone, is_zip};
 use crate::field::Field;
 use crate::page::{Body, HOW_FAR, Place, SINCE, SIZES, SOUGHT, Since, Sought, WHERE};
+use crate::kinds::{self, Icon, Kind};
 use crate::say;
-use crate::{Act, Files, Look, Pane, dial, page};
+use crate::{Act, Files, Look, Pane, page};
 use speed_base::index::{FOLDER, Id, Index, TOP};
 use speed_base::shelf::Shelf;
 use crate::more::More;
@@ -43,7 +44,7 @@ pub enum Do {
     NewFile,
     /// The address of a thing, for another app.
     CopyPath,
-    /// Keep a folder on the dial, or take it off again.
+    /// Keep a folder in the side panel, or take it off again.
     Pin,
     Unpin,
     /// Whether hidden things show.
@@ -54,7 +55,7 @@ pub enum Do {
     Show,
     /// Every press picks one more, until that is ended again.
     PickMore,
-    /// All that did not fit next to the thing in the hand.
+    /// The menu of what is in the hand.
     More,
     /// Goes to this row.
     Jump(usize),
@@ -110,6 +111,7 @@ pub struct Drag {
 /// The dragged words after they were let go: into their new place, or back to where they came from.
 pub struct Flight {
     pub words: String,
+    pub icon: Icon,
     pub from: (f32, f32),
     pub to: (f32, f32),
     pub since: Instant,
@@ -163,8 +165,6 @@ pub struct Hands {
     /// Where the button went down on something that could be dragged.
     press: Option<(f32, f32)>,
     pub drag: Option<Drag>,
-    /// The joystick above the list.
-    pub stick: crate::stick::Stick,
     pub flight: Option<Flight>,
     pub menu: Option<Menu>,
     more: More,
@@ -183,12 +183,8 @@ pub struct Hands {
     pub fresh_since: Option<Instant>,
     /// Bring this into view as soon as it is on the page, and maybe start naming it.
     wish: Option<(Path, bool)>,
-    /// Something of ours changed the page, so rows glide to their new places.
-    pub settle: bool,
     /// What was picked last, so its check draws itself.
     pub ticked: Option<(Path, Instant)>,
-    /// How tall the bar at the bottom is right now.
-    pub strip: f32,
     /// Close as soon as the last job has stopped.
     closing: bool,
 }
@@ -212,6 +208,8 @@ pub struct Strip {
     /// How much is done, from 0 to 1.
     pub part: Option<f32>,
 }
+
+const UNPIN: &str = "Take it off the side";
 
 fn text(path: &[u16]) -> String {
     String::from_utf16_lossy(path)
@@ -406,7 +404,7 @@ fn touched(job: &Job, done: &Done) -> Vec<Path> {
 impl Pane {
     /// The places on This PC stay where they are, and so do drives.
     pub fn can_pick(&self, row: usize) -> bool {
-        self.page.rows.get(row).is_some_and(|r| r.drive.is_none() && r.extra.is_none() && (self.page.body == Body::List || r.recent))
+        self.page.rows.get(row).is_some_and(|r| r.drive.is_none() && r.extra.is_none() && self.page.body == Body::List)
     }
 
     /// Only while the page is of the same age as the list, or its numbers mean something else.
@@ -454,7 +452,7 @@ impl Pane {
     }
 
     /// What the page on the screen is of, as other apps would write it.
-    fn address(&self) -> Option<Path> {
+    pub fn address(&self) -> Option<Path> {
         match &self.place {
             _ if self.finding() => None,
             Place::At(at) => Some(at.clone()),
@@ -491,7 +489,7 @@ impl Files {
     /// What the keys mean right now: what is picked, or else what is in the hand, if that is where the keys are.
     fn what(&self) -> Vec<Path> {
         let pane = self.pane();
-        let on_row = matches!(self.focus, Act::Row(p, _) if p == self.at());
+        let on_row = pane.touched && matches!(self.focus, Act::Row(p, _) if p == self.at());
         if pane.picked.is_empty() && !(on_row && pane.can_pick(pane.held)) { Vec::new() } else { self.in_hand() }
     }
 
@@ -603,15 +601,13 @@ impl Files {
     /// Everything that can be done with these things. Without any, it is about the page.
     pub fn items(&self, index: &Index, i: usize, what: &[Path], on_row: bool) -> Vec<(String, &'static str, Do)> {
         let pane = &self.tabs[self.tab].panes[i];
-        // In a small window the places are on This PC, because the dial has no room for them.
-        let (pin, unpin) = if pane.short { ("Keep on This PC", "Take off This PC") } else { ("Keep on the dial", "Take off the dial") };
         if on_row && (what.is_empty() || (pane.picked.is_empty() && pane.page.extra(pane.held).is_some())) {
             // A place that is not on the drives: a phone, another PC, or a folder that is not there right now.
             let mut items = Vec::new();
             if let Some(at) = what.first() {
                 items.push(("Open".to_string(), "Enter", Do::Open));
                 if self.view.pins.contains(at) {
-                    items.push((unpin.into(), "", Do::Unpin));
+                    items.push((UNPIN.into(), "", Do::Unpin));
                 }
             }
             return items;
@@ -692,15 +688,15 @@ impl Files {
         }
         if let Some(one) = one.filter(|p| folder && matches!(from, None | Some(From::Net)) && parent(p).is_some()) {
             if self.view.pins.contains(one) {
-                add(unpin, "", Do::Unpin);
+                add(UNPIN, "", Do::Unpin);
             } else if !pane.page.spots.iter().any(|s| matches!(&s.place, Place::At(at) if at == one)) {
-                add(pin, "", Do::Pin);
+                add("Keep it on the side", "", Do::Pin);
             }
         }
         if self.drive_of(what).is_some() {
             add("Make it safe to pull out", "", Do::TakeOut);
         }
-        if on_row && one.is_some() && (pane.page.spread || pane.page.rows.get(pane.held).is_some_and(|r| r.recent)) {
+        if on_row && one.is_some() && pane.page.spread {
             add("Show its folder", "", Do::Show);
         }
         if let Some(one) = one.filter(|_| ours && on_row) {
@@ -735,8 +731,7 @@ impl Files {
             1 => SINCE.iter().map(|s| line(s.1, filter.time == s.0, Do::Time(s.0))).collect(),
             2 => WHERE.iter().map(|s| line(s.1, filter.inside == s.0, Do::Inside(s.0))).collect(),
             3 => HOW_FAR.iter().map(|s| line(s.1, filter.here == s.0, Do::Here(s.0))).collect(),
-            4 => SIZES.iter().map(|s| line(s.1, filter.size == s.0, Do::Size(s.0))).collect(),
-            _ => vec![line("New folder", false, Do::NewFolder), line("New file", false, Do::NewFile)],
+            _ => SIZES.iter().map(|s| line(s.1, filter.size == s.0, Do::Size(s.0))).collect(),
         };
         self.open_list(items, at);
     }
@@ -759,12 +754,12 @@ impl Files {
 
     /// How the window looks, and whether hidden things show.
     pub fn open_looks(&mut self, at: (f32, f32)) {
-        let mut items: Vec<(String, &'static str, Do)> = [("Same as Windows", Look::Windows), ("Light", Look::Light), ("Red and white", Look::Red), ("Red and black", Look::RedBlack), ("Red and black, 3D buttons", Look::RedBlack3d)].map(|(text, look)| (text.to_string(), if look == self.look { "✓" } else { "" }, Do::Look(look))).into();
+        let mut items: Vec<(String, &'static str, Do)> = [("Same as Windows", Look::Windows), ("Blue sky", Look::Sky), ("Green field", Look::Field), ("Red evening", Look::Evening), ("Night", Look::Night)].map(|(text, look)| (text.to_string(), if look == self.look { "✓" } else { "" }, Do::Look(look))).into();
         items.push((if self.view.hidden { "Leave hidden things out" } else { "Show hidden things" }.into(), "", Do::Hidden(!self.view.hidden)));
         self.open_list(items, at);
     }
 
-    /// The menu of a place on the dial.
+    /// The menu of a place in the side panel.
     pub fn open_place_menu(&mut self, pane: usize, n: usize, at: (f32, f32)) {
         self.keep_name();
         self.turn_to(pane);
@@ -787,7 +782,7 @@ impl Files {
             items.push(("Copy the address".into(), "", Do::CopyPath));
         }
         if self.view.pins.contains(&path) {
-            items.push(("Take off the dial".into(), "", Do::Unpin));
+            items.push((UNPIN.into(), "", Do::Unpin));
         }
         let what = vec![path];
         if self.drive_of(&what).is_some() {
@@ -1035,8 +1030,7 @@ impl Files {
                 }
                 self.keep_wishes();
                 self.stale = true;
-                let on = if self.pane().short { "This PC" } else { "the dial" };
-                self.tell(if act == Do::Pin { format!("{name} is on {on} now.") } else { format!("{name} is off {on}. The folder itself is where it was.") });
+                self.tell(if act == Do::Pin { format!("{name} is on the side now.") } else { format!("{name} is off the side. The folder itself is where it was.") });
             }
             Do::Hidden(on) => {
                 self.view.hidden = on;
@@ -1082,11 +1076,17 @@ impl Files {
                     }
                 }
             }
-            Do::More => {}
+            Do::More => {
+                let at = self.at();
+                let corner = self.under(Act::To(at, Do::More)).filter(|_| self.by_keys).unwrap_or(self.mouse);
+                self.open_menu(at, Some(self.pane().held), corner);
+            }
             Do::Jump(row) => {
                 self.hold(self.at(), row);
                 let me = self.me();
-                me.scroll_to(me.row_top(row) - dial::PAD);
+                let top = me.lay.blocks.iter().find(|b| b.from == row).map_or(0.0, |b| b.top);
+                me.show = false;
+                me.scroll_to(top - 6.0);
             }
             Do::Look(look) => self.set_look(look),
             Do::Replace => {
@@ -1165,7 +1165,7 @@ impl Files {
     }
 
     pub fn keep_wishes(&self) {
-        crate::kept::Wishes { hidden: self.view.hidden, pins: self.view.pins.clone(), tiles: self.view.tiles.clone() }.keep();
+        crate::kept::Wishes { hidden: self.view.hidden, pins: self.view.pins.clone(), shapes: self.view.shapes.clone(), folded: self.folded }.keep();
     }
 
     fn take_out(&mut self, letter: char) {
@@ -1312,7 +1312,6 @@ impl Files {
 
     fn finished(&mut self, job: &Job, mut done: Done) {
         self.stale = true;
-        self.hands.settle = true;
         // Tabs that were somewhere in what moved go along with it.
         let moved = done.steps.iter().filter_map(|s| if let Step::Moved { from, to } = s { Some((from, to)) } else { None });
         for (from, to) in moved.take(200) {
@@ -1327,7 +1326,7 @@ impl Files {
             }
             // And so do the folders on This PC.
             let mut any = false;
-            for pin in self.view.pins.iter_mut().chain(self.view.tiles.iter_mut().map(|t| &mut t.0)).filter(|p| is_in(p, from)) {
+            for pin in self.view.pins.iter_mut().chain(self.view.shapes.iter_mut().map(|t| &mut t.0)).filter(|p| is_in(p, from)) {
                 *pin = [&to[..], &pin[from.len()..]].concat();
                 any = true;
             }
@@ -1380,8 +1379,6 @@ impl Files {
             let folder = index.get(id).is(FOLDER);
             let Some(row) = pane.page.rows.iter().position(|r| r.id == id && r.extra.is_none()) else { continue };
             found = Some(folder);
-            // The page was measured before this row was on it.
-            pane.tall = pane.tall.max(pane.row_top(row) + pane.gap + dial::PAD);
             (pane.held, pane.touched, pane.show) = (row, true, true);
             if i == at && (name_it || self.by_keys) {
                 self.focus = Act::Row(at, row);
@@ -1415,6 +1412,7 @@ impl Files {
     }
 
     fn start_naming(&mut self, path: Path, folder: bool, many: Vec<Path>) {
+        self.me().show = true; // the field has to be in sight
         if let Err(why) = Rules::of_this_pc().allow(&path) {
             return self.tell(format!("{} keeps its name: {}.", text(name_of(&path)), reason(why)));
         }
@@ -1580,9 +1578,9 @@ impl Files {
         let Some(drag) = &self.hands.drag else { return };
         let copy = copy || (!drag.choice && !drag.foreign && !drag.out);
         let panes = &self.tabs[self.tab].panes;
-        // The word in the hand is on a row as well.
+        // The check of a row is on it as well.
         let spot = match self.spot(self.mouse.0, self.mouse.1) {
-            Some(Act::Open(pane)) => panes.get(pane).map(|p| Act::Row(pane, p.held)),
+            Some(Act::Check(pane, row)) => Some(Act::Row(pane, row)),
             other => other,
         };
         let whole = |pane: usize| panes.get(pane).and_then(Pane::folder).map(|f| (f, Act::Pane(pane)));
@@ -1656,7 +1654,7 @@ impl Files {
             Some(_) => self.mouse,
             None => drag.from,
         };
-        self.hands.flight = self.motion.then(|| Flight { words, from: self.mouse, to, since: Instant::now(), landed: drag.to.is_some() });
+        self.hands.flight = self.motion.then(|| Flight { words, icon: self.icon_of_all(&drag.what), from: self.mouse, to, since: Instant::now(), landed: drag.to.is_some() });
         if let Some((into, _)) = drag.to {
             for pane in &mut self.tabs[self.tab].panes {
                 pane.let_go();
@@ -1745,6 +1743,9 @@ impl Files {
             let stop = [("Stop", act(Do::Stop))];
             return Some(Strip { part, ..strip(words, if stopping { &[] } else { &stop })? });
         }
+        if hands.naming.is_some() {
+            return strip(self.naming_fact(), &[]);
+        }
         if !self.said.is_empty() {
             let mut buttons = Vec::new();
             match hands.taken.len() {
@@ -1771,9 +1772,28 @@ impl Files {
         None
     }
 
-    /// The words that follow the mouse.
-    pub fn ghost(&self) -> Option<String> {
-        self.hands.drag.as_ref().filter(|d| !d.away).map(|d| called(&d.what))
+    /// What a new name means, while it is typed.
+    fn naming_fact(&self) -> String {
+        let Some(naming) = &self.hands.naming else { return String::new() };
+        if naming.many.is_empty() {
+            return "Enter keeps the name, Esc leaves it as it was.".into();
+        }
+        let name = text(naming.field.text());
+        let name = if name.trim().is_empty() { "Name" } else { name.trim() };
+        let ends: HashSet<String> = naming.many.iter().map(|p| text(name_of(p)).rsplit_once('.').map_or(String::new(), |e| format!(".{}", e.1))).collect();
+        let end = if ends.len() == 1 { ends.into_iter().next().unwrap_or_default() } else { String::new() };
+        format!("They become {name} 1{end}, {name} 2{end} and so on. Enter keeps it, Esc does not.")
+    }
+
+    /// What follows the mouse.
+    pub fn ghost(&self) -> Option<(Icon, String)> {
+        self.hands.drag.as_ref().filter(|d| !d.away).map(|d| (self.icon_of_all(&d.what), called(&d.what)))
+    }
+
+    /// The drawing of the first of them.
+    fn icon_of_all(&self, what: &[Path]) -> Icon {
+        let Some(first) = what.first() else { return kinds::file(Kind::Other) };
+        if parent(first).is_none() || self.is_folder(first) { kinds::folder(None, false, false, true) } else { kinds::file(kinds::kind(&text(name_of(first)))) }
     }
 }
 

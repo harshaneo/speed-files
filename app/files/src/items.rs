@@ -1,0 +1,528 @@
+//! Your things: the name of the place, how they are sorted and shown, and the things themselves as tiles, as a list or big.
+
+use crate::card::{icon_of, icon_of_place, row_name};
+use crate::draw::{EDGE, NEW, PLAIN, SMALL, Scene, TALL, ease, fills, mix, number, plain, scroll_bar, used};
+use crate::glance::Glance;
+use crate::hands::Do;
+use crate::kinds::{self, Kind};
+use crate::page::{self, Body, HOW_FAR, Place, SINCE, SIZES, SOUGHT, Sort, WHERE};
+use crate::shape::{INSET, Lay, Shape};
+use crate::{Act, Pane, one, say};
+use speed_base::index::HIDDEN;
+use speed_change::Path;
+use speed_window::{Colour, Font, Pictures, Rect, Role, Thing, Words, rect, wide};
+use std::ops::Range;
+
+type Buttons = Vec<(String, Act, bool)>;
+
+const WAYS: f32 = 18.0;
+
+/// The ways to sort, the ways to see it, and what else belongs to the whole page.
+fn ways(pane: &Pane, i: usize) -> [Buttons; 3] {
+    let page = &pane.page;
+    let (mut sorts, mut shapes, mut more) = (Vec::new(), Vec::new(), Vec::new());
+    // What starts like a typed address stands by its name.
+    if page.body == Body::List && (page.sifts || !pane.finding()) {
+        let now = pane.sorted_by();
+        if pane.finding() {
+            sorts.push(("Best first".into(), Act::Sort(i, Sort::Best), now == Sort::Best));
+        }
+        // The biggest files stand by their size, or it would be another page.
+        if !matches!(pane.place, Place::Biggest(_)) || pane.finding() {
+            sorts.extend([("Newest", Sort::Newest), ("A to Z", Sort::Name), ("Biggest", Sort::Biggest), ("Kind", Sort::Kind)].map(|(text, by)| (text.into(), Act::Sort(i, by), now == by)));
+        }
+    }
+    if !matches!(page.body, Body::Empty(_)) {
+        shapes = Shape::ALL.into_iter().filter(|&s| s != Shape::One || page.body == Body::List).map(|s| (s.name().into(), Act::Shape(i, s), pane.lay.shape == s)).collect();
+    }
+    if page.sifts {
+        let filter = pane.filter;
+        let kind = SOUGHT.iter().find(|k| k.0 == filter.kind).map_or("", |k| k.1);
+        let time = SINCE.iter().find(|t| t.0 == filter.time).map_or("", |t| t.1);
+        more.push((kind.into(), Act::Sift(i, 0), filter.kind.is_some()));
+        more.push((time.into(), Act::Sift(i, 1), filter.time.is_some()));
+        // Among the biggest ones nobody needs to ask for big ones, and very few files that can be read are big.
+        if !matches!(pane.place, Place::Biggest(_)) && !filter.inside {
+            more.push((SIZES.iter().find(|s| s.0 == filter.size).map_or("", |s| s.1).into(), Act::Sift(i, 4), filter.size > 0));
+        }
+        if pane.finding() {
+            more.push((WHERE[filter.inside as usize].1.into(), Act::Sift(i, 2), filter.inside));
+            if matches!(pane.place, Place::At(_)) && page.from().is_none() && crate::elsewhere::key(&pane.place).is_none() {
+                more.push((HOW_FAR[filter.here as usize].1.into(), Act::Sift(i, 3), filter.here));
+            }
+        }
+    }
+    if page.unseen > 0 {
+        more.push((format!("Show {} hidden", say::count(page.unseen)), Act::For(i, Do::Hidden(true)), false));
+    } else if page.hidden && !pane.finding() && matches!(pane.place, Place::At(_)) {
+        more.push(("Leave hidden things out".into(), Act::For(i, Do::Hidden(false)), false));
+    }
+    [sorts, shapes, more]
+}
+
+/// The top of a page. It scrolls away with the list.
+struct Title {
+    name: Words,
+    about: Words,
+    pic: f32,
+    /// Where the name starts, from the top.
+    at: f32,
+    ways: Vec<(f32, f32, (String, Act, bool))>,
+    tall: f32,
+}
+
+impl Title {
+    fn new(s: &Scene, pane: &Pane, i: usize, w: f32, small: bool) -> Title {
+        let (pic, above, big) = if small { (60.0, 12.0, 32.0) } else { (92.0, 18.0, 48.0) };
+        let most = (w - EDGE * 2.0 - pic - 20.0).max(80.0);
+        let font = Font { size: big, spacing: -0.02, line: 1.0 };
+        let text = &pane.page.title;
+        // A long name gets smaller letters before it goes on in the next line.
+        let mut name = s.p.words(text, font, Some((most, 1)));
+        for size in [big, big * 0.8, big * 0.65] {
+            let one = s.p.words(text, Font { size, ..font }, None);
+            if one.w <= most {
+                name = one;
+                break;
+            }
+            name = s.p.words(text, Font { size, line: 1.1, ..font }, Some((most, 2)));
+        }
+        let about = s.p.words(&wide(&pane.page.about), Font { size: if small { 16.0 } else { 18.0 }, ..PLAIN }, Some((most, 2)));
+        let words = name.h + if pane.page.about.is_empty() { 0.0 } else { 10.0 + about.h };
+        let tall = words.max(pic);
+        let at = above + (tall - words) / 2.0;
+
+        // On the left how it is sorted, on the right how it is shown. If they do not fit side by side, they go on below.
+        let [sorts, shapes, more] = ways(pane, i);
+        let (left, right) = (EDGE, w - EDGE);
+        let wide_as = |all: &Buttons| all.iter().map(|b| s.width(&b.0).max(24.0) + WAYS).sum::<f32>() - WAYS;
+        let mut y = above + tall + 4.0;
+        let mut ways = Vec::new();
+        let mut line = |buttons: Buttons, mut x: f32, y: &mut f32| {
+            for button in buttons {
+                let w = s.width(&button.0).max(24.0);
+                if x > left && x + w > right {
+                    (x, *y) = (left, *y + TALL);
+                }
+                ways.push((x, *y, button));
+                x += w + WAYS;
+            }
+            x
+        };
+        let (a, b) = (wide_as(&sorts), wide_as(&shapes));
+        let any = !sorts.is_empty() || !shapes.is_empty();
+        if shapes.is_empty() || a.max(0.0) + 28.0 + b <= right - left {
+            line(sorts, left, &mut y);
+            line(shapes, right - b, &mut y);
+        } else {
+            let x = line(sorts, left, &mut y);
+            line(shapes, if x + 10.0 + b > right { right + 1.0 } else { x + 10.0 }, &mut y);
+        }
+        if any {
+            y += TALL;
+        }
+        if !more.is_empty() {
+            line(more, left, &mut y);
+            y += TALL;
+        }
+        Title { name, about, pic, at, ways, tall: y + 8.0 }
+    }
+
+    fn draw(&self, s: &mut Scene, pane: &Pane, area: Rect, y: f32, aside: bool) {
+        let icon = icon_of_place(pane, s.index);
+        let left = area.x + EDGE;
+        s.icon(icon, left, y + if self.pic < 90.0 { 12.0 } else { 18.0 }, self.pic);
+        let (x, top) = (left + self.pic + 20.0, y + self.at);
+        s.p.write(&self.name, x - self.name.air().clamp(-4.0, 4.0), top, if aside { s.c.soft } else { s.c.ink });
+        s.hear_words(rect(x, top, self.name.w, self.name.h), &plain(&pane.page.title));
+        if !pane.page.about.is_empty() {
+            let top = top + self.name.h + 10.0;
+            s.p.write(&self.about, x, top, s.c.ink);
+            s.hear_words(rect(x, top, self.about.w, self.about.h), &pane.page.about);
+        }
+        s.pen = s.c.ink;
+        for (x, at, (text, act, on)) in &self.ways {
+            s.button(area.x + x, y + at, TALL, &wide(text), *act, *on, area.w - EDGE * 2.0);
+        }
+    }
+}
+
+#[expect(clippy::too_many_arguments)]
+pub fn draw_pane(s: &mut Scene, pane: &mut Pane, i: usize, area: Rect, step: f32, aside: bool, small: bool, pictures: &Pictures, glance: &Glance) {
+    s.spot(area, Act::Pane(i));
+    let rows = pane.page.rows.len();
+    let title = Title::new(s, pane, i, area.w, small || area.w < 440.0);
+    let was = (pane.lay.cols, pane.lay.w);
+    pane.lay = Lay::new(pane.lay.shape, &pane.page.groups, rows, area.w, title.tall + 4.0);
+    // When the window gets another size, what is in the hand stays in view.
+    let at = pane.row_top(pane.held) - pane.scroll;
+    pane.show |= rows > 0 && pane.touched && (was != (pane.lay.cols, pane.lay.w) || pane.view > area.h + 1.0) && at + pane.lay.h > 0.0 && at < pane.view;
+    (pane.area, pane.view, pane.tall) = (area, area.h, pane.lay.tall);
+    pane.held = pane.held.min(rows.saturating_sub(1));
+
+    if pane.lay.shape == Shape::One {
+        (pane.scroll, pane.goal, pane.tall) = (0.0, 0.0, 0.0);
+        title.draw(s, pane, area, area.y, aside);
+        let top = area.y + title.tall;
+        return one::draw(s, pane, i, rect(area.x, top, area.w, area.bottom() - top), step, pictures, glance);
+    }
+    if std::mem::take(&mut pane.show) && rows > 0 {
+        if pane.touched {
+            pane.show_row(pane.held);
+        }
+        if pane.came.elapsed().as_millis() < 100 {
+            pane.scroll = pane.goal;
+        }
+    }
+    pane.scroll = pane.scroll.min((pane.tall - pane.view).max(0.0));
+
+    let base = area.y - pane.scroll;
+    if title.tall > pane.scroll {
+        title.draw(s, pane, area, base, aside);
+    }
+    if let Body::Empty(words) = pane.page.body
+        && !words.is_empty()
+    {
+        let words_at = s.p.words(&wide(words), Font { size: 22.0, spacing: -0.005, line: 1.25 }, Some((area.w - EDGE * 2.0, 0)));
+        s.p.write(&words_at, area.x + EDGE, base + title.tall + 14.0, s.c.ink);
+        s.hear_words(rect(area.x + EDGE, base + title.tall + 14.0, words_at.w, words_at.h), words);
+    }
+    if rows == 0 {
+        return;
+    }
+
+    let page = &pane.page;
+    s.inside = s.hear(area, None, number((i, "list", &page.title)), Thing { role: Role::List, name: plain(&page.title), ..Thing::default() });
+    let (from, to) = (pane.scroll, pane.scroll + area.h);
+    let lay = &pane.lay;
+    let first = lay.blocks.partition_point(|b| b.top <= from).saturating_sub(1);
+    for (g, block) in lay.blocks.iter().enumerate().skip(first).take_while(|b| b.1.top < to) {
+        if block.first > block.top && block.top + 40.0 > from {
+            heading(s, pane, i, g, block.to - block.from, area, base + block.top);
+        }
+        for n in lay.seen(block, from, to) {
+            let (x, y) = lay.spot(n);
+            item(s, pane, i, n, rect(area.x + x, base + y, lay.w, lay.h), aside, pictures);
+        }
+    }
+    s.inside = 0;
+    if pane.tall > pane.view + 1.0 {
+        let (top, tall) = pane.handle();
+        scroll_bar(s, Act::Bar(i), area.right() - 12.0, top, tall, rect(area.right() - 18.0, area.y, 18.0, area.h));
+    }
+}
+
+/// The name of a group, how much is in it, and its line.
+fn heading(s: &mut Scene, pane: &Pane, i: usize, g: usize, count: usize, area: Rect, y: f32) {
+    let act = Act::Day(i, g);
+    let group = &pane.page.groups[g];
+    let (x, w) = (area.x + INSET, area.w - INSET * 2.0);
+    let words = s.p.words(&wide(&group.name), Font { size: 20.0, ..PLAIN }, Some((w - 80.0, 1)));
+    let top = y + 5.0;
+    s.p.write(&words, x, top, s.c.ink);
+    let many = s.p.words(&wide(&say::count(count)), SMALL, None);
+    s.p.write(&many, x + words.w + 10.0, top + words.baseline - many.baseline, s.c.soft);
+    s.p.line(x, y + 40.0, w, 3.0, if s.c.edges { s.c.ink } else { s.c.band });
+    if pane.page.groups.len() > 1 {
+        let r = rect(x - 4.0, y, words.w + many.w + 18.0, 37.0);
+        if s.over == Some(act) {
+            s.p.line(x, top + words.baseline + 6.0, words.w, 2.0, s.c.ink);
+        }
+        s.show_focus(r, act, s.c.ink);
+        s.spot(r, act);
+        s.hear_button(r, act, group.name.clone(), false);
+    } else {
+        s.hear_words(rect(x, y, words.w, 37.0), &group.name);
+    }
+}
+
+/// How one thing looks right now.
+#[derive(Clone, Copy)]
+struct Look {
+    ink: Colour,
+    soft: Colour,
+    /// What is under it.
+    under: Colour,
+    held: bool,
+}
+
+/// Where the typed words are in a name.
+fn hits(name: &[u16], typed: &[u16]) -> Vec<Range<usize>> {
+    let low = |text: &[u16]| -> Vec<u16> {
+        let one = |&c: &u16| char::from_u32(c as u32).and_then(|c| c.to_lowercase().next()).map_or(c, |c| u16::try_from(c as u32).unwrap_or(32));
+        text.iter().map(one).collect()
+    };
+    let (name, typed) = (low(name), low(typed));
+    let words = typed.split(|&c| c == 32).filter(|w| !w.is_empty());
+    words.filter_map(|word| name.windows(word.len()).position(|part| part == word).map(|at| at..at + word.len())).collect()
+}
+
+#[expect(clippy::too_many_arguments)]
+fn write_name(s: &mut Scene, pane: &Pane, name: &[u16], font: Font, (x, y): (f32, f32), (most, lines): (f32, u32), look: Look, middle: Option<f32>) -> (Words, f32) {
+    let words = s.p.words(name, font, Some((most.max(24.0), lines)));
+    let y = middle.map_or(y, |h| y + (h - words.h) / 2.0);
+    if pane.finding() && !pane.filter.inside && !look.held {
+        for part in hits(name, pane.field.text()) {
+            s.marked(&words, part.clone(), x, y, s.c.mark, false);
+            if s.c.edges {
+                s.marked(&words, part, x, y, s.c.ink, true);
+            }
+        }
+    }
+    s.p.write(&words, x, y, look.ink);
+    (words, y)
+}
+
+/// The picture of a photo, or the drawing of what it is.
+pub fn picture(s: &mut Scene, pane: &Pane, n: usize, place: Rect, art: f32, pictures: &Pictures) {
+    let row = pane.page.rows[n];
+    let photo = s.photo(row.id, place.w).filter(|_| row.extra.is_none());
+    match photo.as_ref().and_then(|want| pictures.get(want)) {
+        Some(Some(picture)) => {
+            // As big as the place for it, cut at two sides. A small one is not blown up.
+            let (pw, ph) = (picture.width as f32 / s.p.scale() * 1.5, picture.height as f32 / s.p.scale() * 1.5);
+            let to = if pw < place.w && ph < place.h { rect(place.x + (place.w - pw) / 2.0, place.y + (place.h - ph) / 2.0, pw, ph) } else { place };
+            s.p.picture(&picture, to);
+            if place.h > 50.0 && kinds::kind(&speed_base::names::text(s.index.name(row.id))) == Kind::Video {
+                // The sign that it plays.
+                let (x, y) = (place.x + 17.0, place.bottom() - 17.0);
+                s.p.disc(x, y, 12.0, 0xFFFFFF);
+                s.p.patch(&[[x - 4.0, y - 6.0], [x + 7.0, y], [x - 4.0, y + 6.0]], 0x0B1F44);
+            }
+        }
+        other => {
+            if let (None, Some(want)) = (other, photo) {
+                s.wants.push(want);
+            }
+            let icon = icon_of(&pane.page, s.index, row);
+            s.icon(icon, place.x + (place.w - art) / 2.0, place.y + (place.h - art) / 2.0, art);
+        }
+    }
+}
+
+fn item(s: &mut Scene, pane: &Pane, i: usize, n: usize, r: Rect, aside: bool, pictures: &Pictures) {
+    let page = &pane.page;
+    let row = page.rows[n];
+    let act = Act::Row(i, n);
+    let e = *s.index.get(row.id);
+    let cares = s.hands.cares() || !pane.picked.is_empty();
+    let path: Option<Path> = (cares && row.extra.is_none()).then(|| page::path(s.index, row.id));
+    let picked = path.as_ref().is_some_and(|p| pane.picked.contains(p));
+    let held = n == pane.held && pane.holds() && !pane.picking && (pane.picked.is_empty() || (pane.picked.len() == 1 && picked));
+    let over = s.over == Some(act) || s.over == Some(Act::Check(i, n));
+
+    let (ground, ink, soft) = match () {
+        _ if held && !aside => (s.c.hand, s.c.on, s.c.on),
+        _ if held => (s.c.rest, s.c.ink, s.c.ink),
+        _ if over => (s.c.hover, s.c.ink, s.c.soft),
+        _ => (s.c.ground, s.c.ink, s.c.soft),
+    };
+    if ground != s.c.ground {
+        s.p.fill(r, ground);
+    }
+    if s.c.edges && ((over && !held) || (held && aside)) {
+        s.p.frame(r, 2.0, s.c.ink);
+    }
+    // On its way somewhere else, or hidden: paler.
+    let hidden = row.extra.is_none() && e.is(HIDDEN);
+    let away = path.as_ref().is_some_and(|p| s.hands.is_away(p));
+    let pale = |c: Colour| if s.c.edges { c } else if away { mix(c, ground, 0.4) } else if hidden { mix(c, ground, 0.65) } else { c };
+    let look = Look { ink: pale(ink), soft: pale(soft), under: ground, held: held && !aside };
+
+    let name = row_name(page, s.index, n);
+    let naming = !aside && path.as_ref().is_some_and(|p| s.hands.naming.as_ref().is_some_and(|n| n.is_for(p)));
+    let words = match pane.lay.shape {
+        Shape::List => as_line(s, pane, n, r, &name, look, naming, pictures),
+        Shape::Big => as_big(s, pane, n, r, &name, look, naming, pictures),
+        _ => as_tile(s, pane, n, r, &name, look, naming, pictures),
+    };
+    // The line of something new draws itself.
+    if let Some((x, under, w)) = words
+        && let Some(t) = s.hands.fresh_since.map(|t| t.elapsed().as_secs_f32()).filter(|t| *t < NEW - 0.1)
+        && path.as_ref().is_some_and(|p| s.hands.fresh.contains(p))
+    {
+        let part = if s.motion { 1.0 - (1.0 - (t / 0.5).min(1.0)).powi(3) } else { 1.0 };
+        s.p.line(x, under + 6.0, w * part, 3.0, if held { ink } else { s.c.hand });
+    }
+    s.show_target(r, act);
+    if !held {
+        s.show_focus(r, act, s.c.ink);
+    }
+    s.spot(r, act);
+    let (what, size) = (page::what(page, s.index, row), page::size(page, s.index, row));
+    let when = if row.drive.is_some() || row.extra.is_some() { String::new() } else { say::when(e.time, s.today) };
+    let facts = [&what[..], &size, &when, if hidden { "hidden" } else { "" }].into_iter().filter(|f| !f.is_empty()).fold(plain(&name), |all, fact| format!("{all}, {fact}"));
+    let on = if pane.picked.is_empty() && !pane.picking { Some(held) } else { pane.can_pick(n).then_some(picked) };
+    s.hear(r, Some(act), number((i, "row", &page.title, &name)), Thing { role: Role::Row, name: facts, on, count: Some((n + 1, page.rows.len())), ..Thing::default() });
+
+    if (picked || held || over) && !naming && pane.can_pick(n) {
+        let act = Act::Check(i, n);
+        let spot = if pane.lay.shape == Shape::List { rect(r.right() - 38.0, r.y + 5.0, 34.0, 34.0) } else { rect(r.right() - 34.0, r.bottom() - 34.0, 34.0, 34.0) };
+        let tick = match &s.hands.ticked {
+            Some((p, since)) if path.as_ref() == Some(p) => ease(*since, 0.22, s.motion),
+            _ => 1.0,
+        };
+        let ink = if held { ink } else if picked || s.over == Some(act) || s.c.edges { if s.c.edges { s.c.ink } else { s.c.hand } } else { s.c.rest };
+        s.check(spot.x + 17.0, spot.y + 17.0, tick, ink);
+        s.spot(spot, act);
+    }
+}
+
+/// How full the drive is that this row stands for.
+fn drive_bar(s: &mut Scene, pane: &Pane, n: usize, r: Rect, look: Look) {
+    let Some(drive) = pane.page.rows[n].drive else { return };
+    let part = used(&pane.page.drives[drive]);
+    let colours = if look.held && !s.c.edges { (s.c.dim, s.c.sign) } else { (if look.under == s.c.rest { s.c.ground } else { s.c.rest }, fills(&s.c, part)) };
+    s.bar(r, part, colours);
+}
+
+const NAME: Font = Font { line: 1.2, ..PLAIN };
+
+/// These give where a line under the name would start, how low, and how long.
+type Under = Option<(f32, f32, f32)>;
+
+#[expect(clippy::too_many_arguments)]
+fn as_tile(s: &mut Scene, pane: &Pane, n: usize, r: Rect, name: &[u16], look: Look, naming: bool, pictures: &Pictures) -> Under {
+    let row = pane.page.rows[n];
+    picture(s, pane, n, rect(r.x + 8.0, r.y + (r.h - 56.0) / 2.0, 56.0, 56.0), 56.0, pictures);
+    let x = r.x + 76.0;
+    let most = r.right() - 4.0 - x;
+    let drive = row.drive.is_some();
+    let small = Font { line: 1.35, ..SMALL };
+    let what = page::what(&pane.page, s.index, row);
+    let size = if drive { String::new() } else { page::size(&pane.page, s.index, row) };
+    let words = s.p.words(name, NAME, Some((most, 2)));
+    let below = if drive { 21.0 + 20.0 } else { [&what, &size].iter().filter(|t| !t.is_empty()).count() as f32 * 21.0 };
+    let name_h = if naming { 30.0 } else { words.h };
+    // Where the tile is too low for all of it, the size stands beside the kind.
+    let mut y = r.y + ((r.h - name_h - below) / 2.0).max(3.0);
+    let under = if naming {
+        name_field(s, PLAIN, rect(x, y, most, 30.0));
+        None
+    } else {
+        let (words, top) = write_name(s, pane, name, NAME, (x, y), (most, 2), look, None);
+        (words.lines == 1).then_some((x, top + words.baseline, words.w))
+    };
+    y += name_h + 1.0;
+    if drive {
+        drive_bar(s, pane, n, rect(x, y + 4.0, most - 4.0, 14.0), look);
+        y += 21.0;
+    }
+    for text in [what, size].iter().filter(|t| !t.is_empty()) {
+        // The check stands at the end of the last line.
+        let words = s.p.words(&wide(text), small, Some((most - 28.0, 1)));
+        s.p.write(&words, x, y, look.soft);
+        y += 20.0;
+    }
+    under
+}
+
+#[expect(clippy::too_many_arguments)]
+fn as_line(s: &mut Scene, pane: &Pane, n: usize, r: Rect, name: &[u16], look: Look, naming: bool, pictures: &Pictures) -> Under {
+    const BETWEEN: f32 = 12.0;
+    let row = pane.page.rows[n];
+    picture(s, pane, n, rect(r.x + 10.0, r.y + 6.0, 32.0, 32.0), 32.0, pictures);
+    let x = r.x + 54.0;
+    let right = r.right() - 44.0;
+    let room = right - x;
+    // The columns stand under each other, and leave when the names need the room.
+    let (kind, date, size) = (if pane.page.spread { 130.0 } else { 100.0 }, 134.0, 76.0);
+    let shows = |least: f32| room - least >= 170.0;
+    let (has_size, has_date) = (shows(size), shows(size + date + BETWEEN));
+    let has_kind = shows(size + date + kind + BETWEEN * 2.0);
+    let middle = r.y + r.h / 2.0;
+    let mut end = right;
+    let write = |s: &mut Scene, text: &str, x: f32, most: f32, to_right: bool| {
+        let words = s.p.words(&wide(text), SMALL, Some((most, 1)));
+        s.p.write(&words, if to_right { x + most - words.w } else { x }, middle - words.h / 2.0, look.soft);
+    };
+    if let Some(drive) = row.drive {
+        let d = &pane.page.drives[drive];
+        if has_date {
+            let text = format!("{} free of {}", say::size(d.free), say::size(d.total));
+            write(s, &text, right - size - date - BETWEEN, size + date + BETWEEN, true);
+            end -= size + date + BETWEEN * 2.0;
+        }
+        if has_kind {
+            drive_bar(s, pane, n, rect(end - kind, middle - 7.0, kind, 14.0), look);
+            end -= kind + BETWEEN;
+        }
+    } else {
+        if has_size {
+            write(s, &page::size(&pane.page, s.index, row), end - size, size, true);
+            end -= size + BETWEEN;
+        }
+        if has_date {
+            if row.extra.is_none() {
+                write(s, &say::short(s.index.get(row.id).time, s.today), end - date, date, false);
+            }
+            end -= date + BETWEEN;
+        }
+        if has_kind {
+            write(s, &page::what(&pane.page, s.index, row), end - kind, kind, false);
+            end -= kind + BETWEEN;
+        }
+    }
+    if naming {
+        name_field(s, PLAIN, rect(x, r.y + 7.0, end - x, 30.0));
+        return None;
+    }
+    let (words, top) = write_name(s, pane, name, PLAIN, (x, r.y), (end - x, 1), look, Some(r.h));
+    Some((x, top + words.baseline, words.w))
+}
+
+#[expect(clippy::too_many_arguments)]
+fn as_big(s: &mut Scene, pane: &Pane, n: usize, r: Rect, name: &[u16], look: Look, naming: bool, pictures: &Pictures) -> Under {
+    let drive = pane.page.rows[n].drive.is_some();
+    let place = rect(r.x + 8.0, r.y + 8.0, r.w - 16.0, 132.0);
+    picture(s, pane, n, place, 112.0, pictures);
+    let (x, y) = (place.x, place.bottom() + 6.0);
+    if naming {
+        name_field(s, PLAIN, rect(x, y, place.w, 30.0));
+        return None;
+    }
+    let lines = if drive { 1 } else { 2 };
+    let (words, top) = write_name(s, pane, name, NAME, (x, y), (place.w - 26.0, lines), look, None);
+    if drive {
+        drive_bar(s, pane, n, rect(x, y + 23.0, place.w, 11.0), look);
+    }
+    (words.lines == 1 && !drive).then_some((x, top + words.baseline, words.w))
+}
+
+/// The name of the thing in your hand while it is being changed.
+pub fn name_field(s: &mut Scene, font: Font, r: Rect) {
+    let Some(field) = s.hands.naming.as_ref().map(|n| n.field.clone()) else { return };
+    // A name that was refused shakes its head.
+    let r = rect(r.x + crate::draw::refused(s), r.y, r.w, r.h);
+    let place = rect(r.x - 6.0, r.y, r.w + 6.0, r.h);
+    s.p.fill(rect(place.x - 3.0, place.y - 3.0, place.w + 6.0, place.h + 6.0), if s.c.edges { s.c.ink } else { s.c.sign });
+    s.p.fill(place, s.c.paper);
+    let words = s.p.words(field.text(), font, None);
+    // A long name moves along, so the place where you type is always in view.
+    let past = (words.caret(field.caret()).0 - (r.w - 10.0)).max(0.0);
+    let y = r.y + (r.h - words.h) / 2.0;
+    s.p.clip(place);
+    let pen = std::mem::replace(&mut s.pen, s.c.paper_ink);
+    let ground = s.c.paper;
+    s.typing(&words, &field, r.x - past, y, font.size, ground, true, r.x - 2.0);
+    s.pen = pen;
+    s.p.unclip();
+    s.spot(place, Act::Name);
+    let name = s.hands.naming.as_ref().map(|n| format!("New name for {}", plain(speed_change::name_of(&n.path)))).unwrap_or_default();
+    s.hear(place, Some(Act::Name), number((Act::Name, &name)), Thing { role: Role::Field, name, value: plain(field.text()), ..Thing::default() });
+    if let Some(naming) = &mut s.hands.naming {
+        naming.words = Some((words, r.x - past, y));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_was_typed_is_found_in_the_name() {
+        let of = |name: &str, typed: &str| hits(&wide(name), &wide(typed));
+        assert_eq!(of("Holiday Plan.txt", "plan hol"), [8..12, 0..3]);
+        assert_eq!((of("a.txt", "zebra").len(), of("a", "long word").len(), of("Ärger", "ÄR")), (0, 0, vec![0..2]));
+    }
+}
