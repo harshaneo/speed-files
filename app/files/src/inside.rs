@@ -34,7 +34,7 @@ struct Work {
 
 /// One search. It stops by itself when no page shows it any more.
 pub struct Look {
-    asked: Asked,
+    pub asked: Asked,
     work: Arc<Work>,
 }
 

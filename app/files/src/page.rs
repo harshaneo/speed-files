@@ -269,9 +269,9 @@ pub struct Page {
     /// An address was typed that only Enter goes to.
     pub address: Option<Place>,
     /// Keeps the search inside files going for as long as this page is there.
-    _look: Option<Arc<Look>>,
+    pub look: Option<Arc<Look>>,
     /// The same for the search for files that are there twice.
-    _pairs: Option<Arc<twice::Look>>,
+    pub pairs: Option<Arc<twice::Look>>,
     /// The comparison it shows.
     pub compared: Option<Arc<compare::Look>>,
     /// The rows with a colour label.
@@ -300,8 +300,8 @@ impl Default for Page {
             numbers: Vec::new(),
             sifts: false,
             address: None,
-            _look: None,
-            _pairs: None,
+            look: None,
+            pairs: None,
             compared: None,
             labels: HashMap::new(),
         }
@@ -332,6 +332,11 @@ impl Page {
 
     pub fn from(&self) -> Option<From> {
         self.own.as_ref().map(|own| own.from)
+    }
+
+    /// A search that has not come to its end.
+    pub fn is_looking(&self) -> bool {
+        self.look.as_ref().is_some_and(|l| !l.far().2) || self.pairs.as_ref().is_some_and(|p| !matches!(p.far(), twice::Far::Over)) || self.compared.as_ref().is_some_and(|c| !c.is_over())
     }
 
     pub fn extra(&self, row: usize) -> Option<&Extra> {
@@ -837,7 +842,7 @@ pub fn make(shelf: &Arc<Shelf>, index: &Index, view: &View, place: &mut Place, t
             let (read, all, over) = look.far();
             let mut ids: Vec<Id> = look.found().iter().filter_map(|path| index.lookup(path)).collect();
             page.about = format!("{} found. ", say::many(ids.len(), "file")) + &if over { format!("{} read. Locked and very big files are left out.", say::many(all, "file")) } else { format!("Read {} of {}.", say::count(read), say::many(all, "file")) };
-            page._look = Some(look);
+            page.look = Some(look);
             if ids.is_empty() {
                 page.body = Body::Empty(if over { "No file says that." } else { "Reading files. Nothing so far." });
             } else {
@@ -949,7 +954,7 @@ pub fn make(shelf: &Arc<Shelf>, index: &Index, view: &View, place: &mut Place, t
         } else {
             let look = view.twice.get(shelf, twice::Asked { at: at.clone(), hidden: view.hidden });
             twice_page(&maker, &mut page, &look, filter);
-            page._pairs = Some(look);
+            page.pairs = Some(look);
         }
     } else if let Place::Hollow(at) = &*place {
         page.spread = true;

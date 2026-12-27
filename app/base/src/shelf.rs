@@ -78,6 +78,8 @@ struct Changed {
     /// The folders on the screen. They are looked at first.
     watching: Vec<Vec<u16>>,
     drives: bool,
+    /// Everything is to be looked at once more.
+    again: bool,
 }
 
 pub const KNOWN: [Known; 6] = [Known::Desktop, Known::Documents, Known::Downloads, Known::Pictures, Known::Music, Known::Videos];
@@ -209,6 +211,12 @@ impl Shelf {
         }
     }
 
+    /// Looks at every folder of every drive once more, for whoever does not trust the list.
+    pub fn read_again(&self) {
+        self.changed.lock().unwrap().again = true;
+        self.wake.notify_all();
+    }
+
     /// A drive came or went.
     pub fn look_at_drives(&self) {
         self.changed.lock().unwrap().drives = true;
@@ -248,17 +256,18 @@ impl Shelf {
         let mut full_look = Instant::now();
         let mut journals: VecDeque<(Instant, Journals)> = VecDeque::new();
         loop {
-            let (now, drives, all_of_it) = {
+            let (now, drives, all_of_it, again) = {
                 let mut changed = self.changed.lock().unwrap();
                 loop {
                     let seen = changed.watching.iter().any(|f| changed.folders.contains(f));
-                    if changed.drives || seen || (!changed.folders.is_empty() && full_look.elapsed() >= LATER) {
+                    if changed.drives || changed.again || seen || (!changed.folders.is_empty() && full_look.elapsed() >= LATER) {
                         break;
                     }
                     let wait = if changed.folders.is_empty() { Duration::from_secs(3600) } else { LATER.saturating_sub(full_look.elapsed()) + Duration::from_millis(1) };
                     changed = self.wake.wait_timeout(changed, wait).unwrap().0;
                 }
                 let drives = std::mem::take(&mut changed.drives);
+                let again = std::mem::take(&mut changed.again);
                 let all_of_it = full_look.elapsed() >= LATER;
                 let now: Vec<Vec<u16>> = if all_of_it {
                     full_look = Instant::now();
@@ -267,11 +276,18 @@ impl Shelf {
                     let seen = changed.watching.clone();
                     seen.into_iter().filter(|f| changed.folders.remove(f)).collect()
                 };
-                (now, drives, all_of_it)
+                (now, drives, all_of_it, again)
             };
             let began = Instant::now();
             if drives {
                 self.count_drives(&tell);
+            }
+            // The quiet look goes through all folders anyway, and two at once would only be in each other's way.
+            if again && !self.quietly.load(SeqCst) {
+                *self.checking.lock().unwrap() = Some(began);
+                tell();
+                let all = self.index.read().unwrap().inside(TOP).collect();
+                self.count(all, &tell, true);
             }
             // Every change up to HEARD ago is in what we look at now.
             if all_of_it && journals.back().is_none_or(|j| j.0.elapsed() >= HEARD) {

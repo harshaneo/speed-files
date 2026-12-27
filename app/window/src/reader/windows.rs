@@ -288,6 +288,7 @@ fn kind_of(role: Role) -> i32 {
         Role::Tabs => 50018,
         Role::List => 50008,
         Role::Menu => 50009,
+        Role::Dialog => 50032,
     }
 }
 
@@ -306,7 +307,8 @@ unsafe extern "system" fn property(this: Object, which: i32, into: *mut Any) -> 
                 30005 => text(&thing.name),
                 30006 => text(&thing.keys),
                 30008 => Any::yes(heard.focus == Some(thing.id)),
-                30009 => Any::yes(!matches!(thing.role, Role::Words | Role::Tabs | Role::List | Role::Menu)),
+                30009 => Any::yes(!matches!(thing.role, Role::Words | Role::Tabs | Role::List | Role::Menu | Role::Dialog)),
+                30174 => Any::yes(thing.role == Role::Dialog),
                 30010 | 30016 | 30017 => Any::yes(true),
                 30013 => text(&thing.more),
                 30022 => Any::yes(false),
@@ -417,7 +419,7 @@ unsafe extern "system" fn root(this: Object, into: *mut Object) -> i32 {
 
 /// What is at this point. Nothing holds more than what is in it, so what is held goes first.
 fn found_at(heard: &Heard, x: f32, y: f32) -> u64 {
-    let holds = |t: &&Thing| matches!(t.role, Role::Tabs | Role::List | Role::Menu);
+    let holds = |t: &&Thing| matches!(t.role, Role::Tabs | Role::List | Role::Menu | Role::Dialog);
     let mut here: Vec<&Thing> = heard.things.iter().filter(|t| t.place.has(x, y)).collect();
     here.reverse(); // later ones lie on top
     here.iter().find(|t| !holds(t)).or(here.first()).map_or(0, |t| t.id)

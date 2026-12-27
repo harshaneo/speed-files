@@ -76,6 +76,16 @@ Pick two folders, right-click and choose **Compare these two**. You see what is 
 
 ![Two folders with photos compared. 8 things are different, 14 files are the same. Buttons offer to make one like the other or to give both everything.](pictures/compare.png)
 
+### It tells you why
+
+When a copy or a search takes long, press **What takes so long?** Speed Files measures the reason while it works: very many small files, a slow drive, other apps that use the same drive, or Speed Files itself. If something would help, it says that too.
+
+![A window that says Packing Field notes, with how many files are done, how fast it goes, how long it still takes, and why: they are very many small files.](pictures/why.png)
+
+When something does not work, it says which file was in the way and which app has it open, and you can try again.
+
+Press the free space at the bottom right to see **What Speed Files knows**: each drive, how much of it is known, and which folders Windows keeps closed.
+
 ### Tidy up
 
 Right-click an empty spot in a folder to find **Files you have twice** and **Empty folders**. They are only shown. What goes is up to you.
@@ -110,14 +120,14 @@ All files in these pictures are made up.
 ## What happens to your files
 
 - A new file never takes the place of an old one by itself. If a name is taken, the new one gets a number.
-- Deleting puts things in the recycle bin. Some places have none, such as shared folders. There it asks you first, because deleting is then for good.
+- Deleting puts things in the recycle bin. Some places have none, such as shared folders. There it asks you first, with names and sizes, because deleting is then for good.
 - A move to another drive copies and checks first. Only then does the old file go.
 
 ## What it keeps on your PC
 
 Speed Files does not send anything over the internet. It keeps a few small files in `%LOCALAPPDATA%\speed.exe`:
 
-- a list of the names on your drives, so that it can find them at once
+- a list of the names, sizes and dates of what is on your drives, so that it can find them at once. It never holds what is in your files
 - your tabs, your chosen folders, kept searches, colour labels and your look
 - `Speed Files crash.txt`, only if something went wrong
 
@@ -164,6 +174,7 @@ The crash file says where in the code it broke. It does not hold the names of yo
 - rar files that are really squeezed: we have no program that makes them
 - opening folders from other apps, on a real PC
 - the screen reader, by ear
+- the reasons for slow work when it is a USB drive, a phone, another PC or another app
 
 **It cannot do this yet:** open packed files or read documents that have a password, open 7z files made with PPMd, and find words on scanned pages.
 

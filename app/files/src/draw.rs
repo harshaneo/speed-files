@@ -10,6 +10,7 @@ use crate::field::Field;
 use crate::hands::{Do, Flight, Hands, Menu, Strip};
 use crate::kinds::{self, Icon, Kind};
 use crate::page::{self, Place};
+use crate::talk::{self, Talk};
 use crate::{Act, Files, Pane, about, big, items, panel, say, tools};
 use speed_base::index::{FOLDER, Index, ONLINE};
 use speed_base::names;
@@ -399,7 +400,9 @@ impl Files {
         if self.hands.ticked.as_ref().is_some_and(|t| t.1.elapsed().as_secs_f32() > 0.5) {
             self.hands.ticked = None;
         }
-        let (says, ghost) = (self.strip_says(), self.ghost());
+        let (says, ghost, sheet) = (self.strip_says(), self.ghost(), self.sheet());
+        self.settle_sheet(sheet.as_ref());
+        let mut shown = self.shown.take();
         self.prepare(&index);
         let mut tabs = std::mem::take(&mut self.tabs);
         let mut hands = std::mem::take(&mut self.hands);
@@ -423,8 +426,9 @@ impl Files {
             spots: Vec::new(),
             heard: Vec::new(),
             inside: 0,
-            over: self.over,
-            focus: (self.by_keys && self.active).then_some(self.focus),
+            // Behind a dialog nothing answers.
+            over: self.over.filter(|_| sheet.is_none()),
+            focus: (self.by_keys && self.active && sheet.is_none()).then_some(self.focus),
             keys: self.focus,
             motion: self.motion,
             caret: self.active && (caret_time >= CALM || (caret_time / 530).is_multiple_of(2)),
@@ -526,7 +530,7 @@ impl Files {
         (s.index, s.photos) = list(active);
         match strip {
             Some(said) => draw_strip(&mut s, said, end, w),
-            None => status(&mut s, &tab.panes[active], active, end, w, narrow),
+            None => status(&mut s, &tab.panes[active], active, end, w, narrow, if shelf.is_counting() { "Reading your drives" } else if shelf.is_checking_long() { "Checking your drives" } else { "" }),
         }
         // The name of this window, for the taskbar and for switching between windows.
         let title = &tab.panes[active].page.title;
@@ -554,8 +558,20 @@ impl Files {
             s.hands.menu = Some(menu);
         }
 
+        if let (Some(sheet), Some(shown)) = (&sheet, &mut shown) {
+            // Only the window itself can still be moved and closed.
+            let stays = |act: Act| matches!(act, Act::Minimise | Act::Maximise | Act::Close);
+            let ways: Vec<(Rect, Act)> = s.spots.drain(..).filter(|p| stays(p.1)).collect();
+            s.heard.retain(|h| h.0.is_some_and(stays));
+            s.spot(rect(0.0, 0.0, w, h), Act::Around);
+            s.spots.extend(ways);
+            (s.over, s.focus) = (self.over, (self.by_keys && self.active).then_some(self.focus));
+            talk::draw(&mut s, sheet, shown, w, h);
+        }
+
         let Scene { spots, heard, wants, more, .. } = s;
         self.spots = spots;
+        self.shown = shown;
         self.tabs = tabs;
         self.pictures.want(wants);
         // A button that is gone cannot hold the keys.
@@ -569,7 +585,9 @@ impl Files {
         let tab = hands.drag.is_some().then_some(120);
         self.hands = hands;
         self.keep_heard(heard);
-        if !more && let Some(soon) = [blink, news, tab].into_iter().flatten().min() {
+        // What it tells changes all the time.
+        let told = self.talk.as_ref().filter(|t| !matches!(t, Talk::Troubles)).map(|_| 250);
+        if !more && let Some(soon) = [blink, news, tab, told].into_iter().flatten().min() {
             self.window.wake_in(soon);
         }
         more
@@ -582,7 +600,7 @@ pub const NARROW: f32 = 760.0;
 const STATUS: f32 = 44.0;
 
 /// The line at the bottom: how much is here, or how much of it is picked, and what room is left.
-fn status(s: &mut Scene, pane: &Pane, i: usize, y: f32, w: f32, narrow: bool) {
+fn status(s: &mut Scene, pane: &Pane, i: usize, y: f32, w: f32, narrow: bool, reading: &str) {
     let r = rect(0.0, y, w, STATUS);
     s.p.fill(r, s.c.panel);
     if s.c.edges {
@@ -599,12 +617,22 @@ fn status(s: &mut Scene, pane: &Pane, i: usize, y: f32, w: f32, narrow: bool) {
     let mut right = w - 20.0;
     if let Some(drive) = drive_of(pane).filter(|_| !narrow) {
         let part = used(drive);
-        let words = s.p.words(&wide(&format!("{} free on {}", say::size(drive.free), page::drive_name(drive))), PLAIN, Some((420.0, 1)));
+        let free = format!("{} free on {}", say::size(drive.free), page::drive_name(drive));
+        let words = s.p.words(&wide(&free), PLAIN, Some((420.0, 1)));
         let bar = rect(right - 120.0, y + 15.0, 120.0, 14.0);
         s.bar(bar, part, (s.c.ground, fills(&s.c, part)));
         right = bar.x - 12.0 - words.w;
-        s.p.write(&words, right, y + (STATUS - words.h) / 2.0, s.c.ink);
-        s.hear_words(rect(right, y, w - right, STATUS), &plain(&wide(&format!("{} free on {}", say::size(drive.free), page::drive_name(drive)))));
+        s.pen = s.c.ink;
+        s.button(right, y, STATUS, &wide(&free), Act::Do(Do::Known), false, 420.0);
+        s.spot(rect(bar.x - 12.0, y, w - bar.x + 12.0, STATUS), Act::Do(Do::Known));
+    }
+    if !reading.is_empty() {
+        s.pen = s.c.ink;
+        let wide_as = s.width(reading);
+        if right - EDGE - wide_as > 140.0 {
+            right -= EDGE + wide_as;
+            s.button(right, y, STATUS, &wide(reading), Act::Do(Do::Known), false, 420.0);
+        }
     }
     let words = s.p.words(&wide(&says), PLAIN, Some(((right - 44.0).max(60.0), 1)));
     s.p.write(&words, 20.0, y + (STATUS - words.h) / 2.0, s.c.ink);

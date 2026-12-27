@@ -118,7 +118,7 @@ impl Work {
 
 /// One search. It waits while no page shows it, and ends when nobody keeps it any more.
 pub struct Look {
-    asked: Asked,
+    pub asked: Asked,
     work: Arc<Work>,
 }
 

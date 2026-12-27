@@ -71,8 +71,12 @@ pub fn pack(what: &[Path], into: &Path, name: &[u16], progress: &Progress, done:
         tops.push(own);
     }
     progress.total.store(all.iter().map(|a| a.1.size).sum(), Relaxed);
+    progress.all.store(crate::files_in(all.iter().map(|a| &a.1)), Relaxed);
     let half = half_way(into, name, &[]);
     let made = write(&all, &half, progress);
+    if let Err(Why::InUse | Why::NotAllowed | Why::NotHere) = made {
+        progress.stuck_at(&join(into, name), progress.now.lock().unwrap().clone());
+    }
     name_it(&half, into, name, false, made, done)
 }
 
@@ -136,6 +140,7 @@ fn write(all: &[(Path, Thing, Vec<u8>)], half: &Path, progress: &Progress) -> Re
         if folder {
             pieces.push(Piece { of: n, first: true, last: true, data: Vec::new() });
         } else {
+            progress.begin(path);
             let from = File::open(file(path)).map_err(said)?;
             let mut sum = Sum::default();
             let mut first = true;
@@ -164,6 +169,7 @@ fn write(all: &[(Path, Thing, Vec<u8>)], half: &Path, progress: &Progress) -> Re
                     flush(&mut pieces, &mut lines)?;
                 }
             }
+            progress.files.fetch_add(1, Relaxed);
         }
         if pieces.len() >= threads * 8 || pieces.iter().map(|p| p.data.len()).sum::<usize>() >= PIECE * threads * 2 {
             flush(&mut pieces, &mut lines)?;
@@ -304,6 +310,7 @@ pub fn unpack(from: &Path, what: &[Path], into: &Path, progress: &Progress, done
     let found: Vec<(Vec<String>, Vec<&Packed>)> = picks.into_iter().map(|pick| (zip.all.iter().filter(|p| p.path.starts_with(&pick)).collect(), pick)).map(|(f, p)| (p, f)).collect();
     let total: u64 = found.iter().flat_map(|f| &f.1).map(|p| p.size).sum();
     progress.total.store(total, Relaxed);
+    progress.all.store(found.iter().flat_map(|f| &f.1).filter(|p| !p.folder).count() as u64, Relaxed);
     if let Some(free) = win::room(&long(into)).filter(|&free| free < total) {
         return done.troubles.push(blame(Why::NoRoom(total, free)));
     }
@@ -426,6 +433,7 @@ impl Row<'_> {
 
 impl Taker for Row<'_> {
     fn start(&mut self, which: &Packed) -> Result<(), zip::Trouble> {
+        self.progress.begin(&last_name(which));
         let new = self.places.start(which);
         self.now = Some((std::ptr::from_ref(which).addr(), self.said(new)?));
         Ok(())
@@ -443,11 +451,16 @@ impl Taker for Row<'_> {
         match self.now.take() {
             Some((which, new)) => {
                 let ended = self.places.end(which, new);
+                self.progress.files.fetch_add(1, Relaxed);
                 self.said(ended)
             }
             None => Ok(()),
         }
     }
+}
+
+fn last_name(packed: &Packed) -> Path {
+    packed.path.last().map(|name| name.encode_utf16().collect()).unwrap_or_default()
 }
 
 fn take_out(from: &Path, zip: &Pack, orders: &[Order], mark: Option<&[u8]>, progress: &Progress) -> Result<(), Why> {
@@ -482,12 +495,14 @@ fn take_out(from: &Path, zip: &Pack, orders: &[Order], mark: Option<&[u8]>, prog
     let todo: Mutex<VecDeque<(usize, Vec<&Packed>)>> = Mutex::new(lots.into_iter().collect());
     let trouble: Mutex<Option<Why>> = Mutex::new(None);
     let one = |file: &File, p: &Packed| -> Result<(), Why> {
+        progress.begin(&last_name(p));
         let mut new = places.start(p)?;
         Zip::unpack_from(file, p, &mut new.out, &mut |bytes| {
             progress.done.fetch_add(bytes, Relaxed);
             progress.goes_on()
         })
         .map_err(reason)?;
+        progress.files.fetch_add(1, Relaxed);
         places.end(std::ptr::from_ref(p).addr(), new)
     };
     // The places above are shared, but the ways to the things in them are only numbers to look up.

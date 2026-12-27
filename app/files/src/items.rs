@@ -18,6 +18,9 @@ type Buttons = Vec<(String, Act, bool)>;
 
 const WAYS: f32 = 18.0;
 
+/// The words that open the dialog about what is slow.
+pub const SLOW: &str = "What takes so long?";
+
 /// The ways to sort, the ways to see it, and what else belongs to the whole page.
 fn ways(pane: &Pane, i: usize) -> [Buttons; 3] {
     let page = &pane.page;
@@ -47,6 +50,9 @@ fn ways(pane: &Pane, i: usize) -> [Buttons; 3] {
                 more.push(("Pick the extra ones".into(), Act::For(i, Do::PickExtra), false));
             }
             more.push((kind.into(), Act::Sift(i, 0), filter.kind.is_some()));
+            if page.is_looking() && pane.came.elapsed().as_secs() >= 2 {
+                more.push((SLOW.into(), Act::For(i, Do::Slow), false));
+            }
             return [sorts, shapes, more];
         }
         more.push((kind.into(), Act::Sift(i, 0), filter.kind.is_some()));
@@ -79,6 +85,9 @@ fn ways(pane: &Pane, i: usize) -> [Buttons; 3] {
         }
     } else if matches!(pane.place, Place::Hollow(_)) && !pane.finding() && page.body == Body::List {
         more.push(("Pick all of them".into(), Act::For(i, Do::PickAll), false));
+    }
+    if page.is_looking() && pane.came.elapsed().as_secs() >= 2 {
+        more.push((SLOW.into(), Act::For(i, Do::Slow), false));
     }
     if page.unseen > 0 {
         more.push((format!("Show {} hidden", say::count(page.unseen)), Act::For(i, Do::Hidden(true)), false));

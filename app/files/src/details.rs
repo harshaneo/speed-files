@@ -104,7 +104,15 @@ fn you_may(file: &std::path::Path, plain: bool) -> String {
     match fs::OpenOptions::new().access_mode(WRITE).custom_flags(FOLDERS_TOO_BUT_NOT_THROUGH_LINKS).open(file) {
         Ok(_) if plain => "You may change it.",
         Ok(_) => "You may put things in it.",
-        Err(e) if e.raw_os_error() == Some(32) => "Another app is using it right now.",
+        Err(e) if e.raw_os_error() == Some(32) => {
+            use std::os::windows::ffi::OsStrExt;
+            let who = speed_base::windows::who_has_open(&[file.as_os_str().encode_wide().collect()]);
+            return match &who[..] {
+                [] => "Another app is using it right now.".into(),
+                [one] => format!("{one} is using it right now."),
+                some => format!("{} are using it right now.", crate::talk::app_names(some)),
+            };
+        }
         Err(_) => "Your account may not change it. An administrator may.",
     }
     .into()

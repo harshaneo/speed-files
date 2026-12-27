@@ -6,6 +6,7 @@
 mod about;
 mod big;
 mod card;
+mod cause;
 mod compare;
 mod crash;
 mod details;
@@ -18,6 +19,7 @@ mod hands;
 mod inside;
 mod kept;
 mod kinds;
+mod know;
 mod items;
 mod more;
 mod one;
@@ -27,6 +29,7 @@ mod read;
 mod say;
 mod shape;
 mod tabs;
+mod talk;
 mod tools;
 mod twice;
 
@@ -38,7 +41,7 @@ use speed_base::index::{FOLDER, Id, Index, LINK, TOP};
 use speed_base::shelf::{Keeping, Shelf};
 use speed_base::windows::leads_to;
 use speed_window::wide;
-use speed_window::{App, Bell, Button, Contrast, Event, Fate, Heard, Held, Load, Paint, Part, Pictures, Pointer, Rect, Thing, Touch, Window, Words, contrast_wanted, copy_text, dark_wanted, key, motion_wanted, open_window, paste_text, run_file};
+use speed_window::{App, Bell, Button, Contrast, Event, Fate, Heard, Held, Load, Paint, Part, Pictures, Pointer, Rect, Role, Thing, Touch, Window, Words, contrast_wanted, copy_text, dark_wanted, key, motion_wanted, open_window, paste_text, run_file};
 use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
@@ -107,6 +110,10 @@ enum Act {
     /// A line of the menu, and everything around the menu.
     Item(usize),
     Menu,
+    /// A dialog, everything around it, and its scroll bar.
+    Sheet,
+    Around,
+    Rail,
     /// The name that is being changed.
     Name,
     Minimise,
@@ -510,6 +517,9 @@ struct Files {
     last_frame: Instant,
     title: Vec<u16>,
     hands: Hands,
+    /// The dialog that is open, and how it stands on the screen.
+    talk: Option<talk::Talk>,
+    shown: Option<talk::Shown>,
 }
 
 impl Files {
@@ -559,6 +569,8 @@ impl Files {
             last_frame: Instant::now(),
             title: Vec::new(),
             hands: Hands::default(),
+            talk: None,
+            shown: None,
         };
         files.arrived();
         files
@@ -915,7 +927,10 @@ impl Files {
             self.turn_to(pane);
         }
         match act {
-            Act::Field(_) | Act::Bar(_) | Act::Slide(_) | Act::Panel | Act::Said | Act::Name => {}
+            Act::Field(_) | Act::Bar(_) | Act::Slide(_) | Act::Panel | Act::Said | Act::Name | Act::Sheet | Act::Rail => {}
+            // A press beside it closes what only tells something. A question wants an answer.
+            Act::Around if self.hands.ask.is_some() => {}
+            Act::Around => self.end_talk(),
             Act::Pane(_) if self.big.is_some() => {}
             Act::Pane(_) => {
                 let me = self.me();
@@ -1058,7 +1073,7 @@ impl Files {
         self.window.point(match over {
             _ if self.hands.drag.is_some() => Pointer::Arrow,
             Some(Act::Field(_) | Act::Address(_) | Act::Find(_) | Act::Name) => Pointer::Text,
-            Some(Act::Pane(_) | Act::Panel | Act::Row(..) | Act::Said | Act::Menu | Act::Bar(_) | Act::Look(_) | Act::Slide(_) | Act::Minimise | Act::Maximise | Act::Close) | None => Pointer::Arrow,
+            Some(Act::Pane(_) | Act::Panel | Act::Row(..) | Act::Said | Act::Menu | Act::Bar(_) | Act::Look(_) | Act::Slide(_) | Act::Sheet | Act::Around | Act::Rail | Act::Minimise | Act::Maximise | Act::Close) | None => Pointer::Arrow,
             _ => Pointer::Hand,
         });
     }
@@ -1066,6 +1081,18 @@ impl Files {
     fn down(&mut self, x: f32, y: f32, button: Button, twice: bool, held: Held) {
         self.by_keys = false;
         let mut spot = self.spot(x, y);
+        if self.is_talking() {
+            if button == Button::Left {
+                self.window.hold_mouse();
+                self.pressed = spot;
+                if spot == Some(Act::Rail) {
+                    self.grip = self.talk_grip(y);
+                    self.talk_drag(y);
+                }
+                self.window.redraw();
+            }
+            return;
+        }
         if self.hands.menu.is_some() {
             if button == Button::Left && matches!(spot, Some(Act::Item(_))) {
                 self.window.hold_mouse();
@@ -1383,6 +1410,9 @@ impl Files {
     }
 
     fn key(&mut self, k: u16, held: Held) {
+        if self.is_talking() {
+            return self.talk_key(k, held.shift);
+        }
         if self.hands.menu.is_some() {
             self.by_keys = true;
             return self.menu_key(k);
@@ -1508,6 +1538,13 @@ impl Files {
         if c < 32 || c == 127 || self.hands.menu.is_some() {
             return;
         }
+        if self.is_talking() {
+            // Only the space bar means something here: it presses the button.
+            if c == 32 && self.shown.is_some() {
+                self.act(self.focus, Held::default());
+            }
+            return;
+        }
         if self.hands.naming.is_some() {
             return self.name_typed(&[c]);
         }
@@ -1553,7 +1590,13 @@ impl Files {
             _ => of(self.focus),
         };
         // How far a job is changes all the time, and only its start is news.
+        let talk = self.shown.as_ref().and_then(|_| things.iter().find(|t| t.role == Role::Dialog).map(|d| (d, self.hands.ask.is_some())));
         let news = match self.strip_says() {
+            // A question is read out whole. What only tells something is read by whoever wants to.
+            _ if let Some((sheet, asks)) = talk => {
+                let words = things.iter().filter(|t| asks && t.inside == sheet.id && t.role == Role::Words).map(|t| &t.name[..]);
+                std::iter::once(&sheet.name[..]).chain(words).collect::<Vec<_>>().join(". ")
+            }
             Some(says) if says.part.is_some() => self.hands.busy.as_ref().map(|b| if b.is_paused() { format!("Paused. {}", b.words) } else { b.words.clone() }).unwrap_or_default(),
             Some(says) => says.words,
             None if self.tabs[self.tab].panes[self.at()].finding() => self.tabs[self.tab].panes[self.at()].page.about.clone(),
@@ -1728,7 +1771,12 @@ impl App for Files {
                     return; // a mouse that rests on the page never takes the light from the keys
                 }
                 self.mouse = (x, y);
-                if let Some(Act::Bar(pane)) = self.pressed {
+                if self.pressed == Some(Act::Rail) {
+                    self.talk_drag(y);
+                } else if self.is_talking() {
+                    self.by_keys = false;
+                    self.hover();
+                } else if let Some(Act::Bar(pane)) = self.pressed {
                     self.drag_bar(pane, y);
                 } else if let Some(Act::Slide(pane)) = self.pressed {
                     self.slide(pane, y);
@@ -1768,6 +1816,9 @@ impl App for Files {
             }
             Event::Wheel { x, y, by } => {
                 self.by_keys = false;
+                if self.is_talking() {
+                    return self.talk_wheel(by);
+                }
                 if self.hands.menu.is_none() && self.wheel_reads(x, y, by) {
                     return;
                 }
@@ -1817,6 +1868,7 @@ impl App for Files {
                 }
                 self.hear();
                 self.others_heard();
+                self.name_the_app();
                 self.stale = true;
                 self.window.redraw();
             }
@@ -1838,7 +1890,7 @@ impl App for Files {
     fn part(&self, x: f32, y: f32) -> Part {
         match self.spot(x, y) {
             Some(Act::Maximise) => Part::Maximise,
-            None | Some(Act::Menu) if y < self.header => Part::Bar,
+            None | Some(Act::Menu | Act::Around) if y < self.header => Part::Bar,
             _ => Part::Inside,
         }
     }

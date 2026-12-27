@@ -150,6 +150,8 @@ pub enum Role {
     Tabs,
     List,
     Menu,
+    /// It holds others too, and nothing else counts while it is there.
+    Dialog,
 }
 
 /// Something on the screen, for people who hear the screen instead of seeing it.

@@ -32,7 +32,7 @@ use std::os::windows::ffi::OsStringExt;
 use std::os::windows::fs::{FileTimesExt, FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::PathBuf;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::time::Duration;
 use windows as win;
 
@@ -205,9 +205,33 @@ pub struct Progress {
     /// In bytes, for what has to be copied. Zero if nothing has.
     pub done: AtomicU64,
     pub total: AtomicU64,
+    /// The same in files. How many there are is only known once all folders were looked into.
+    pub files: AtomicU64,
+    pub all: AtomicU64,
+    /// Things found so far, while folders are looked into.
+    pub found: AtomicU64,
+    /// The file that was begun last.
+    pub now: Mutex<Path>,
+    /// Picked folders that did not work, and which file in them was in the way.
+    pub stuck: Mutex<Vec<(Path, Path)>>,
 }
 
 impl Progress {
+    /// This file is next.
+    fn begin(&self, path: &[u16]) {
+        let mut now = self.now.lock().unwrap();
+        now.clear();
+        now.extend_from_slice(path);
+    }
+
+    /// Something in a picked folder did not work. Only the first one is kept, because that ends it.
+    fn stuck_at(&self, picked: &[u16], at: Path) {
+        let mut stuck = self.stuck.lock().unwrap();
+        if at != picked && !stuck.iter().any(|s| s.0 == picked) {
+            stuck.push((picked.to_vec(), at));
+        }
+    }
+
     /// Waits here for as long as the job is paused. False if it was stopped, which also ends a pause.
     fn goes_on(&self) -> bool {
         while self.pause.load(Relaxed) && !self.stop.load(Relaxed) {
@@ -355,13 +379,17 @@ pub fn run(job: &Job, rules: &Rules, progress: &Progress) -> Done {
         Job::Copy { what, into } => place_all(what, into, false, rules, progress, &mut done),
         Job::Delete { what } => delete(what, rules, progress, &mut done),
         Job::DeleteForGood { what } => {
+            // All of it first, or nobody could say how much is left.
+            let all = what.iter().filter(|path| rules.allow(path).is_ok()).map(|path| list(path, progress).map_or(0, |things| things.len() as u64)).sum();
+            progress.all.store(all, Relaxed);
             for path in what {
                 if progress.stop.load(Relaxed) {
                     done.stopped = true;
                     break;
                 }
-                match rules.allow(path).and_then(|()| delete_for_good(path)) {
+                match rules.allow(path).and_then(|()| delete_for_good(path, progress)) {
                     Ok(()) => done.count += 1,
+                    Err(Why::Stopped) if progress.stop.load(Relaxed) => done.stopped = true,
                     Err(why) => done.troubles.push(Trouble { path: path.clone(), why }),
                 }
             }
@@ -562,6 +590,7 @@ fn still_all(at: &Path, had: Had) -> bool {
 
 fn make_same(take: &[Pair], away: &[(Path, Had)], for_good: &[Path], rules: &Rules, progress: &Progress, done: &mut Done) {
     progress.total.store(take.iter().map(|p| p.size).sum(), Relaxed);
+    progress.all.store(take.len() as u64, Relaxed);
     let folder_of = |p: &Pair| parent(&p.to).unwrap_or_default().to_vec();
     // All that goes into the same folder goes together.
     for group in take.chunk_by(|a, b| folder_of(a) == folder_of(b)) {
@@ -592,7 +621,7 @@ fn make_same(take: &[Pair], away: &[(Path, Had)], for_good: &[Path], rules: &Rul
         // Someone took a name just now, so nobody has decided about that one.
         let (taken, late): (Vec<Taken>, Vec<Taken>) = copied.taken.drain(..).partition(|t| good.iter().any(|p| p.had != Had::Nothing && win::same(&p.to, &t.wanted) && still(&p.to, p.had)));
         let ours = |at: &Path| {
-            let _ = delete_for_good(at);
+            let _ = remove_tree(at);
         };
         for t in late {
             ours(&t.now);
@@ -615,7 +644,7 @@ fn make_same(take: &[Pair], away: &[(Path, Had)], for_good: &[Path], rules: &Rul
                         let _ = patiently(|| win::rename(&long(&aside), &long(&t.wanted)));
                         why(e)
                     })?;
-                    let _ = delete_for_good(&aside);
+                    let _ = remove_tree(&aside);
                     Ok(())
                 })
             } else if let Some(step) = binned {
@@ -674,7 +703,7 @@ fn make_same(take: &[Pair], away: &[(Path, Had)], for_good: &[Path], rules: &Rul
             done.stopped = true;
             break;
         }
-        match rules.allow(&path).and_then(|()| delete_for_good(&path)) {
+        match rules.allow(&path).and_then(|()| remove_tree(&path)) {
             Ok(()) => done.count += 1,
             Err(why) => done.troubles.push(Trouble { path, why }),
         }
@@ -829,6 +858,7 @@ fn place_all(what: &[Path], into: &Path, moving: bool, rules: &Rules, progress: 
     let total: u64 = far.iter().flat_map(|f| &f.1).map(|t| t.size).sum();
     // Who has many groups to copy has said how much it is in all.
     let _ = progress.total.compare_exchange(0, total, Relaxed, Relaxed);
+    let _ = progress.all.compare_exchange(0, far.iter().map(|f| files_in(&f.1)).sum(), Relaxed, Relaxed);
     if let Some(free) = win::room(&long(into)).filter(|&free| free < total) {
         done.troubles.extend(far.iter().map(|f| Trouble { path: f.0.clone(), why: Why::NoRoom(total, free) }));
         return;
@@ -893,6 +923,10 @@ fn kind(of: fs::FileType) -> Kind {
 }
 
 /// Everything in a folder, written down before anything is made, so that a copy never finds itself.
+fn files_in<'a>(things: impl IntoIterator<Item = &'a Thing>) -> u64 {
+    things.into_iter().filter(|t| matches!(t.kind, Kind::File | Kind::FileLink)).count() as u64
+}
+
 fn list(path: &Path, progress: &Progress) -> Result<Vec<Thing>, Why> {
     let thing = |way: Path, about: &fs::Metadata| {
         let kind = kind(about.file_type());
@@ -908,11 +942,16 @@ fn list(path: &Path, progress: &Progress) -> Result<Vec<Thing>, Why> {
         if things[at].kind == Kind::Folder {
             let way = things[at].way.clone();
             // If one folder in it cannot be read, the copy would not be whole. Then there is none.
-            for found in fs::read_dir(file(&beside(path, &way))).map_err(|e| why(number(&e)))? {
+            let inside = fs::read_dir(file(&beside(path, &way))).map_err(|e| {
+                progress.stuck_at(path, beside(path, &way));
+                why(number(&e))
+            })?;
+            for found in inside {
                 let found = found.map_err(|e| why(number(&e)))?;
                 let about = found.metadata().map_err(|e| why(number(&e)))?;
                 let name = wide_of(&found.file_name());
                 things.push(thing(if way.is_empty() { name } else { join(&way, &name) }, &about));
+                progress.found.fetch_add(1, Relaxed);
             }
         }
         at += 1;
@@ -1065,17 +1104,40 @@ impl From<Why> for Made {
 }
 
 /// Other programs look at new files for a moment, and Windows then refuses to rename them.
-fn patiently(mut once: impl FnMut() -> Result<(), u32>) -> Result<(), u32> {
+fn patiently(once: impl FnMut() -> Result<(), u32>) -> Result<(), u32> {
+    // Six seconds in all.
+    patiently_for(&mut 6000, once)
+}
+
+/// The number Windows refuses with, while somebody has to wait for it longer than they would not notice.
+static HELD: AtomicU32 = AtomicU32::new(0);
+
+/// Why the thing that is being worked on does not let go right now, although it is still being tried.
+pub fn held() -> Option<Why> {
+    Some(HELD.load(Relaxed)).filter(|&e| e != 0).map(why)
+}
+
+/// Waits for so many thousandths of a second at most, and takes off what it used.
+fn patiently_for(left: &mut u64, mut once: impl FnMut() -> Result<(), u32>) -> Result<(), u32> {
     let (mut waited, mut wait) = (0, 2);
     loop {
         match once() {
-            // Short waits, so that it goes on as soon as they are done. Six seconds in all.
-            Err(5 | 32) if waited < 6000 => {
+            // Short waits, so that it goes on as soon as they are done.
+            Err(e @ (5 | 32)) if *left > 0 => {
+                if waited > 400 {
+                    HELD.store(e, Relaxed);
+                }
                 std::thread::sleep(Duration::from_millis(wait));
                 waited += wait;
+                *left = left.saturating_sub(wait);
                 wait = (wait * 2).min(20);
             }
-            result => return result,
+            result => {
+                if waited > 400 {
+                    HELD.store(0, Relaxed);
+                }
+                return result;
+            }
         }
     }
 }
@@ -1120,11 +1182,22 @@ fn copy_all(path: &Path, things: &[Thing], half: &Path, moving: bool, progress: 
     };
     let files = things.iter().enumerate().filter(|(_, t)| matches!(t.kind, Kind::File | Kind::FileLink)).map(|(i, t)| (i, t.size));
     side_by_side(files, |i| {
-        let result = if progress.goes_on() { one(i) } else { Err(Why::Stopped) };
+        let from = beside(path, &things[i].way);
+        let result = if progress.goes_on() {
+            progress.begin(&from);
+            one(i)
+        } else {
+            Err(Why::Stopped)
+        };
         if let Err(why) = result {
-            trouble.lock().unwrap().get_or_insert(why);
+            let mut trouble = trouble.lock().unwrap();
+            if trouble.is_none() && why != Why::Stopped {
+                progress.stuck_at(path, from);
+            }
+            trouble.get_or_insert(why);
             return false;
         }
+        progress.files.fetch_add(1, Relaxed);
         true
     });
     if let Some(why) = trouble.into_inner().unwrap() {
@@ -1174,26 +1247,26 @@ fn put_down(path: &[u16], wait: bool) -> Result<(), Why> {
 
 /// Takes away the old ones after a move to another drive: only what was copied, and only if it is still the same.
 fn remove_copied(path: &Path, things: &[Thing], copied: &[Option<Seen>]) -> Result<(), Why> {
-    let mut all = true;
+    let (mut all, mut patience) = (true, 6000);
     for (thing, copied) in things.iter().zip(copied).rev() {
         let at = beside(path, &thing.way);
         all &= match (thing.kind, copied) {
-            (Kind::File | Kind::FileLink, Some(before)) => seen(&at).is_ok_and(|now| now.0 == *before) && remove(&at, thing.kind, thing.attributes).is_ok(),
+            (Kind::File | Kind::FileLink, Some(before)) => seen(&at).is_ok_and(|now| now.0 == *before) && remove(&at, thing.kind, thing.attributes, &mut patience).is_ok(),
             (Kind::File | Kind::FileLink, None) => false,
             // Windows itself refuses if something new came into the folder.
-            _ => remove(&at, thing.kind, thing.attributes).is_ok(),
+            _ => remove(&at, thing.kind, thing.attributes, &mut patience).is_ok(),
         };
     }
     if all { Ok(()) } else { Err(Why::OldOneStays) }
 }
 
 /// One single thing. A folder only goes if it is empty, and of a link only the link.
-fn remove(path: &[u16], kind: Kind, attributes: u32) -> Result<(), Why> {
+fn remove(path: &[u16], kind: Kind, attributes: u32, patience: &mut u64) -> Result<(), Why> {
     if attributes & READ_ONLY != 0 && matches!(kind, Kind::Folder | Kind::File) {
         win::set_attributes(&long(path), attributes & CARRIED & !READ_ONLY).map_err(why)?;
     }
     let at = file(path);
-    let result = patiently(|| if matches!(kind, Kind::Folder | Kind::FolderLink) { fs::remove_dir(&at) } else { fs::remove_file(&at) }.map_err(|e| number(&e)));
+    let result = patiently_for(patience, || if matches!(kind, Kind::Folder | Kind::FolderLink) { fs::remove_dir(&at) } else { fs::remove_file(&at) }.map_err(|e| number(&e)));
     if result.is_err() && attributes & READ_ONLY != 0 {
         let _ = win::set_attributes(&long(path), attributes & CARRIED);
     }
@@ -1202,16 +1275,25 @@ fn remove(path: &[u16], kind: Kind, attributes: u32) -> Result<(), Why> {
 
 /// A thing and everything in it, without going through links. Goes on if one of them does not work.
 fn remove_tree(path: &Path) -> Result<(), Why> {
-    let mut first = Ok(());
-    for thing in list(path, &Progress::default())?.iter().rev() {
-        let gone = remove(&beside(path, &thing.way), thing.kind, thing.attributes);
-        first = first.and(gone);
-    }
-    first
+    delete_for_good(path, &Progress::default())
 }
 
-fn delete_for_good(path: &Path) -> Result<(), Why> {
-    remove_tree(path)
+/// It can be stopped before the first thing in it is gone, and not halfway.
+fn delete_for_good(path: &Path, progress: &Progress) -> Result<(), Why> {
+    // Six seconds for all of it together, or a folder with a hundred open files would take ten minutes to say no.
+    let (mut first, mut patience) = (Ok(()), 6000);
+    let things = list(path, progress)?;
+    for thing in things.iter().rev() {
+        let at = beside(path, &thing.way);
+        progress.begin(&at);
+        let gone = remove(&at, thing.kind, thing.attributes, &mut patience);
+        if gone.is_err() && first.is_ok() {
+            progress.stuck_at(path, at);
+        }
+        first = first.and(gone);
+        progress.files.fetch_add(1, Relaxed);
+    }
+    first
 }
 
 /// Puts things in the recycle bin.
@@ -1352,6 +1434,7 @@ fn put_back(at: &Path, home: &Path, rules: &Rules, progress: &Progress) -> Resul
             let things = list(at, progress)?;
             let total = things.iter().map(|t| t.size).sum();
             progress.total.fetch_add(total, Relaxed);
+            progress.all.fetch_add(files_in(&things), Relaxed);
             if let Some(free) = win::room(&long(&into)).filter(|&free| free < total) {
                 return Err(Why::NoRoom(total, free));
             }

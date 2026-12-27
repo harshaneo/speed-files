@@ -1127,3 +1127,36 @@ fn through_the_shell() {
     let all: Vec<String> = room.all().into_iter().filter(|(n, _)| n.starts_with(r"phone\a")).map(|(_, t)| t).collect();
     assert_eq!((all.len(), all.contains(&"new".into()), all.contains(&"old".into())), (2, true, true));
 }
+
+/// Whoever waits hears how many files there are, and whoever is told that a folder did not work hears which file it was.
+#[test]
+fn a_job_says_how_far_it_is_and_what_was_in_the_way() {
+    let room = Room::new("far");
+    (0..30).for_each(|i| room.put(&format!("from/box/{i}.txt"), &format!("number {i}")));
+    room.put("from/free.txt", "free");
+    let (what, into) = (vec![room.at("from/box"), room.at("from/free.txt")], room.at("to"));
+    room.folder("to");
+    let progress = Progress::default();
+    let done = run(&Job::Copy { what: what.clone(), into: into.clone() }, &rules(false), &progress);
+    assert_eq!((done.troubles.len(), progress.files.load(Relaxed), progress.all.load(Relaxed)), (0, 31, 31));
+    assert!(progress.found.load(Relaxed) >= 30 && !progress.now.lock().unwrap().is_empty());
+
+    let open = fs::OpenOptions::new().read(true).share_mode(0).open(room.file("from/box/7.txt")).unwrap();
+    let progress = Progress::default();
+    let done = run(&Job::Copy { what, into: room.at("to") }, &rules(false), &progress);
+    assert_eq!(whys(&done), [Why::InUse]);
+    assert_eq!(*progress.stuck.lock().unwrap(), [(room.at("from/box"), room.at("from/box/7.txt"))]);
+    drop(open);
+
+    let progress = Progress::default();
+    let done = run(&Job::DeleteForGood { what: vec![room.at("to")] }, &rules(false), &progress);
+    assert_eq!((done.count, progress.files.load(Relaxed), progress.all.load(Relaxed)), (1, 34, 34));
+    assert!(!room.file("to").exists() && room.file("from/box/7.txt").exists());
+
+    let progress = Progress::default();
+    let done = run(&Job::Pack { what: vec![room.at("from")], into: room.at(""), name: "all.zip".encode_utf16().collect() }, &rules(false), &progress);
+    assert_eq!((done.troubles.len(), progress.files.load(Relaxed), progress.all.load(Relaxed)), (0, 31, 31));
+    let progress = Progress::default();
+    let done = run(&Job::Unpack { zip: room.at("all.zip"), what: Vec::new(), into: room.at("") }, &rules(false), &progress);
+    assert_eq!((done.troubles.len(), progress.files.load(Relaxed), progress.all.load(Relaxed)), (0, 31, 31), "{:?}", done.troubles);
+}

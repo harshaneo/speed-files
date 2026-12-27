@@ -172,6 +172,11 @@ pub fn write(name: &str, bytes: &[u8]) -> bool {
     done.is_ok()
 }
 
+/// Where the list of the drives is.
+pub fn list_file() -> Option<PathBuf> {
+    file(LIST)
+}
+
 pub fn load() -> Option<Vec<u8>> {
     read(LIST)
 }

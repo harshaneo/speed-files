@@ -30,6 +30,10 @@ unsafe extern "system" {
     fn OpenFileById(drive: Handle, which: *const c_void, access: u32, share: u32, security: *const c_void, flags: u32) -> Handle;
     fn GetFinalPathNameByHandleW(file: Handle, path: *mut u16, len: u32, how: u32) -> u32;
     fn GetSystemTimeAsFileTime(time: *mut u64);
+    fn GetCurrentProcess() -> Handle;
+    fn GetCurrentProcessId() -> u32;
+    fn GetProcessTimes(process: Handle, made: *mut u64, ended: *mut u64, windows: *mut u64, own: *mut u64) -> i32;
+    fn GetProcessIoCounters(process: Handle, counts: *mut [u64; 6]) -> i32;
     fn GetCurrentThread() -> Handle;
     fn SetThreadPriority(thread: Handle, how: i32) -> i32;
     fn FileTimeToSystemTime(time: *const u64, parts: *mut [u16; 8]) -> i32;
@@ -265,6 +269,146 @@ fn is_hotplug(letter: char) -> bool {
     // SAFETY: `answer` is ours and passed with its true length.
     let ok = unsafe { DeviceIoControl(device.0, HOTPLUG_INFO, null(), 0, answer.as_mut_ptr().cast(), 8, &mut wrote, null_mut()) };
     ok == 0 || answer[4] != 0 || answer[6] != 0
+}
+
+/// How a drive is made, as far as it says so itself.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Built {
+    /// It has a disk that turns, and an arm that has to go from file to file.
+    pub turns: Option<bool>,
+    pub usb: bool,
+    pub card: bool,
+}
+
+/// What a drive has done since the PC was started, for all apps together. Only the difference of two of these says anything.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Worked {
+    /// Which drive it really is. Two letters can be on one.
+    pub which: u32,
+    pub read: u64,
+    pub written: u64,
+    /// In tenths of a microsecond: how long it had nothing to do, and the time at which it said so.
+    pub idle: u64,
+    pub at: u64,
+}
+
+/// A drive to ask about itself. It is opened with no rights at all, which is enough for questions, and for nothing else.
+pub struct Asked(Open);
+
+// SAFETY: a drive that is only asked may be asked from any thread.
+unsafe impl Send for Asked {}
+
+impl Asked {
+    pub fn new(letter: char) -> Option<Asked> {
+        Asked::open(&format!("{letter}:"))
+    }
+
+    /// The whole drive, however many letters it has.
+    pub fn whole(self) -> Asked {
+        self.number().and_then(|n| Asked::open(&format!("PhysicalDrive{n}"))).unwrap_or(self)
+    }
+
+    fn open(name: &str) -> Option<Asked> {
+        let path: Vec<u16> = format!(r"\\.\{name}").encode_utf16().chain([0]).collect();
+        // SAFETY: `path` ends in 0.
+        let handle = unsafe { CreateFileW(path.as_ptr(), 0, SHARE_ALL, null(), OPEN_EXISTING, 0, null_mut()) };
+        (handle != INVALID).then(|| Asked(Open(handle)))
+    }
+
+    /// Asks one question, and gives as much of the answer as there is.
+    fn ask(&self, question: u32, words: &[u32], answer: &mut [u8]) -> Option<usize> {
+        let mut wrote = 0;
+        // SAFETY: both are ours and passed with their true length.
+        let ok = unsafe { DeviceIoControl(self.0.0, question, words.as_ptr().cast(), size_of_val(words) as u32, answer.as_mut_ptr().cast(), answer.len() as u32, &mut wrote, null_mut()) };
+        (ok != 0).then_some((wrote as usize).min(answer.len()))
+    }
+
+    pub fn built(&self) -> Built {
+        const QUERY_PROPERTY: u32 = 0x002D_1400; // IOCTL_STORAGE_QUERY_PROPERTY, a question
+        let mut answer = [0u8; 1024];
+        let bus = self.ask(QUERY_PROPERTY, &[0, 0, 0], &mut answer).filter(|&n| n >= 32).map_or(0, |_| answer[28]);
+        let turns = self.ask(QUERY_PROPERTY, &[7, 0, 0], &mut answer).filter(|&n| n >= 9).map(|_| answer[8] != 0);
+        Built { turns, usb: bus == 7, card: matches!(bus, 12 | 13) }
+    }
+
+    fn number(&self) -> Option<u32> {
+        const NUMBER: u32 = 0x002D_1080; // IOCTL_STORAGE_GET_DEVICE_NUMBER, a question
+        let mut number = [0u8; 12];
+        self.ask(NUMBER, &[], &mut number).filter(|&n| n >= 8)?;
+        Some(u32::from_le_bytes([number[4], number[5], number[6], number[7]]))
+    }
+
+    pub fn worked(&self) -> Option<Worked> {
+        const PERFORMANCE: u32 = 0x0007_0020; // IOCTL_DISK_PERFORMANCE, a question
+        let mut answer = [0u8; 88];
+        self.ask(PERFORMANCE, &[], &mut answer).filter(|&n| n >= 64)?;
+        let n8 = |at: usize| u64::from_le_bytes(answer[at..at + 8].try_into().unwrap_or_default());
+        let (read, written, idle, at) = (n8(0), n8(8), n8(32), n8(56));
+        Some(Worked { which: self.number().unwrap_or(u32::MAX), read, written, idle, at })
+    }
+}
+
+/// What this app itself has done since it was started.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Own {
+    /// Bytes read and written, in all files.
+    pub bytes: u64,
+    /// How long the processor worked for it, in tenths of a microsecond.
+    pub worked: u64,
+}
+
+pub fn own() -> Own {
+    let (mut counts, mut times) = ([0u64; 6], [0u64; 4]);
+    let [made, ended, windows, own] = &mut times;
+    // SAFETY: every part is ours and has the size Windows expects. This process is always there.
+    unsafe {
+        GetProcessIoCounters(GetCurrentProcess(), &mut counts);
+        GetProcessTimes(GetCurrentProcess(), made, ended, windows, own);
+    }
+    Own { bytes: counts[3] + counts[4], worked: times[2] + times[3] }
+}
+
+/// Which apps have one of these files open, by the names people know. It can take a moment.
+/// Windows keeps this so that an installer can ask for apps to be closed. Here it is only asked who it is.
+pub fn who_has_open(files: &[Vec<u16>]) -> Vec<String> {
+    const ONE: usize = 668; // RM_PROCESS_INFO: its number and start in 12 bytes, 256 letters of name, 64 of a service, 4 numbers
+    type Start = unsafe extern "system" fn(*mut u32, u32, *mut u16) -> u32;
+    type Register = unsafe extern "system" fn(u32, u32, *const *const u16, u32, *const c_void, u32, *const c_void) -> u32;
+    type GetList = unsafe extern "system" fn(u32, *mut u32, *mut u32, *mut u8, *mut u32) -> u32;
+    type End = unsafe extern "system" fn(u32) -> u32;
+    static MANAGER: std::sync::OnceLock<Library> = std::sync::OnceLock::new();
+    let manager = MANAGER.get_or_init(|| Library::open("rstrtmgr.dll"));
+    let (Some(start), Some(register), Some(list), Some(end)) = (manager.find(b"RmStartSession\0"), manager.find(b"RmRegisterResources\0"), manager.find(b"RmGetList\0"), manager.find(b"RmEndSession\0")) else { return Vec::new() };
+    // SAFETY: these are the shapes that Windows gives for these functions.
+    let (start, register, list, end) = unsafe { (std::mem::transmute::<*mut c_void, Start>(start), std::mem::transmute::<*mut c_void, Register>(register), std::mem::transmute::<*mut c_void, GetList>(list), std::mem::transmute::<*mut c_void, End>(end)) };
+    let files: Vec<Vec<u16>> = files.iter().map(|f| f.iter().copied().chain([0]).collect()).collect();
+    let files: Vec<*const u16> = files.iter().map(|f| f.as_ptr()).collect();
+    let (mut session, mut key) = (0, [0u16; 33]);
+    // SAFETY: the key has room for its 32 letters and a zero.
+    if unsafe { start(&mut session, 0, key.as_mut_ptr()) } != 0 {
+        return Vec::new();
+    }
+    let (mut needed, mut many, mut reasons, mut all) = (0u32, 32u32, 0u32, vec![0u32; ONE / 4 * 32]);
+    // SAFETY: every name ends with a zero and lives until after the calls, and there is room for as many answers as we say.
+    // The numbers in an answer are of 4 bytes, and so is the room for them.
+    let ok = unsafe {
+        let ok = register(session, files.len() as u32, files.as_ptr(), 0, null(), 0, null()) == 0 && list(session, &mut needed, &mut many, all.as_mut_ptr().cast(), &mut reasons) == 0;
+        end(session);
+        ok
+    };
+    let mut names: Vec<String> = Vec::new();
+    for app in all.chunks_exact(ONE / 4).take(if ok { many as usize } else { 0 }) {
+        // SAFETY: takes nothing and cannot fail.
+        if app[0] == unsafe { GetCurrentProcessId() } {
+            continue;
+        }
+        let name: Vec<u16> = app[3..131].iter().flat_map(|&two| [two as u16, (two >> 16) as u16]).take_while(|&c| c != 0).collect();
+        let name = String::from_utf16_lossy(&name);
+        if !name.is_empty() && !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
 }
 
 /// Tells which things changed on a drive, as they change.
@@ -899,4 +1043,37 @@ mod tests {
         let ours = all.iter().find(|d| d.letter == letter).unwrap();
         assert!(ours.total > ours.free && ours.kind == DriveKind::Fixed);
     }
+}
+
+#[cfg(test)]
+mod drives_tell {
+    use super::*;
+
+    #[test]
+    fn what_a_drive_says_about_itself() {
+        for drive in drives() {
+            let asked = Asked::new(drive.letter);
+            println!("{}: {:?} {:?} {:?}", drive.letter, drive.kind, asked.as_ref().map(Asked::built), asked.map(Asked::whole).and_then(|a| a.worked()));
+        }
+        println!("{:?}", own());
+    }
+
+    #[test]
+    fn an_app_that_holds_a_file_is_named() {
+        let at = std::env::temp_dir().join(format!("speed-held-{}.txt", std::process::id()));
+        std::fs::write(&at, "held").unwrap();
+        // Another program that keeps it open for as long as it runs.
+        let mut other = std::process::Command::new("powershell").args(["-NoProfile", "-Command", &format!("$f=[IO.File]::Open('{}','Open','Read','None'); 'held'; Start-Sleep 20", at.display())]).stdout(std::process::Stdio::piped()).spawn().unwrap();
+        let mut said = [0; 4];
+        std::io::Read::read_exact(other.stdout.as_mut().unwrap(), &mut said).unwrap();
+        let since = std::time::Instant::now();
+        let who = who_has_open(&[at.as_os_str().encode_wide().collect()]);
+        println!("{who:?} after {:?}", since.elapsed());
+        other.kill().unwrap();
+        other.wait().unwrap();
+        assert_eq!(who.len(), 1, "{who:?}");
+        assert!(who_has_open(&[at.as_os_str().encode_wide().collect()]).is_empty());
+        std::fs::remove_file(&at).unwrap();
+    }
+    use std::os::windows::ffi::OsStrExt;
 }

@@ -1,23 +1,26 @@
 //! Picking things, and moving, copying, renaming and deleting them. What really changes files is in the part called
 //! `change`; here is what the person does and what they are told.
 
+use crate::cause::{Far, Through, Watching};
 use crate::compare::{Plan, Wish, names_of};
 use crate::elsewhere::{From, in_zip, is_far, is_phone, is_zip};
 use crate::field::Field;
 use crate::page::{Body, HOW_FAR, Place, SINCE, SIZES, SOUGHT, Since, Sought, WHERE};
 use crate::kinds::{self, Icon, Kind};
+use crate::items::SLOW;
 use crate::say;
+use crate::talk::{Bad, Counted, Talk, app_names, may_work_later, why_and_help};
 use crate::{Act, Files, Look, Pane, page};
 use speed_base::index::{FOLDER, Id, Index, READ, TOP};
 use speed_base::shelf::Shelf;
-use speed_base::windows::{Known, known_folder};
+use speed_base::windows::{Known, known_folder, who_has_open};
 use crate::more::More;
 use speed_change::{Done, Folders, Had, History, Job, NameTrouble, Path, Progress, Rules, Step, Taken, Trouble, Why, ending_at, has_bin, is_in, join, name_of, parent, run, take_out_drive, tops, trouble_with_name};
 use speed_window::{Event, Fate, Held, Load, Rect, Words, copy_files, copy_text, forget_files, has_files, key, open_with, run_as_admin, paste_files, wide};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
-use std::os::windows::{ffi::OsStringExt, process::CommandExt};
+use std::os::windows::{ffi::{OsStrExt, OsStringExt}, process::CommandExt};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -121,6 +124,16 @@ pub enum Do {
     ForGood,
     Keep,
     StopAndClose,
+    /// Dialogs: what is being done, what did not work, what is known about the drives, and why a search is slow.
+    Work,
+    Bad,
+    Known,
+    Slow,
+    /// Closes them.
+    Hide,
+    /// Does what did not work once more, and reads all drives once more.
+    Again,
+    ReadAgain,
 }
 
 /// Taken along, until the person says where it belongs.
@@ -186,15 +199,33 @@ pub struct Busy {
     /// How wide the words about it were at most, so that the buttons next to them stand still.
     pub wide: Cell<f32>,
     pace: RefCell<Pace>,
+    /// What the drives and we do meanwhile.
+    pub watching: Watching,
 }
 
 impl Busy {
+    /// How much is done, from 0 to 1. None as long as nobody knows how much it is.
+    pub fn part(&self) -> Option<f32> {
+        let of = |done: &std::sync::atomic::AtomicU64, total: &std::sync::atomic::AtomicU64| (done.load(Relaxed), total.load(Relaxed));
+        let (bytes, files) = (of(&self.progress.done, &self.progress.total), of(&self.progress.files, &self.progress.all));
+        let (done, total) = if bytes.1 > 0 { bytes } else { files };
+        (total > 0).then(|| (done as f64 / total as f64).min(1.0) as f32)
+    }
+
+    /// In seconds, as far as that can be said.
+    pub fn left(&self) -> Option<f64> {
+        let (done, total) = (self.progress.done.load(Relaxed), self.progress.total.load(Relaxed));
+        let mut pace = self.pace.borrow_mut();
+        pace.mark(self.since.elapsed(), done);
+        pace.left(total).filter(|_| done < total)
+    }
+
     pub fn is_paused(&self) -> bool {
         self.progress.pause.load(Relaxed) && !self.progress.stop.load(Relaxed)
     }
 
     /// Only a job that says how far it is can wait in the middle.
-    fn can_pause(&self) -> bool {
+    pub fn can_pause(&self) -> bool {
         let (done, total) = (self.progress.done.load(Relaxed), self.progress.total.load(Relaxed));
         self.is_paused() || done < total
     }
@@ -258,12 +289,22 @@ impl Pace {
 
 /// Something only the person can decide.
 pub enum Ask {
-    ForGood(Vec<Path>, String),
-    /// Making two folders the same, and the words of the button that does it.
-    Same(Job, String, &'static str),
+    /// What it is, why the bin cannot take it, and how big it is.
+    ForGood(Vec<Path>, String, Counted),
+    /// Making two folders the same.
+    Same(Box<Same>),
     /// Whether folders from other apps are to open here.
     Folders,
     Close,
+}
+
+/// What would be done, and what goes away by it.
+pub struct Same {
+    pub job: Job,
+    pub title: String,
+    pub words: String,
+    pub goes: Counted,
+    pub button: &'static str,
 }
 
 /// Something to be done as soon as what came before it is done. What there is to undo is only known by then.
@@ -292,6 +333,8 @@ pub struct Hands {
     /// What got a number just now, and could have the name it wanted.
     taken: Vec<Taken>,
     pub ask: Option<Ask>,
+    /// What did not work in the last job, and why.
+    pub bad: Option<Bad>,
     /// What just arrived. Its line lights up for a moment.
     pub fresh: HashSet<Path>,
     pub fresh_since: Option<Instant>,
@@ -307,6 +350,11 @@ impl Hands {
     /// Taken along right now, so it is shown pale where it still is.
     pub fn is_away(&self, path: &Path) -> bool {
         self.drag.as_ref().is_some_and(|d| !d.copy && d.what.contains(path)) || self.carry.as_ref().is_some_and(|c| !c.copy && c.what.contains(path))
+    }
+
+    /// So many jobs wait for the one that is being done.
+    pub fn waits(&self) -> usize {
+        self.line.len()
     }
 
     /// Whether any row has to be looked at more closely while drawing.
@@ -325,7 +373,25 @@ pub struct Strip {
 
 const UNPIN: &str = "Take it off the side";
 
-fn text(path: &[u16]) -> String {
+/// The words that open the dialog about the drives.
+const KNOWS: &str = "What Speed Files knows";
+
+/// The files in these, or enough of them to find out who is in the way.
+fn files_in(mut line: Vec<Path>) -> Vec<Path> {
+    const ENOUGH: usize = 1000;
+    let mut files = Vec::new();
+    while let Some(path) = line.pop().filter(|_| files.len() < ENOUGH) {
+        let at = std::path::PathBuf::from(OsString::from_wide(&path));
+        match std::fs::symlink_metadata(&at) {
+            Ok(about) if about.is_symlink() => {}
+            Ok(about) if about.is_dir() => line.extend(std::fs::read_dir(&at).into_iter().flatten().flatten().take(ENOUGH).map(|f| f.path().as_os_str().encode_wide().collect::<Path>())),
+            _ => files.push(path),
+        }
+    }
+    files
+}
+
+pub fn text(path: &[u16]) -> String {
     String::from_utf16_lossy(path)
 }
 
@@ -334,7 +400,10 @@ fn called(what: &[Path]) -> String {
     if let [one] = what { text(name_of(one)) } else { say::many(what.len(), "thing") }
 }
 
-fn reason(why: Why) -> String {
+/// These words get the name of the app as soon as it is known.
+const IN_USE: &str = "it is open in another app";
+
+pub fn reason(why: Why) -> String {
     match why {
         Why::NotHere => "it is not there any more".into(),
         Why::NoPlace => "the folder it should go to is not there any more".into(),
@@ -343,7 +412,7 @@ fn reason(why: Why) -> String {
         Why::Needed => "Windows needs it where it is".into(),
         Why::Taken => "something else here has that name".into(),
         Why::BadName => "Windows cannot use that name".into(),
-        Why::InUse => "it is open in another app".into(),
+        Why::InUse => IN_USE.into(),
         Why::NotAllowed => "Windows does not allow it".into(),
         Why::ReadOnlyDrive => "that drive can only be read".into(),
         Why::NoRoom(0, _) => "there is not enough room".into(),
@@ -735,6 +804,7 @@ impl Files {
     pub fn tell(&mut self, words: impl Into<String>) {
         self.said = words.into();
         self.hands.offer = None;
+        self.hands.bad = None;
         self.hands.taken.clear();
         self.window.redraw();
     }
@@ -916,7 +986,13 @@ impl Files {
             _ => " One of the two has no recycle bin, so the old ones there are gone for good.",
         };
         self.said.clear();
-        self.hands.ask = Some(Ask::Same(plan.job(for_good), words, button));
+        let title = match wish {
+            Wish::Like(side) => format!("Make {} like {}?", names[side], names[1 - side]),
+            Wish::Both => "Give both folders everything?".into(),
+        };
+        let old = plan.away.iter().map(|a| a.0.clone()).chain(plan.take.iter().filter(|p| p.had != Had::Nothing).map(|p| p.to.clone()));
+        let goes = Counted::new(&self.shelf.index.read().unwrap(), old);
+        self.hands.ask = Some(Ask::Same(Box::new(Same { job: plan.job(for_good), title, words, goes, button })));
         self.window.redraw();
     }
 
@@ -1145,6 +1221,7 @@ impl Files {
         let mut items: Vec<(String, &'static str, Do)> = [("Same as Windows", Look::Windows), ("Blue sky", Look::Sky), ("Green field", Look::Field), ("Red evening", Look::Evening), ("Night", Look::Night)].map(|(text, look)| (text.to_string(), if look == self.look { "✓" } else { "" }, Do::Look(look))).into();
         items.push((if self.view.hidden { "Leave hidden things out" } else { "Show hidden things" }.into(), "", Do::Hidden(!self.view.hidden)));
         items.extend(folders_line());
+        items.push((KNOWS.into(), "", Do::Known));
         self.open_list(items, at);
     }
 
@@ -1164,7 +1241,7 @@ impl Files {
             Place::At(path) => path,
             Place::Home => {
                 // An empty address is the whole PC.
-                let items = vec![("Biggest files".to_string(), "", Do::Biggest), ("Files you have twice".into(), "", Do::Twice), ("Empty folders".into(), "", Do::Hollow)];
+                let items = vec![("Biggest files".to_string(), "", Do::Biggest), ("Files you have twice".into(), "", Do::Twice), ("Empty folders".into(), "", Do::Hollow), (KNOWS.into(), "", Do::Known)];
                 self.hands.menu = Some(Menu { what: vec![Vec::new()], items, at, on: self.by_keys.then_some(0), since: Instant::now() });
                 return self.window.redraw();
             }
@@ -1421,7 +1498,9 @@ impl Files {
             }
             Do::FoldersOn => {
                 self.hands.ask = None;
-                let done = folders().is_some_and(|f| f.put_on());
+                // A window that is only being tried out never changes what Windows does.
+                let trying = cfg!(debug_assertions) && std::env::var_os("SPEED_TEST_DRIVES").is_some();
+                let done = !trying && folders().is_some_and(|f| f.put_on());
                 self.tell(if done { "Folders from other apps open here now. You can turn it off in the same menu." } else { "Windows did not let us change that. Everything is as it was." });
             }
             Do::FoldersOff => {
@@ -1629,8 +1708,8 @@ impl Files {
             }
             Do::Same(wish) => self.ask_same(wish),
             Do::DoSame => {
-                if let Some(Ask::Same(job, ..)) = self.hands.ask.take() {
-                    self.order(job);
+                if let Some(Ask::Same(same)) = self.hands.ask.take() {
+                    self.order(same.job);
                 }
             }
             Do::PickExtra => self.pick_extra(),
@@ -1657,11 +1736,23 @@ impl Files {
                 }
             }
             Do::ForGood => {
-                if let Some(Ask::ForGood(what, _)) = self.hands.ask.take() {
+                if let Some(Ask::ForGood(what, ..)) = self.hands.ask.take() {
                     self.order(Job::DeleteForGood { what });
                 }
             }
             Do::Keep => self.hands.ask = None,
+            Do::Work => self.open_talk(Talk::Work),
+            Do::Bad => self.open_talk(Talk::Troubles),
+            Do::Known => self.open_known(),
+            Do::Slow => self.open_slow(),
+            Do::Hide => self.end_talk(),
+            Do::Again => {
+                self.talk = None;
+                if let Some(job) = self.hands.bad.take().and_then(|b| b.again) {
+                    self.order(job);
+                }
+            }
+            Do::ReadAgain => self.read_again(),
             Do::StopAndClose => {
                 self.hands.closing = true;
                 self.do_to(Do::Stop, Vec::new());
@@ -1785,6 +1876,7 @@ impl Files {
         self.said.clear();
         self.hands.ask = None;
         self.hands.taken.clear();
+        self.hands.bad = None;
         if self.hands.busy.is_some() {
             self.hands.line.push_back(next);
             return;
@@ -1801,7 +1893,9 @@ impl Files {
             },
         };
         let progress = Arc::new(Progress::default());
-        self.hands.busy = Some(Busy { progress: progress.clone(), words: doing(&job), since: Instant::now(), wide: Cell::new(0.0), pace: RefCell::default() });
+        let of = progress.clone();
+        let watching = Watching::start(self.goes_through(&job), move || Far { bytes: of.done.load(Relaxed), files: of.files.load(Relaxed), paused: of.pause.load(Relaxed) });
+        self.hands.busy = Some(Busy { progress: progress.clone(), words: doing(&job), since: Instant::now(), wide: Cell::new(0.0), pace: RefCell::default(), watching });
         let (shelf, results, bell): (Arc<Shelf>, _, _) = (self.shelf.clone(), self.hands.results.clone(), self.window.bell());
         std::thread::spawn(move || {
             let done = run(&job, &Rules::of_this_pc(), &progress);
@@ -1813,12 +1907,102 @@ impl Files {
         self.window.redraw();
     }
 
+    /// The drives a job has to do with.
+    fn goes_through(&self, job: &Job) -> Vec<Through> {
+        let mut places: Vec<&[u16]> = Vec::new();
+        let mut phone = false;
+        match job {
+            Job::Move { what, into } | Job::Copy { what, into } | Job::Gather { what, into, .. } | Job::Pack { what, into, .. } | Job::Shortcut { what, into } => places.extend(what.iter().chain([into]).map(|p| &p[..])),
+            Job::Unpack { zip, into, .. } => places.extend([&zip[..], into]),
+            Job::Fetch { into, .. } => (places, phone) = (vec![&into[..]], true),
+            Job::Send { what, .. } => (places, phone) = (what.iter().map(|p| &p[..]).collect(), true),
+            Job::Delete { what } | Job::DeleteForGood { what } => places.extend(what.iter().map(|p| &p[..])),
+            Job::Match { away, take, .. } => places.extend(away.iter().map(|a| &a.0[..]).chain(take.iter().flat_map(|p| [&p.from[..], &p.to]))),
+            Job::Undo { steps } | Job::Redo { steps } => {
+                for step in steps {
+                    match step {
+                        Step::Moved { from, to } => places.extend([&from[..], to]),
+                        Step::Copied { to: at } | Step::Binned { from: at, .. } | Step::Made { at } | Step::Removed { at } | Step::ReadOnly { at, .. } => places.push(at),
+                    }
+                }
+            }
+            Job::NewFolder { .. } | Job::NewFile { .. } | Job::Rename { .. } | Job::RenameMany { .. } | Job::Replace { .. } | Job::ReadOnly { .. } => {}
+        }
+        // There can be very many, and mostly they are all in one place.
+        places.dedup_by_key(|p| p.first().copied());
+        let drives = self.shelf.drives();
+        let mut through: Vec<Through> = Vec::new();
+        for one in phone.then_some(Through::Phone).into_iter().chain(places.into_iter().filter_map(|p| Through::of(p, &drives, page::drive_name))) {
+            if !through.contains(&one) {
+                through.push(one);
+            }
+        }
+        through
+    }
+
+    /// Puts together what did not work, and finds out in the background which app is in the way.
+    fn remember(&mut self, job: &Job, done: &Done, stuck: Vec<(Path, Path)>) {
+        self.hands.bad = None;
+        let all = &done.troubles;
+        // One thing with nothing to add to it is all said at the bottom.
+        if all.is_empty() || all.len() == 1 && why_and_help(all[0].why, &[]).1.is_empty() || matches!(job, Job::NewFolder { .. } | Job::NewFile { .. } | Job::Rename { .. }) {
+            return;
+        }
+        let what: Vec<Path> = all.iter().filter(|t| may_work_later(t.why)).map(|t| t.path.clone()).collect();
+        let again = match job {
+            _ if what.is_empty() => None,
+            Job::Move { into, .. } => Some(Job::Move { what, into: into.clone() }),
+            Job::Copy { into, .. } => Some(Job::Copy { what, into: into.clone() }),
+            Job::Delete { .. } => Some(Job::Delete { what }),
+            Job::DeleteForGood { .. } => Some(Job::DeleteForGood { what }),
+            Job::Pack { .. } => Some(job.clone()),
+            _ => None,
+        };
+        let who: Arc<Mutex<Vec<String>>> = Arc::default();
+        let held: Vec<Path> = all.iter().filter(|t| t.why == Why::InUse || t.why == Why::OldOneStays).map(|t| stuck.iter().find(|s| s.0 == t.path).map_or(&t.path, |s| &s.1).clone()).collect();
+        if !held.is_empty() {
+            let (to, bell) = (who.clone(), self.window.bell());
+            std::thread::spawn(move || {
+                let names = who_has_open(&files_in(held));
+                if !names.is_empty() {
+                    *to.lock().unwrap() = names;
+                    bell.ring();
+                }
+            });
+        }
+        let what = match job {
+            Job::Move { .. } | Job::Gather { .. } => "moved",
+            Job::Copy { .. } | Job::Fetch { .. } | Job::Send { .. } => "copied",
+            Job::Delete { .. } | Job::DeleteForGood { .. } => "deleted",
+            Job::Pack { .. } => "packed",
+            Job::Unpack { .. } => "unpacked",
+            Job::RenameMany { .. } => "renamed",
+            Job::Undo { .. } => "put back",
+            _ => "done",
+        };
+        self.hands.bad = Some(Bad { all: all.clone(), what, stuck, who, again });
+    }
+
+    /// As soon as it is known which app has something open, it is said.
+    pub fn name_the_app(&mut self) {
+        let Some(bad) = &self.hands.bad else { return };
+        let who = bad.who.lock().unwrap();
+        if !who.is_empty() && self.said.contains(IN_USE) {
+            self.said = self.said.replace(IN_USE, &format!("it is open in {}", app_names(&who)));
+        }
+    }
+
     /// Looks whether something is done.
     pub fn hear(&mut self) {
         let results = std::mem::take(&mut *self.hands.results.lock().unwrap());
         for (job, done) in results {
-            self.hands.busy = None;
-            self.finished(&job, done);
+            let stuck = self.hands.busy.take().map(|b| std::mem::take(&mut *b.progress.stuck.lock().unwrap())).unwrap_or_default();
+            self.hands.ask.take_if(|a| matches!(a, Ask::Close));
+            self.finished(&job, done, stuck);
+            // Whoever was looking at how it goes wants to know what did not work.
+            if matches!(self.talk, Some(Talk::Work)) {
+                self.talk = self.hands.bad.is_some().then_some(Talk::Troubles);
+            }
             if self.hands.closing {
                 self.window.close();
             }
@@ -1826,14 +2010,14 @@ impl Files {
                 && self.hands.busy.is_none()
                 && let Some(next) = self.hands.line.pop_front()
             {
-                let (said, offer) = (self.said.clone(), self.hands.offer);
+                let (said, offer, bad) = (self.said.clone(), self.hands.offer, self.hands.bad.take());
                 self.begin(next);
-                (self.said, self.hands.offer) = (said, offer);
+                (self.said, self.hands.offer, self.hands.bad) = (said, offer, bad);
             }
         }
     }
 
-    fn finished(&mut self, job: &Job, mut done: Done) {
+    fn finished(&mut self, job: &Job, mut done: Done, stuck: Vec<(Path, Path)>) {
         self.stale = true;
         // Tabs that were somewhere in what moved go along with it.
         let moved = done.steps.iter().filter_map(|s| if let Step::Moved { from, to } = s { Some((from, to)) } else { None });
@@ -1873,8 +2057,9 @@ impl Files {
             done.troubles = other;
             let what: Vec<Path> = ask.iter().map(|t| t.path.clone()).collect();
             let why = if ask.iter().all(|t| t.why == ask[0].why) { reason(ask[0].why) } else { "the recycle bin cannot take them".into() };
-            let words = format!("{} still here: {why}. Deleted for good, nothing can bring {} back.", if what.len() == 1 { format!("{} is", called(&what)) } else { format!("{} are", called(&what)) }, if what.len() == 1 { "it" } else { "them" });
-            self.hands.ask = Some(Ask::ForGood(what, words));
+            let words = if what.len() == 1 { format!("It is still here: {why}. Deleted for good, nothing can bring it back.") } else { format!("They are still here: {why}. Deleted for good, nothing can bring them back.") };
+            let counted = Counted::new(&self.shelf.index.read().unwrap(), what.iter().cloned());
+            self.hands.ask = Some(Ask::ForGood(what, words, counted));
         }
         let arrived: Vec<Path> = done.steps.iter().filter_map(|s| match s { Step::Moved { to: at, .. } | Step::Copied { to: at } | Step::Made { at } => Some(at.clone()), Step::Binned { .. } | Step::Removed { .. } | Step::ReadOnly { .. } => None }).collect();
         if let Some(first) = arrived.first() {
@@ -1885,6 +2070,7 @@ impl Files {
         }
         self.glance.forget();
         self.said = outcome(job, &done);
+        self.remember(job, &done, stuck);
         self.hands.taken.clone_from(&done.taken);
         // Undone can be done again, and the other way round. What did not work can be tried once more.
         self.hands.offer = match job {
@@ -2051,6 +2237,10 @@ impl Files {
 
     /// Files are held over the window, from another app or our own that came back.
     pub fn load_over(&mut self, load: &Load, x: f32, y: f32, held: Held) -> Fate {
+        if self.is_talking() {
+            self.hands.drag = None;
+            return Fate::Nothing;
+        }
         if self.hands.drag.as_ref().is_none_or(|d| d.foreign == load.ours) {
             (self.over, self.hands.menu) = (None, None);
             self.said.clear();
@@ -2256,14 +2446,6 @@ impl Files {
                 &[],
             );
         }
-        match &hands.ask {
-            Some(Ask::ForGood(_, words)) => return strip(words.clone(), &[("Keep", act(Do::Keep)), ("Delete for good", act(Do::ForGood))]),
-            Some(Ask::Folders) => return strip("Folders that you open on the desktop, in Windows' own file window or from other apps then open here. You can turn it off again at any time. Do that before you delete Speed Files, or folders would open nowhere.".into(), &[("Leave it", act(Do::Keep)), ("Open them here", act(Do::FoldersOn))]),
-            Some(Ask::Same(_, words, button)) => return strip(words.clone(), &[("Leave them", act(Do::Keep)), (button, act(Do::DoSame))]),
-            Some(Ask::Close) if hands.busy.as_ref().is_some_and(Busy::is_paused) => return strip("This is paused. If you close now it stops, and nothing is lost.".into(), &[("Keep it", act(Do::Keep)), ("Stop and close", act(Do::StopAndClose))]),
-            Some(Ask::Close) if hands.busy.is_some() => return strip("Still working. If you close now it stops, and nothing is lost.".into(), &[("Keep going", act(Do::Keep)), ("Stop and close", act(Do::StopAndClose))]),
-            _ => {}
-        }
         if let Some(busy) = &hands.busy
             && busy.since.elapsed().as_millis() > 400
         {
@@ -2274,8 +2456,15 @@ impl Files {
                 words += &format!(" {} after it.", if hands.line.len() == 1 { "1 more thing waits".into() } else { format!("{} more things wait", say::count(hands.line.len())) });
             }
             let part = (total > 0).then(|| (done as f64 / total as f64).min(1.0) as f32);
-            let buttons = [("Stop", act(Do::Stop)), (if busy.is_paused() { "Go on" } else { "Pause" }, act(Do::Pause))];
-            return Some(Strip { part, ..strip(words, if stopping { &[] } else { &buttons[..1 + busy.can_pause() as usize] })? });
+            let mut buttons = vec![("Stop", act(Do::Stop))];
+            if busy.can_pause() {
+                buttons.push((if busy.is_paused() { "Go on" } else { "Pause" }, act(Do::Pause)));
+            }
+            // Only what takes a while makes anybody ask.
+            if busy.since.elapsed().as_secs() >= 3 {
+                buttons.push((SLOW, act(Do::Work)));
+            }
+            return Some(Strip { part, ..strip(words, if stopping { &[] } else { &buttons })? });
         }
         if hands.naming.is_some() {
             return strip(self.naming_fact(), &[]);
@@ -2291,6 +2480,11 @@ impl Files {
                 Some(Do::Undo) => buttons.push(("Undo", act(Do::Undo))),
                 Some(Do::Redo) => buttons.push(("Redo", act(Do::Redo))),
                 _ => {}
+            }
+            let more;
+            if let Some(bad) = &hands.bad {
+                more = if bad.all.len() == 1 { "What helps?".into() } else { format!("See all {}", say::count(bad.all.len())) };
+                buttons.push((&more, act(Do::Bad)));
             }
             buttons.push(("Close", Act::Quiet));
             return strip(self.said.clone(), &buttons);
@@ -2402,7 +2596,7 @@ mod tests {
 
     #[test]
     fn a_job_says_how_far_it_is() {
-        let busy = Busy { progress: Arc::default(), words: "Copying plan.txt to Old".into(), since: Instant::now(), wide: Cell::new(0.0), pace: RefCell::default() };
+        let busy = Busy { progress: Arc::default(), words: "Copying plan.txt to Old".into(), since: Instant::now(), wide: Cell::new(0.0), pace: RefCell::default(), watching: Watching::start(Vec::new(), Far::default) };
         assert_eq!((busy.says(), busy.can_pause()), ("Copying plan.txt to Old.".into(), false));
         busy.progress.total.store(4_000_000_000, Relaxed);
         busy.progress.done.store(1_200_000_000, Relaxed);
