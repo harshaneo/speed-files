@@ -47,6 +47,7 @@ pub fn key(pane: &Pane) -> Path {
         Place::Biggest(_) => wide("*biggest"),
         Place::Twice(_) => wide("*twice"),
         Place::Hollow(_) => wide("*empty"),
+        Place::Gone(_) => wide("*gone"),
         Place::Label(_) => wide("*label"),
         Place::Compare(..) => wide("*compare"),
         Place::JustUsed => wide("*used"),
@@ -54,9 +55,10 @@ pub fn key(pane: &Pane) -> Path {
     }
 }
 
-/// The shape wanted there. A folder does as the nearest one around it that somebody chose for.
+/// The shape wanted there. A folder does as the nearest one around it that somebody chose for. What went away is a list
+/// at first, because where it is now is the point, and that needs room.
 pub fn wanted(chosen: &[(Path, Shape)], key: &[u16]) -> Shape {
-    chosen.iter().filter(|c| is_in(key, &c.0)).max_by_key(|c| c.0.len()).map_or(Shape::default(), |c| c.1)
+    chosen.iter().filter(|c| is_in(key, &c.0)).max_by_key(|c| c.0.len()).map_or(if key == wide("*gone") { Shape::List } else { Shape::default() }, |c| c.1)
 }
 
 /// Chooses for a folder and everything in it.
@@ -184,6 +186,12 @@ mod tests {
         assert_eq!([r"C:\", r"C:\Photos", r"C:\Photos\New", r"c:\photos\old\1999", r"C:\Photos 2"].map(|p| wanted(&chosen, &at(p))), [Shape::Tiles, Shape::Big, Shape::Big, Shape::List, Shape::Tiles]);
         // A choice for a folder goes for everything in it.
         choose(&mut chosen, at(r"C:\Photos"), Shape::Tiles);
+        assert!(chosen.is_empty());
+        let gone = at("*gone");
+        assert_eq!(wanted(&chosen, &gone), Shape::List);
+        choose(&mut chosen, gone.clone(), Shape::Tiles);
+        assert_eq!(wanted(&chosen, &gone), Shape::Tiles);
+        choose(&mut chosen, gone, Shape::List);
         assert!(chosen.is_empty());
     }
 

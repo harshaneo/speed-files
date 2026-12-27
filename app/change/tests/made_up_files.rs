@@ -494,6 +494,42 @@ fn to_the_bin_and_back() {
 }
 
 #[test]
+fn out_of_the_bin_to_where_it_was() {
+    let room = Room::new("putback");
+    room.put("a/b/plan.txt", "the plan");
+    room.put("a/b/deep/one.txt", "one");
+    let before = room.all();
+    let what: Vec<Path> = ["a/b/plan.txt", "a/b/deep"].map(|w| room.at(w)).to_vec();
+    let steps = well(&Job::Delete { what }, false).steps;
+    let all: Vec<(Path, Path)> = steps.iter().map(|s| if let Step::Binned { from, bin } = s { (from.clone(), bin.clone()) } else { panic!("{s:?}") }).collect();
+    let empty = room.all();
+    // The folders they were in are gone too.
+    fs::remove_dir(room.file("a/b")).unwrap();
+    fs::remove_dir(room.file("a")).unwrap();
+    let mut history = History::default();
+    let job = Job::PutBack { what: all.clone() };
+    let done = well(&job, false);
+    history.keep(&job, &done);
+    assert_eq!((room.all(), done.numbered), (before.clone(), 0));
+    assert!(all.iter().all(|(_, bin)| fs::symlink_metadata(PathBuf::from(OsString::from_wide(bin))).is_err()));
+    // It can be undone, and done again.
+    let undo = history.undo().unwrap();
+    history.keep(&undo, &well(&undo, false));
+    assert!(!room.file("a").exists());
+    let redo = history.redo().unwrap();
+    history.keep(&redo, &well(&redo, false));
+    assert_eq!(room.all(), before);
+    // What is not in the bin any more makes no folders, and nothing else is ever taken for a thing in the bin.
+    fs::remove_dir_all(room.file("a")).unwrap();
+    room.put("mine.txt", "mine");
+    for bin in [all[0].1.clone(), room.at("mine.txt")] {
+        let done = go(&Job::PutBack { what: vec![(all[0].0.clone(), bin)] }, false);
+        assert_eq!((whys(&done), done.steps.len()), (vec![Why::NotHere], 0));
+    }
+    assert!(!room.file("a").exists() && room.text("mine.txt") == "mine" && !empty.is_empty());
+}
+
+#[test]
 fn undoing_a_copy_goes_to_the_bin() {
     let room = Room::new("uncopy");
     room.put("a.txt", "a");
@@ -555,6 +591,57 @@ fn read_only_and_back() {
     kept(&mut history, again, false);
     assert!(locked("a.txt") && locked("b.txt"));
     assert_eq!((room.all(), self::date(&room, "a.txt")), (before, date));
+}
+
+#[test]
+fn hidden_and_back() {
+    let room = Room::new("hidden");
+    room.put("a.txt", "one");
+    room.folder("c");
+    let hidden = |way: &str| fs::metadata(room.file(way)).unwrap().file_attributes() & 2 != 0;
+    let mut history = History::default();
+    let job = Job::Hide { what: vec![room.at("a.txt"), room.at("c")], on: true };
+    let done = well(&job, false);
+    history.keep(&job, &done);
+    assert!(done.steps.len() == 2 && hidden("a.txt") && hidden("c") && well(&job, false).steps.is_empty());
+    let back = history.undo();
+    kept(&mut history, back, false);
+    assert!(!hidden("a.txt") && !hidden("c") && room.text("a.txt") == "one" && room.file("c").is_dir());
+}
+
+#[test]
+fn turned_photos() {
+    let room = Room::new("turned");
+    // The smallest thing that is built like a JPEG without any notes in it.
+    let photo = [0xFF, 0xD8, 0xFF, 0xDB, 0, 4, 9, 9, 0xFF, 0xDA, 0, 2, 1, 2, 3, 0xFF, 0xD9];
+    fs::write(room.file("a.jpg"), photo).unwrap();
+    room.put("b.jpg", "no photo at all");
+    fs::write(room.file("c.jpg"), photo).unwrap();
+    let long_ago = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+    fs::File::options().write(true).open(room.file("a.jpg")).unwrap().set_modified(long_ago).unwrap();
+    let mut read_only = fs::metadata(room.file("c.jpg")).unwrap().permissions();
+    read_only.set_readonly(true);
+    fs::set_permissions(room.file("c.jpg"), read_only).unwrap();
+    let made = fs::metadata(room.file("a.jpg")).unwrap().creation_time();
+    let mut history = History::default();
+    let job = Job::Turn { what: ["a.jpg", "b.jpg", "c.jpg"].map(|n| room.at(n)).to_vec(), right: true };
+    let done = go(&job, false);
+    assert_eq!((whys(&done), done.steps.len()), (vec![Why::CannotTurn, Why::NotAllowed], 1));
+    history.keep(&job, &done);
+    let turned = fs::read(room.file("a.jpg")).unwrap();
+    // The photo itself is all there, and nothing else is left behind.
+    assert!(turned.len() == photo.len() + 36 && turned.ends_with(&photo[2..]));
+    assert_eq!((room.all().len(), room.text("b.jpg"), fs::read(room.file("c.jpg")).unwrap()), (3, "no photo at all".into(), photo.to_vec()));
+    let about = fs::metadata(room.file("a.jpg")).unwrap();
+    assert_eq!((about.modified().unwrap().duration_since(long_ago).unwrap().as_secs(), about.creation_time()), (2, made));
+    // Back and forth only changes the note.
+    let back = history.undo();
+    kept(&mut history, back, false);
+    let straight = fs::read(room.file("a.jpg")).unwrap();
+    assert!(straight.len() == turned.len() && straight.iter().zip(&turned).filter(|(a, b)| a != b).count() == 1);
+    let again = history.redo();
+    kept(&mut history, again, false);
+    assert_eq!(fs::read(room.file("a.jpg")).unwrap(), turned);
 }
 
 /// Does a job and keeps it, as the app does.
@@ -869,10 +956,10 @@ fn against_windows() {
 fn new_file_and_many_names() {
     let room = Room::new("many");
     let (rules, progress) = (Rules::of_this_pc(), Progress::default());
-    let made = run(&Job::NewFile { into: room.at(""), name: wide("New file.txt") }, &rules, &progress);
-    let again = run(&Job::NewFile { into: room.at(""), name: wide("New file.txt") }, &rules, &progress);
+    let made = run(&Job::NewFile { into: room.at(""), name: wide("New file.txt"), with: With::Nothing }, &rules, &progress);
+    let again = run(&Job::NewFile { into: room.at(""), name: wide("New file.txt"), with: With::Words(b"copied".into()) }, &rules, &progress);
     assert_eq!((made.steps.len(), again.numbered), (1, 1));
-    assert_eq!(room.all().keys().collect::<Vec<_>>(), ["New file (2).txt", "New file.txt"]);
+    assert_eq!((room.text("New file.txt"), room.text("New file (2).txt"), room.all().len()), (String::new(), "copied".into(), 2));
 
     let room = Room::new("names");
     for (name, text) in [("a.jpg", "a"), ("b.JPG", "b"), ("Trip 1.jpg", "one"), ("Trip 2.jpg", "two"), ("notes", "n"), ("other.txt", "o")] {
@@ -1159,4 +1246,50 @@ fn a_job_says_how_far_it_is_and_what_was_in_the_way() {
     let progress = Progress::default();
     let done = run(&Job::Unpack { zip: room.at("all.zip"), what: Vec::new(), into: room.at("") }, &rules(false), &progress);
     assert_eq!((done.troubles.len(), progress.files.load(Relaxed), progress.all.load(Relaxed)), (0, 31, 31), "{:?}", done.troubles);
+}
+
+/// A file that is in the safety net is still there after it was deleted for good, and can come back with its folder.
+#[test]
+fn out_of_the_safety_net() {
+    use speed_base::windows::number_of;
+    use speed_change::net;
+    let room = Room::new("net");
+    let own = room.at("own");
+    room.folder("own");
+    room.put("work/deep/plan.txt", "the plan");
+    room.put("work/locked.txt", "read only");
+    let (plan, locked) = (room.at("work/deep/plan.txt"), room.at("work/locked.txt"));
+    let plan_link = net::hold(&plan, number_of(&plan), &own).unwrap();
+    assert!(net::is_held(&plan_link) && net::names(&plan_link) == Some(2));
+    // Holding it once more changes nothing, and a wrong number holds nothing.
+    assert_eq!(net::hold(&plan, number_of(&plan), &own).unwrap(), plan_link);
+    assert!(net::hold(&plan, 77, &own).is_err());
+    assert_eq!(net::all(&plan, &own), [plan_link.clone()]);
+    // While the file is still there it cannot be put back a second time.
+    let job = Job::PutBack { what: vec![(plan.clone(), plan_link.clone())] };
+    assert_eq!(whys(&go(&job, false)), [Why::NotHere]);
+
+    // It is written to at its old place, and then deleted for good with all around it.
+    fs::write(room.file("work/deep/plan.txt"), "a better plan").unwrap();
+    fs::remove_dir_all(room.file("work/deep")).unwrap();
+    assert_eq!(net::names(&plan_link), Some(1));
+    let done = well(&job, false);
+    assert_eq!(room.text("work/deep/plan.txt"), "a better plan");
+    assert!(net::names(&plan_link).is_none() && done.numbered == 0);
+
+    // Letting go never touches the file itself, not even its marks.
+    let mut marks = fs::metadata(room.file("work/locked.txt")).unwrap().permissions();
+    marks.set_readonly(true);
+    fs::set_permissions(room.file("work/locked.txt"), marks).unwrap();
+    let link = net::hold(&locked, number_of(&locked), &own).unwrap();
+    assert!(net::let_go(&link));
+    assert_eq!(room.text("work/locked.txt"), "read only");
+    assert!(fs::metadata(room.file("work/locked.txt")).unwrap().permissions().readonly());
+    let mut marks = fs::metadata(room.file("work/locked.txt")).unwrap().permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    marks.set_readonly(false);
+    fs::set_permissions(room.file("work/locked.txt"), marks).unwrap();
+    assert!(!net::let_go(&locked) && room.file("work/locked.txt").exists());
+    net::tidy(&plan, &own);
+    assert_eq!(fs::read_dir(room.file("own")).unwrap().count(), 0);
 }

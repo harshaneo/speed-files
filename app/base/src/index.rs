@@ -4,6 +4,7 @@
 //! up where its part starts. A folder also always comes before what is in it, so one walk from the end to the
 //! start adds up the size of every folder.
 
+use crate::lost::Heard;
 use crate::names;
 use std::collections::HashMap;
 use std::ops::Range;
@@ -124,6 +125,8 @@ pub struct Index {
     pub(crate) turns: u64,
     /// Goes up whenever anything is different from before.
     pub(crate) changes: u64,
+    /// What went away, if anybody wants to hear of it.
+    pub(crate) heard: Option<Heard>,
 }
 
 /// What reading a folder again brought.
@@ -136,7 +139,7 @@ pub struct Change {
 impl Index {
     /// Starts with the places to look in: drives such as `C:`, or any full folder path.
     pub fn new(places: &[&str]) -> Index {
-        let mut index = Index { entries: Vec::new(), names: Vec::new(), plain: Vec::new(), gone: 0, ordered: true, turns: 0, changes: 0 };
+        let mut index = Index { entries: Vec::new(), names: Vec::new(), plain: Vec::new(), gone: 0, ordered: true, turns: 0, changes: 0, heard: None };
         let mut listing = Listing::default();
         listing.push(&[], 0, 0, FOLDER);
         index.entries.append(&mut listing.entries);
@@ -333,6 +336,10 @@ impl Index {
             self.gone += 1;
         }
         let mut lost: Vec<Id> = old.filter(|&id| !self.get(id).is(GONE)).collect();
+        if let Some(mut heard) = self.heard.take() {
+            heard.note(self, folder, lost.iter().copied());
+            self.heard = Some(heard);
+        }
         while let Some(id) = lost.pop() {
             lost.extend(self.inside(id));
             let e = &mut self.entries[id as usize];
@@ -425,7 +432,7 @@ impl Index {
     /// Throws the leftovers out. Every thing gets a new number: the answer gives, for each old number, the new one.
     pub fn tidy(&mut self) -> Vec<Option<Id>> {
         let (fresh, to) = self.tidied();
-        *self = fresh;
+        *self = Index { heard: self.heard.take(), ..fresh };
         to
     }
 
@@ -433,7 +440,7 @@ impl Index {
     pub fn tidied(&self) -> (Index, Vec<Option<Id>>) {
         let alive = self.entries.len() - self.gone;
         let mut to: Vec<Option<Id>> = vec![None; self.entries.len()];
-        let mut fresh = Index { entries: Vec::with_capacity(alive), names: Vec::new(), plain: Vec::new(), gone: 0, ordered: true, turns: self.turns, changes: self.changes };
+        let mut fresh = Index { entries: Vec::with_capacity(alive), names: Vec::new(), plain: Vec::new(), gone: 0, ordered: true, turns: self.turns, changes: self.changes, heard: None };
         let mut from = Vec::with_capacity(alive);
         fresh.entries.push(*self.get(TOP));
         from.push(TOP);

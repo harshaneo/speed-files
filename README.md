@@ -13,7 +13,7 @@
 
 On the left it asks **What do you want to do?** and offers what fits the thing you picked. Your folders and drives are right below. Your files are in the middle, and a look inside the one you picked is on the right. Everything stays in its place, so you never have to search for a button.
 
-It is one small file of about 3 MB. Nothing gets installed, it has no ads and no account, and it does not send anything over the internet.
+It is one small file of less than 4 MB. Nothing gets installed, it has no ads and no account, and it does not send anything over the internet.
 
 > **This is an alpha version.** It moves, renames and deletes real files. Please try it on files you have a copy of.
 
@@ -55,6 +55,18 @@ See a folder as **Tiles**, as a **List**, as **Big** pictures, or **One by one**
 ![One photo large in the middle, with the next ones in a row below it](pictures/one-by-one.png)
 
 **Details** says the exact size, when a photo was taken and with which camera, and who may change a file. You can make a file read only there.
+
+### Where did it go?
+
+Right-click beside your files and choose **Where did it go?** You see what was moved, renamed or deleted, when, and where it is now. What is in the recycle bin can be put back from there. The search tells you too, if you look for a file that has another name now.
+
+![The page Where did it go? lists a deleted folder and two deleted files. One is in the recycle bin, the others are held by the safety net and can come back.](pictures/where-did-it-go.png)
+
+**The safety net** is off until you turn it on, on that page. Then a file that was deleted for good can come back for 30 days, also if another app deleted it. It holds the files in Desktop, Documents, Downloads, Pictures, Music, Videos and the folders you pinned, but not files over 2 GB, files that are kept online, or anything on drives you pull out. It does not keep older versions of a file, so it does not replace a copy somewhere else.
+
+It works by giving each file a second name in a hidden folder on the same drive. That takes no extra room. But a file you delete only frees its room when the net lets go of it: after 30 days, when the drive is nearly full, or when you say so.
+
+**Look further back** reads the list that Windows itself keeps of changes on your drives. Windows asks you for an administrator's yes. How far back it goes is different for every drive, from an hour to months.
 
 ### Your drives, and the room that is left
 
@@ -116,6 +128,9 @@ Blue sky is the one in most pictures here. The others are Green field, Red eveni
 - **Sorting, both ways.** Choose Newest, A to Z, Biggest or Kind. Press the same one again to turn it round.
 - **Addresses.** Copy one here or in another app, right-click the address and choose **Go to the copied address**.
 - **Where you were.** Right-click **Back** or **Forward** to see the last 12 places.
+- **Photos.** Turn them to the right or left with `Ctrl R` and `Ctrl Shift R`. JPEG photos lose nothing. Make one the picture on your desktop, or print it.
+- **Paste as a new file.** Copied words or a copied picture become a file.
+- **Check a download.** See its number (SHA-256) and compare it with the one you copied.
 - **Undo.** Moving, copying, renaming and deleting to the recycle bin can be taken back with `Ctrl Z`.
 
 All files in these pictures are made up.
@@ -131,10 +146,14 @@ All files in these pictures are made up.
 Speed Files does not send anything over the internet. It keeps a few small files in `%LOCALAPPDATA%\speed.exe`:
 
 - a list of the names, sizes and dates of what is on your drives, so that it can find them at once. It never holds what is in your files
+- names, places, sizes and dates of files that went away, for **Where did it go?** You can turn that off or make it forget everything, under **What this page remembers**
+- the lists of the last eight drives you pulled out, so that it still knows them when they come back
 - your tabs, your chosen folders, kept searches, colour labels and your look
 - `Speed Files crash.txt`, only if something went wrong
 
 It changes a setting of Windows only if you choose **Open folders from other apps here**. Turn that off again before you delete or move Speed Files, or folders will open nowhere. Turning it off puts back what was there before.
+
+If you turned on the safety net, turn it off before you delete Speed Files. That takes away the hidden `Speed Files net` folders on your drives. Otherwise they stay, and files you delete keep their room.
 
 You can delete that folder at any time while the app is closed. Things you open out of a zip are put in `Speed Files opened` in your temp folder.
 
@@ -156,7 +175,11 @@ You can delete that folder at any time while the app is closed. Things you open 
 | `Ctrl T` `Ctrl W` `Ctrl Tab` | New tab, close it, next one |
 | `Ctrl 1` to `Ctrl 9` | Go to that tab |
 | `Ctrl Shift T` | Open the closed tab again |
-| `Ctrl Shift N` `Ctrl H` | New folder, show hidden things |
+| `Ctrl N` `Ctrl Shift N` | New window, new folder |
+| `Ctrl H` `F11` | Show hidden things, use the whole screen |
+| `Ctrl` and the wheel | Bigger or smaller |
+| `Ctrl R` `Ctrl Shift R` | Turn a photo right or left |
+| `Ctrl P` | Print |
 
 ## Tell us what went wrong
 
@@ -175,6 +198,8 @@ The crash file says where in the code it broke. It does not hold the names of yo
 - graphics cards other than one from AMD
 - phones on a cable, and taking out a USB drive
 - files that OneDrive keeps online
+- **Look further back** with the administrator's yes, and drives that are really pulled out
+- printing, and making a photo the desktop picture
 - a very fast screen, such as 144 Hz
 - running next to a real game
 - rar files that are really squeezed: we have no program that makes them

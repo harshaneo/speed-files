@@ -57,6 +57,10 @@ pub fn day(d: Local) -> i64 {
     y * 365 + y / 4 - y / 100 + y / 400 + (m * 153 + 2) / 5 + d.day as i64
 }
 
+pub fn month(n: u16) -> &'static str {
+    MONTHS[(n as usize).clamp(1, 12) - 1]
+}
+
 pub fn when(time: u64, now: Local) -> String {
     if time == 0 {
         return String::new();

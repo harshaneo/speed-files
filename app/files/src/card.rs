@@ -1,6 +1,7 @@
 //! What there is to know about the thing in your hand, or about the page itself if nothing is, and the seven things that
 //! can be done then. It is worked out only when something about it changed.
 
+use crate::diary::{Gone, Now};
 use crate::draw::{number, plain};
 use crate::drawings::{Drawing, sign};
 use crate::elsewhere::{self, From};
@@ -111,6 +112,7 @@ pub fn icon_of_place(pane: &Pane, index: &Index) -> Icon {
         Place::Biggest(_) => kinds::BIGGEST,
         Place::Twice(_) => kinds::TWICE,
         Place::Hollow(_) => kinds::HOLLOW,
+        Place::Gone(_) => kinds::GONE,
         Place::Label(n) => kinds::label(*n).icon,
         Place::Compare(..) => kinds::COMPARE,
         Place::Zip(_, inside) if inside.is_empty() => kinds::file(Kind::Zip),
@@ -210,6 +212,10 @@ impl Files {
         card.held = true;
         card.title = plain(&row_name(page, its, n));
         card.icon = Some(icon_of(page, its, row));
+        if let Some(gone) = page.extra(n).and_then(|extra| extra.gone.as_ref()) {
+            card.gone(gone);
+            return card;
+        }
         if let Some(extra) = page.extra(n) {
             card.facts.push(("Kind", upper(&extra.what)));
             card.none = "Open it to see what is in it.";
@@ -301,6 +307,12 @@ impl Files {
             }
             Place::At(at) => its.lookup(at),
             Place::Zip(zip, inside) => its.lookup(&if inside.is_empty() { zip.clone() } else { join(zip, inside) }),
+            Place::Gone(_) => {
+                card.facts.push(("Things", say::count(page.rows.len())));
+                let binned = page.extras.iter().filter(|e| e.gone.as_ref().is_some_and(|g| matches!(g.fate, Now::Bin(_)))).count();
+                card.facts.push(("In the bin", say::count(binned)));
+                return card;
+            }
             Place::Hollow(_) | Place::Label(_) => {
                 card.facts.push((if let Place::Label(_) = pane.place { "Things" } else { "Folders" }, say::count(page.rows.len())));
                 return card;
@@ -353,6 +365,22 @@ impl Files {
         let find = job(sign::FIND, "Find a file", Act::Find(i));
         let undo = only(self.hands.history.can_undo(), job(sign::UNDO, "Take the last thing back", here(Do::Undo)));
         let own = page.from();
+        if let Some(gone) = pane.gone(&[]) {
+            return vec![
+                match &gone.fate {
+                    Now::Here(_) => job(sign::OPEN, "Show where it is", here(Do::ShowGone)),
+                    Now::Bin(_) => job(sign::BACK, if gone.along { "Put its folder back" } else { "Put it back" }, here(Do::PutBack)),
+                    Now::Net(_) => job(sign::BACK, "Put it back", here(Do::PutBack)),
+                    Now::Lost => only(false, job(sign::BACK, "Put it back", here(Do::PutBack))),
+                },
+                job(sign::MOVE, "Go to where it was", here(Do::WasIn)),
+                job(sign::ADDRESS, "Copy its old address", here(Do::CopyWas)),
+                find,
+                only(pane.place != Place::Gone(Vec::new()), job(sign::USED, "See all that is gone", here(Do::AllGone))),
+                job(sign::TAB, "Open another tab", Act::NewTab),
+                undo,
+            ];
+        }
         if what.is_empty() {
             if pane.made_in().is_some() {
                 let some = (0..page.rows.len()).any(|n| pane.can_pick(n));
@@ -415,6 +443,37 @@ impl Files {
 }
 
 impl Card {
+    /// What is known about something that is not where it was.
+    fn gone(&mut self, gone: &Gone) {
+        let today = local(now());
+        let text = |path: &[u16]| String::from_utf16_lossy(path);
+        self.facts.push(("Kind", if gone.folder { "Folder".into() } else { kinds::called(&text(name_of(&gone.path))) }));
+        self.facts.push(("Was in", text(parent(&gone.path).unwrap_or_default())));
+        self.facts.push(match gone.since {
+            0 => ("Went", upper(&say::when(gone.seen, today))),
+            since if since == gone.seen => ("Last opened", format!("{}. It went after that", upper(&say::when(since, today)))),
+            since => ("Went", format!("After {}, {}", say::when(since, today), "while this was closed")),
+        });
+        self.facts.push(("Now", match &gone.fate {
+            Now::Here(at) => text(at),
+            Now::Bin(_) if !gone.along => "In the recycle bin".into(),
+            _ => upper(&gone.says()),
+        }));
+        if gone.size > 0 {
+            self.facts.push(("Size", say::size(gone.size)));
+        }
+        self.none = match &gone.fate {
+            Now::Here(_) => "It is still there, in another place or under another name.",
+            Now::Bin(_) if gone.along => "It went to the recycle bin with the folder it was in.",
+            Now::Bin(_) => "It is in the recycle bin and can come back.",
+            Now::Net(_) if gone.folder => "It was deleted for good. What the safety net holds of it can come back.",
+            Now::Net(_) => "It was deleted for good. The safety net holds it, so it can come back.",
+            Now::Lost if gone.deleted => "It was deleted for good. With the safety net on, the next one can come back.",
+            Now::Lost if gone.away => "It was on a drive that is not plugged in now.",
+            Now::Lost => "It was not found on your drives or in the recycle bin.",
+        };
+    }
+
     /// How full these drives are together.
     fn drive(&mut self, drives: &[speed_base::windows::Drive]) {
         let (total, free) = drives.iter().fold((0, 0), |all, d| (all.0 + d.total, all.1 + d.free.min(d.total)));

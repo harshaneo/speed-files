@@ -1,6 +1,8 @@
 //! What a page shows: This PC, a folder, found things, or what was just used.
 
 use crate::compare::{self, Compare, Which};
+use crate::diary::{Diary, Gone, Seen};
+use crate::net::Net;
 use crate::elsewhere::{self, Elsewhere, From, Key, Own};
 use crate::inside::{Asked, Inside, Look};
 use crate::kinds::Kind;
@@ -27,6 +29,9 @@ const BIGGEST: usize = 200;
 /// As Windows counts time.
 const DAY: u64 = 24 * 3600 * 10_000_000;
 const MOST_FOUND: usize = 1000;
+/// So many things that are gone stand below what was found.
+const FEW_GONE: usize = 5;
+pub const WENT: &str = "Where did it go?";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Place {
@@ -38,6 +43,8 @@ pub enum Place {
     Twice(Vec<u16>),
     /// Folders with nothing in them, in the same way.
     Hollow(Vec<u16>),
+    /// What went away from a drive or folder, and where it is now, in the same way.
+    Gone(Vec<u16>),
     /// Everything with this colour label. The number is its place in `kinds::LABELS`.
     Label(u8),
     /// What is different in two folders, and whether every byte is compared.
@@ -175,12 +182,15 @@ pub struct View {
     pub inside: Inside,
     pub twice: Twice,
     pub compare: Compare,
+    pub diary: Diary,
+    pub net: Net,
 }
 
 impl View {
     pub fn new(wishes: crate::kept::Wishes, tell: impl Fn() + Copy + Send + Sync + 'static) -> View {
-        let crate::kept::Wishes { hidden, pins, shapes, labels, searches, .. } = wishes;
-        View { hidden, pins, shapes, labels, searches, elsewhere: Elsewhere::new(tell), inside: Inside::new(tell), twice: Twice::new(tell), compare: Compare::new(tell) }
+        let crate::kept::Wishes { hidden, pins, shapes, labels, searches, forgets, net, .. } = wishes;
+        let net = Net::new(net, pins.clone());
+        View { hidden, pins, shapes, labels, searches, elsewhere: Elsewhere::new(tell), inside: Inside::new(tell), twice: Twice::new(tell), compare: Compare::new(tell), diary: Diary::new(!forgets), net }
     }
 }
 
@@ -265,6 +275,17 @@ pub struct Extra {
     pub what: String,
     pub size: String,
     pub icon: kinds::Icon,
+    /// It is not where it was, and this is what is known about it. The place is where it was.
+    pub gone: Option<Box<Gone>>,
+}
+
+impl Extra {
+    fn gone(gone: &Gone) -> Extra {
+        let name = name_of(&gone.path).to_vec();
+        let icon = if gone.folder { kinds::folder(None, false, false, true) } else { kinds::file(kinds::kind(&String::from_utf16_lossy(&name))) };
+        let size = if gone.size > 0 { say::size(gone.size) } else { String::new() };
+        Extra { name, place: Place::At(parent(&gone.path).unwrap_or_default().to_vec()), what: gone.says(), size, icon, gone: Some(Box::new(gone.clone())) }
+    }
 }
 
 /// A place in the side panel.
@@ -389,6 +410,12 @@ impl Page {
         self.look.as_ref().is_some_and(|l| !l.far().2) || self.pairs.as_ref().is_some_and(|p| !matches!(p.far(), twice::Far::Over)) || self.compared.as_ref().is_some_and(|c| !c.is_over())
     }
 
+    /// One more row, that is in no list.
+    fn put(&mut self, extra: Extra) {
+        self.rows.push(Row { id: TOP, drive: None, known: None, extra: Some(self.extras.len()) });
+        self.extras.push(extra);
+    }
+
     pub fn extra(&self, row: usize) -> Option<&Extra> {
         self.extras.get(self.rows.get(row)?.extra?)
     }
@@ -451,6 +478,7 @@ impl Maker<'_> {
             (Place::Biggest(_), _) => wide("Biggest files"),
             (Place::Twice(_), _) => wide("Files you have twice"),
             (Place::Hollow(_), _) => wide("Empty folders"),
+            (Place::Gone(_), _) => wide(WENT),
             (Place::Label(n), _) => wide(kinds::label(*n).name),
             (Place::Compare(a, b, _), _) => {
                 let [a, b] = compare::names_of(&[a.clone(), b.clone()]);
@@ -860,12 +888,12 @@ fn extras(view: &View) -> (Vec<Extra>, Vec<Extra>) {
     let far = view.pins.iter().filter(|p| elsewhere::is_far(p));
     let pins = far.map(|pin| {
         let server = pin[2..].split(|&c| c == 92).next().unwrap_or_default();
-        Extra { name: name_of(pin).to_vec(), place: Place::At(pin.clone()), what: format!("on {}", String::from_utf16_lossy(server)), size: String::new(), icon: kinds::folder(None, true, false, true) }
+        Extra { name: name_of(pin).to_vec(), place: Place::At(pin.clone()), what: format!("on {}", String::from_utf16_lossy(server)), size: String::new(), icon: kinds::folder(None, true, false, true), gone: None }
     });
     let phones = view.elsewhere.get(&Key::Folder(elsewhere::all_phones())).map(|own| {
         own.index.inside(own.at).map(|id| {
             let name = name(&own.index, id);
-            Extra { place: Place::At(join(&elsewhere::all_phones(), &name)), name, what: "Phone".into(), size: String::new(), icon: kinds::PHONE }
+            Extra { place: Place::At(join(&elsewhere::all_phones(), &name)), name, what: "Phone".into(), size: String::new(), icon: kinds::PHONE, gone: None }
         }).collect()
     });
     (pins.collect(), phones.unwrap_or_default())
@@ -897,7 +925,7 @@ pub fn make(shelf: &Arc<Shelf>, index: &Index, view: &View, place: &mut Place, t
     }
     // Where to look, if not everywhere.
     let within = match &*place {
-        Place::Biggest(at) | Place::Twice(at) | Place::Hollow(at) => index.lookup(at).filter(|_| !at.is_empty()),
+        Place::Biggest(at) | Place::Twice(at) | Place::Hollow(at) | Place::Gone(at) => index.lookup(at).filter(|_| !at.is_empty()),
         _ => id.filter(|_| filter.here && typed.is_some()),
     };
     let only = |id: Id, e: &Entry| e.time >= since && e.size >= filter.size && within.is_none_or(|folder| index.is_within(id, folder)) && filter.fits_kind(std::str::from_utf8(index.name(id)).unwrap_or(""), e.is(FOLDER));
@@ -918,7 +946,7 @@ pub fn make(shelf: &Arc<Shelf>, index: &Index, view: &View, place: &mut Place, t
                 way
             });
         }
-        (Place::Biggest(at) | Place::Twice(at) | Place::Hollow(at), _) => {
+        (Place::Biggest(at) | Place::Twice(at) | Place::Hollow(at) | Place::Gone(at), _) => {
             page.way = within.map_or_else(Vec::new, |id| maker.way(id));
             page.way.push(within.map_or(home, |id| (maker.title(id), Place::At(at.clone()))));
         }
@@ -939,6 +967,11 @@ pub fn make(shelf: &Arc<Shelf>, index: &Index, view: &View, place: &mut Place, t
         page.way.push((std::mem::replace(&mut page.title, wide(&looked)), place.clone()));
         if let Some((at, ends)) = address(typed) {
             address_page(&maker, &mut page, view, at, ends, counting || shelf.is_checking());
+            page.drives = maker.drives;
+            return page;
+        }
+        if let Place::Gone(at) = &*place {
+            gone_page(&mut page, view, at, Some(typed));
             page.drives = maker.drives;
             return page;
         }
@@ -973,7 +1006,14 @@ pub fn make(shelf: &Arc<Shelf>, index: &Index, view: &View, place: &mut Place, t
         } else if checking {
             page.about += ". Still checking";
         }
-        if hits.best.is_empty() {
+        // What went away under that name is told too, if it is not found anyway. One letter fits too much.
+        let seen = view.diary.seen().filter(|_| !filter.is_picky() && typed.len() > 1);
+        let at = within.map_or(Vec::new(), |id| path(index, id));
+        let (gone, all_gone) = seen.as_ref().map_or((Vec::new(), 0), |seen| seen.find(typed, &at, FEW_GONE, |g| !g.is_easy()));
+        if hits.best.is_empty() && !gone.is_empty() {
+            page.about = "Nothing by that name is there now, but this was".into();
+        }
+        if hits.best.is_empty() && gone.is_empty() {
             page.body = Body::Empty(match () {
                 _ if counting => "Nothing by that name so far. Still reading your drives.",
                 _ if checking => "Nothing by that name so far. Still checking what changed since last time.",
@@ -984,32 +1024,35 @@ pub fn make(shelf: &Arc<Shelf>, index: &Index, view: &View, place: &mut Place, t
         } else {
             page.body = Body::List;
             let ids = maker.sorted(hits.best, by);
-            if by == Sort::Best {
+            if ids.is_empty() {
+                // Only what is gone.
+            } else if by == Sort::Best {
                 page.groups.push(Group { name: if hits.close { "Close to it" } else { "Best first" }.into(), from: 0 });
             } else {
                 maker.groups(&ids, by, 0, &mut page.groups);
             }
             page.rows = ids.into_iter().map(|id| maker.row(id)).collect();
+            if !gone.is_empty() {
+                let name = if all_gone > gone.len() { format!("Not there any more, the last {}", gone.len()) } else { "Not there any more".into() };
+                page.groups.push(Group { name, from: page.rows.len() });
+                gone.into_iter().for_each(|g| page.put(Extra::gone(g)));
+            }
         }
     } else if *place == Place::Home {
         page.body = Body::Home;
         let (far, phones) = extras(view);
-        let put = |page: &mut Page, extra: Extra| {
-            page.rows.push(Row { id: TOP, drive: None, known: None, extra: Some(page.extras.len()) });
-            page.extras.push(extra);
-        };
         let begin = |page: &mut Page, name: &str| page.groups.push(Group { name: name.into(), from: page.rows.len() });
         begin(&mut page, "Your folders");
         page.rows.extend(maker.known.iter().map(|k| maker.row(k.1)));
         page.rows.extend(maker.pins(view).map(|id| maker.row(id)));
-        far.into_iter().for_each(|extra| put(&mut page, extra));
+        far.into_iter().for_each(|extra| page.put(extra));
         let leaves = |row: &Row| row.drive.is_some_and(|d| maker.drives[d].can_leave || maker.drives[d].kind == DriveKind::Removable);
         let (plugged, stay): (Vec<Row>, Vec<Row>) = index.inside(TOP).map(|id| maker.row(id)).partition(leaves);
         begin(&mut page, "Drives");
         page.rows.extend(stay);
         begin(&mut page, "Things you plugged in");
         page.rows.extend(plugged);
-        phones.into_iter().for_each(|extra| put(&mut page, extra));
+        phones.into_iter().for_each(|extra| page.put(extra));
         let all = page.rows.len();
         let ends: Vec<usize> = page.groups.iter().skip(1).map(|g| g.from).chain([all]).collect();
         let mut ends = ends.into_iter();
@@ -1083,6 +1126,8 @@ pub fn make(shelf: &Arc<Shelf>, index: &Index, view: &View, place: &mut Place, t
             }
             page.rows = ids.into_iter().map(|id| maker.row(id)).collect();
         }
+    } else if let Place::Gone(at) = &*place {
+        gone_page(&mut page, view, at, None);
     } else if let Place::Label(n) = &*place {
         page.spread = true;
         let all: Vec<Id> = view.labels.iter().filter(|l| l.1 == *n).filter_map(|l| index.lookup(&l.0)).collect();
@@ -1129,6 +1174,58 @@ pub fn make(shelf: &Arc<Shelf>, index: &Index, view: &View, place: &mut Place, t
     }
     page.drives = maker.drives;
     page
+}
+
+/// What went away, the last first, in groups by the day.
+fn gone_page(page: &mut Page, view: &View, at: &[u16], typed: Option<&[u16]>) {
+    page.spread = true;
+    let Some(seen) = view.diary.seen() else {
+        page.body = Body::Empty("Looking for what went away.");
+        return;
+    };
+    let today = local(now());
+    let (mut gone, all) = match typed {
+        Some(typed) => seen.find(typed, at, MOST_FOUND, |_| true),
+        None => {
+            let here = || seen.gone.iter().filter(|g| at.is_empty() || speed_change::is_in(&g.path, at));
+            (here().take(MOST_FOUND).collect(), here().count())
+        }
+    };
+    gone.sort_by_key(|g| std::cmp::Reverse(g.seen));
+    page.about = about_gone(&seen, gone.len(), all, typed.is_some());
+    if gone.is_empty() {
+        page.body = Body::Empty(match () {
+            _ if typed.is_some() => "Nothing by that name went away.",
+            _ if at.is_empty() => "Nothing went away.",
+            _ => "Nothing went away from in here.",
+        });
+        return;
+    }
+    page.body = Body::List;
+    for g in gone {
+        let day = say::age(g.seen, today);
+        if page.groups.last().is_none_or(|last| last.name != day) {
+            page.groups.push(Group { name: day, from: page.rows.len() });
+        }
+        page.put(Extra::gone(g));
+    }
+}
+
+fn about_gone(seen: &Seen, shown: usize, all: usize, typed: bool) -> String {
+    let since = match seen.start {
+        0 => "Only what is in the recycle bin, because nothing else is remembered.".into(),
+        start => {
+            let d = local(start);
+            format!("Remembered since {} {} {}, before that only in part.", d.day, say::month(d.month), d.year)
+        }
+    };
+    match (shown, typed) {
+        (0, _) => since,
+        (_, true) if all > shown => format!("{} by that name. These are the last {}.", say::many(all, "thing"), say::count(shown)),
+        (_, true) => format!("{} by that name", say::many(all, "thing")),
+        _ if all > shown => format!("The last {} of {} that moved or went. {since}", say::count(shown), say::many(all, "thing")),
+        _ => format!("{} moved or went. {since}", say::many(all, "thing")),
+    }
 }
 
 /// Files that are there twice, each set in a group of its own.

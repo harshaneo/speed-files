@@ -8,9 +8,10 @@
 
 use crate::index::{FOLDER, Id, Index, Listing, QUIET, READ, TOP};
 use crate::kept::{self, Kept, Mark};
+use crate::lost::{Heard, Lost, missing};
 use crate::scan::{check_all, read_again, read_all, read_up_to, read_way};
 use crate::names;
-use crate::windows::{Drive, Known, Reached, Reader, Watch, changed_since, drives, go_first, known_folder, now, reached};
+use crate::windows::{Drive, DriveKind, Known, Reached, Reader, Watch, changed_since, drives, go_first, known_folder, now, pulse, reached};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
@@ -38,6 +39,10 @@ const HEARD: Duration = Duration::from_secs(10);
 const IN_PEACE: Duration = Duration::from_secs(20);
 const QUIET_HELPERS: usize = 2;
 
+/// How often drives that can be pulled out are asked, and how often all of one is looked at if it has no journal.
+const ASK_STICKS: Duration = Duration::from_secs(5);
+const ALL_OF_A_STICK: Duration = Duration::from_secs(60);
+
 /// How far the journals of all drives were at one moment.
 type Journals = Vec<(char, Reached)>;
 
@@ -48,6 +53,17 @@ pub struct Keeping {
     pub save: fn(&[u8]) -> bool,
     /// Folders the app shows from the first moment on. They are read while the list is still being unpacked.
     pub first: Vec<Vec<u16>>,
+    /// Whether the app wants to hear what went away. See `Shelf::lost`.
+    pub heed: bool,
+    /// Where the lists of drives that can be pulled out are kept, by the serial number of the drive. They are only used
+    /// to hear what went while a drive was away, and only as long as the app wants to hear that.
+    pub sticks: Option<Sticks>,
+}
+
+#[derive(Clone, Copy)]
+pub struct Sticks {
+    pub load: fn(u32) -> Option<Vec<u8>>,
+    pub save: fn(u32, &[u8]) -> bool,
 }
 
 pub struct Shelf {
@@ -76,6 +92,8 @@ pub struct Shelf {
     reached: Mutex<Journals>,
     /// All folders are being looked at in peace. Things must keep their numbers until that is done.
     quietly: AtomicBool,
+    /// The drives that can be pulled out whose list is whole, and since when.
+    whole: Mutex<HashMap<u32, Instant>>,
 }
 
 #[derive(Default)]
@@ -97,8 +115,9 @@ impl Shelf {
         let drives = if places.is_some() { Vec::new() } else { drives() };
         let names = places.clone().unwrap_or_else(|| drives.iter().map(|d| format!("{}:", d.letter)).collect());
         let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let index = Index { heard: keeping.as_ref().is_some_and(|k| k.heed).then(Heard::default), ..Index::new(&names) };
         let shelf = Arc::new(Shelf {
-            index: RwLock::new(Index::new(&names)),
+            index: RwLock::new(index),
             drives: RwLock::new(drives),
             known: RwLock::default(),
             counting: AtomicBool::new(true),
@@ -114,6 +133,7 @@ impl Shelf {
             looking: Mutex::new(()),
             reached: Mutex::default(),
             quietly: AtomicBool::new(false),
+            whole: Mutex::default(),
         });
         let tell: Arc<dyn Fn() + Send + Sync> = Arc::new(tell);
         let keeper = shelf.clone();
@@ -150,6 +170,86 @@ impl Shelf {
     /// Hands the list over to be kept, if what is kept is no longer fresh. For when the app closes.
     pub fn put_away(&self) {
         self.keep_list(OLD_AT_THE_END);
+        self.keep_sticks(&self.drives());
+    }
+
+    /// Keeps the lists of these drives if they can be pulled out, so that it can be told what went while they were away.
+    fn keep_sticks(&self, drives: &[Drive]) {
+        let Some(sticks) = self.keeping.as_ref().and_then(|k| k.sticks) else { return };
+        for d in drives.iter().filter(|d| is_stick(d)) {
+            let index = self.index.read().unwrap();
+            if index.heard.is_some() && self.whole.lock().unwrap().contains_key(&d.serial) {
+                let bytes = kept::pack(&index, &[(format!("{}:", d.letter), d.serial)], &[], now());
+                drop(index);
+                (sticks.save)(d.serial, &bytes);
+            }
+        }
+    }
+
+    /// These drives were just read. Tells what was on them the last time and is not there any more.
+    fn meet_sticks(&self) {
+        let Some(sticks) = self.keeping.as_ref().and_then(|k| k.sticks) else { return };
+        let mut new = Vec::new();
+        for d in self.drives().iter().filter(|d| is_stick(d)) {
+            if self.index.read().unwrap().heard.is_none() || self.whole.lock().unwrap().contains_key(&d.serial) {
+                continue;
+            }
+            self.whole.lock().unwrap().insert(d.serial, Instant::now());
+            new.push(d.clone());
+            let Some(old) = (sticks.load)(d.serial).and_then(|bytes| kept::unpack(&bytes)).filter(|k| k.places.len() == 1 && k.places[0].1 == d.serial) else { continue };
+            let lost = {
+                let index = self.index.read().unwrap();
+                let name = format!("{}:", d.letter);
+                let is = index.inside(TOP).find(|&id| names::text(index.name(id)) == name);
+                match (old.index.inside(TOP).next(), is) {
+                    (Some(was), Some(is)) => missing(&old.index, was, &index, is, old.time),
+                    _ => continue,
+                }
+            };
+            if let Some(heard) = &mut self.index.write().unwrap().heard {
+                heard.lost.extend(lost);
+            }
+        }
+        // From here on it is told as it happens, so the old list has done its work.
+        self.keep_sticks(&new);
+    }
+
+    /// Nothing of ours may stay open on a drive that can be pulled out. So it is not watched, but asked every now and then
+    /// whether anything was written to it.
+    fn mind_the_sticks(self: Arc<Shelf>) {
+        let mut known: HashMap<u32, (Reached, u64)> = HashMap::new();
+        let mut last: HashMap<u32, Instant> = HashMap::new();
+        loop {
+            std::thread::sleep(ASK_STICKS);
+            for d in self.drives().iter().filter(|d| is_stick(d)) {
+                let Some(since) = self.whole.lock().unwrap().get(&d.serial).copied() else { continue };
+                let Some(pulse) = pulse(d.letter) else { continue };
+                let Some(&old) = known.get(&d.serial).filter(|_| last.get(&d.serial).is_none_or(|l| *l >= since)) else {
+                    known.insert(d.serial, pulse);
+                    last.insert(d.serial, Instant::now());
+                    continue;
+                };
+                if old == pulse {
+                    continue;
+                }
+                // With a journal only a few folders are looked at. Without one it is all of them, so not so often.
+                let few = changed_since(d.letter, old.0, MANY);
+                if few.is_none() && last[&d.serial].elapsed() < ALL_OF_A_STICK {
+                    continue;
+                }
+                let mut found: HashSet<Vec<u16>> = HashSet::new();
+                match few {
+                    Some(few) => found.extend(few),
+                    None => self.every_folder_of(&[d.letter as u16, 58], &mut found),
+                }
+                known.insert(d.serial, pulse);
+                last.insert(d.serial, Instant::now());
+                if !found.is_empty() {
+                    self.changed.lock().unwrap().folders.extend(found);
+                    self.wake.notify_all();
+                }
+            }
+        }
     }
 
     fn keep_list(&self, old: Duration) {
@@ -194,6 +294,32 @@ impl Shelf {
     /// Numbers of things are only good as long as this stays the same. Ask while holding the index.
     pub fn age(&self) -> u64 {
         self.age.load(SeqCst)
+    }
+
+    /// Whether what goes away is noted from now on. What was noted so far is thrown away.
+    pub fn heed(&self, on: bool) {
+        self.index.write().unwrap().heard = on.then(Heard::default);
+        if on && !self.is_counting() {
+            let here = self.drives().iter().filter(|d| is_stick(d)).map(|d| (d.serial, Instant::now())).collect();
+            *self.whole.lock().unwrap() = here;
+        }
+    }
+
+    /// What went away since this was asked the last time. Nothing from places on other PCs.
+    pub fn lost(&self) -> Vec<Lost> {
+        if self.index.read().unwrap().heard.as_ref().is_none_or(|h| h.lost.is_empty()) {
+            return Vec::new();
+        }
+        let mut lost = self.index.write().unwrap().heard.as_mut().map(|h| std::mem::take(&mut h.lost)).unwrap_or_default();
+        if self.places.is_none() {
+            let drives = self.drives.read().unwrap();
+            lost.retain_mut(|l| {
+                let Some(d) = drives.iter().find(|d| l.path.first() == Some(&(d.letter as u16))) else { return false };
+                l.drive = if d.can_leave { d.serial } else { 0 };
+                !d.can_leave || is_stick(d)
+            });
+        }
+        lost
     }
 
     /// Reads a folder at once, on its own thread, while the rest is still being counted.
@@ -280,6 +406,11 @@ impl Shelf {
         }
         let (sure, unsure) = if check { self.catch_up(all, &old, &tell) } else { (Vec::new(), all) };
         self.count(unsure, &tell, check);
+        self.meet_sticks();
+        if self.places.is_none() && self.keeping.as_ref().is_some_and(|k| k.sticks.is_some()) {
+            let shelf = self.clone();
+            std::thread::spawn(move || shelf.mind_the_sticks());
+        }
         *self.reached.lock().unwrap() = start;
         self.keep_list(OLD_AT_START);
         if !sure.is_empty() {
@@ -342,7 +473,8 @@ impl Shelf {
                 let old = {
                     let mut index = self.index.write().unwrap();
                     self.age.fetch_add(1, SeqCst);
-                    std::mem::replace(&mut *index, fresh)
+                    let heard = index.heard.take();
+                    std::mem::replace(&mut *index, Index { heard, ..fresh })
                 };
                 drop(old);
                 any = true;
@@ -384,6 +516,8 @@ impl Shelf {
         *self.checking.lock().unwrap() = Some(Instant::now());
         self.counting.store(index.inside(TOP).any(|id| !index.get(id).is(READ)), SeqCst);
         *self.kept_at.lock().unwrap() = kept.time;
+        // What is found missing now went at some time since then.
+        index.heard = ours.heard.is_some().then(|| Heard { since: kept.time, ..Heard::default() });
         *ours = index;
         self.age.fetch_add(1, SeqCst);
         true
@@ -521,7 +655,13 @@ impl Shelf {
             done.store(true, SeqCst);
             teller.thread().unpark();
         });
-        self.index.write().unwrap().add_up();
+        {
+            let mut index = self.index.write().unwrap();
+            index.add_up();
+            if let Some(heard) = &mut index.heard {
+                heard.since = 0; // from now on it is seen as it happens
+            }
+        }
         self.counting.store(false, SeqCst);
         *self.checking.lock().unwrap() = None;
         tell();
@@ -531,10 +671,15 @@ impl Shelf {
         let now = drives();
         let which = |drives: &[Drive]| -> Vec<Mark> { drives.iter().map(|d| (format!("{}:", d.letter), d.serial)).collect() };
         let (before, after) = (which(&self.drives()), which(&now));
-        *self.drives.write().unwrap() = now;
         if before == after {
+            *self.drives.write().unwrap() = now;
             return;
         }
+        // Whatever is pulled out is still in the list, as it was in the end.
+        let gone: Vec<Drive> = self.drives().into_iter().filter(|d| !now.iter().any(|n| (n.letter, n.serial) == (d.letter, d.serial))).collect();
+        self.keep_sticks(&gone);
+        self.whole.lock().unwrap().retain(|serial, _| !gone.iter().any(|d| d.serial == *serial));
+        *self.drives.write().unwrap() = now;
         let new = {
             let mut index = self.index.write().unwrap();
             // Another drive under the same letter is a new one.
@@ -544,6 +689,7 @@ impl Shelf {
         };
         self.watch_drives(&new);
         self.count(new, tell, false);
+        self.meet_sticks();
     }
 
     fn watch_drives(self: &Arc<Shelf>, places: &[Id]) {
@@ -587,6 +733,11 @@ impl Shelf {
             line.extend(index.inside(id).filter(|&id| index.get(id).flags & (FOLDER | crate::index::LINK) == FOLDER));
         }
     }
+}
+
+/// A stick, a card or another drive with a plug. Not a disc, and not a folder on another PC.
+fn is_stick(d: &Drive) -> bool {
+    d.can_leave && d.serial != 0 && matches!(d.kind, DriveKind::Removable | DriveKind::Fixed)
 }
 
 /// The letter of the drive a place is on.

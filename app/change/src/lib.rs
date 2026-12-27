@@ -11,11 +11,15 @@
 //! 5. Links are taken as links. Nobody ever goes through one to what is on the other side.
 //! 6. Whatever was done can be undone, and done again, by the same rules.
 //! 7. If something does not work, what was there stays there, and the answer says why.
+//! 8. Only turning a photo writes into a file that is there: which side is up, and never the photo itself.
 
 mod deflate;
 mod folders;
 mod history;
 mod names;
+pub mod net;
+mod photos;
+mod png;
 mod windows;
 mod zips;
 
@@ -23,11 +27,13 @@ pub use folders::Folders;
 pub use history::History;
 pub use windows::take_out_drive;
 pub use names::{MARK, NameTrouble, ending_at, numbered, trouble_with_name};
+pub use png::Dots;
 
 use speed_base::windows::{Known, known_folder, leads_to};
 use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::fs;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::windows::ffi::OsStringExt;
 use std::os::windows::fs::{FileTimesExt, FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::PathBuf;
@@ -57,7 +63,7 @@ pub enum Job {
     /// A shortcut to each of them.
     Shortcut { what: Vec<Path>, into: Path },
     /// An empty one.
-    NewFile { into: Path, name: Vec<u16> },
+    NewFile { into: Path, name: Vec<u16>, with: With },
     /// Things that got a number take the name they wanted. What has that name goes to the recycle bin.
     Replace { what: Vec<Taken> },
     /// Into a new zip.
@@ -70,6 +76,12 @@ pub enum Job {
     Send { what: Vec<Path>, into: Path },
     /// So that nobody changes files by mistake, or the end of that.
     ReadOnly { what: Vec<Path>, on: bool },
+    /// Out of the recycle bin or the safety net: where each was, and where it lies now. Folders on the way that are gone are made again.
+    PutBack { what: Vec<(Path, Path)> },
+    /// Marks things so that they do not show, or ends that.
+    Hide { what: Vec<Path>, on: bool },
+    /// Turns photos by a quarter, to the right or to the left.
+    Turn { what: Vec<Path>, right: bool },
     /// Makes one folder like another: these are copied over, and take the place of what had their name.
     /// Then these go away, if all went well. In the folders of `for_good` there is no recycle bin, and the person said
     /// that what is there may be gone for good.
@@ -77,6 +89,16 @@ pub enum Job {
     Undo { steps: Vec<Step> },
     /// The same for the steps that an `Undo` left, so everything is done again.
     Redo { steps: Vec<Step> },
+}
+
+/// What is in a new file from the start.
+#[derive(Clone, Debug, PartialEq)]
+pub enum With {
+    Nothing,
+    Words(Vec<u8>),
+    /// These bytes are a picture already.
+    Picture(Vec<u8>),
+    Dots(Dots),
 }
 
 /// What was there when somebody decided what to do with it. If it is something else by now, it is left alone.
@@ -116,6 +138,9 @@ pub enum Step {
     Removed { at: Path },
     /// A file became read only, or stopped being it.
     ReadOnly { at: Path, on: bool },
+    /// The same for not showing.
+    Hidden { at: Path, on: bool },
+    Turned { at: Path, right: bool },
 }
 
 /// Why something was not done.
@@ -155,6 +180,8 @@ pub enum Why {
     Locked,
     /// Packed in a way we do not know.
     OtherZip,
+    /// Only a JPEG has a place to say which side is up.
+    CannotTurn,
     /// Windows' own number for it.
     Other(u32),
 }
@@ -422,8 +449,24 @@ pub fn run(job: &Job, rules: &Rules, progress: &Progress) -> Done {
                 }
             }
         }
-        Job::NewFile { into, name } => {
-            let make = |to: &Path| fs::File::options().write(true).create_new(true).open(file(to)).map(drop).map_err(|e| number(&e));
+        Job::NewFile { into, name, with } => {
+            let made;
+            let bytes: &[u8] = match with {
+                With::Nothing => &[],
+                With::Words(bytes) | With::Picture(bytes) => bytes,
+                With::Dots(dots) => {
+                    made = png::png(dots).unwrap_or_default();
+                    &made
+                }
+            };
+            let make = |to: &Path| {
+                let mut new = fs::File::options().write(true).create_new(true).open(file(to)).map_err(|e| number(&e))?;
+                new.write_all(bytes).and_then(|()| if bytes.is_empty() { Ok(()) } else { new.sync_all() }).map_err(|e| {
+                    // It is ours, and not whole.
+                    let _ = fs::remove_file(file(to));
+                    number(&e)
+                })
+            };
             let made = if names::trouble_with_name(name).is_some() { Err(Why::BadName) } else { with_free_name(into, name, false, make) };
             match made {
                 Ok((to, numbered)) => {
@@ -446,6 +489,45 @@ pub fn run(job: &Job, rules: &Rules, progress: &Progress) -> Done {
                     Ok(false) => {}
                     Err(why) => done.troubles.push(Trouble { path: path.clone(), why }),
                 }
+            }
+        }
+        Job::PutBack { what } => {
+            for (home, bin) in what {
+                if progress.stop.load(Relaxed) {
+                    done.stopped = true;
+                    break;
+                }
+                match out_of_the_bin(home, bin, rules, progress, &mut done) {
+                    Ok(to) => {
+                        done.numbered += (to != *home) as usize;
+                        done.steps.push(Step::Copied { to }); // undoing a copy puts it in the bin
+                    }
+                    Err(Why::Stopped) => done.stopped = true,
+                    Err(why) => done.troubles.push(Trouble { path: home.clone(), why }),
+                }
+            }
+        }
+        Job::Hide { what, on } => {
+            for path in what {
+                match rules.allow(path).and_then(|()| hide(path, *on)) {
+                    Ok(true) => done.steps.push(Step::Hidden { at: path.clone(), on: *on }),
+                    Ok(false) => {}
+                    Err(why) => done.troubles.push(Trouble { path: path.clone(), why }),
+                }
+            }
+        }
+        Job::Turn { what, right } => {
+            progress.all.store(what.len() as u64, Relaxed);
+            for path in what {
+                if progress.stop.load(Relaxed) {
+                    done.stopped = true;
+                    break;
+                }
+                match rules.allow(path).and_then(|()| turn(path, *right)) {
+                    Ok(()) => done.steps.push(Step::Turned { at: path.clone(), right: *right }),
+                    Err(why) => done.troubles.push(Trouble { path: path.clone(), why }),
+                }
+                progress.files.fetch_add(1, Relaxed);
             }
         }
         Job::Pack { what, into, name } => match zips::pack(what, into, name, progress, &mut done) {
@@ -483,6 +565,72 @@ fn read_only(path: &[u16], on: bool) -> Result<bool, Why> {
     may.set_readonly(on);
     fs::set_permissions(file(path), may).map_err(|e| why(number(&e)))?;
     Ok(true)
+}
+
+/// Says whether anything changed.
+fn hide(path: &[u16], on: bool) -> Result<bool, Why> {
+    const HIDDEN: u32 = 2;
+    let now = fs::symlink_metadata(file(path)).map_err(|e| why(number(&e)))?.file_attributes();
+    if (now & HIDDEN != 0) == on {
+        return Ok(false);
+    }
+    win::set_attributes(&long(path), if on { now | HIDDEN } else { now & !HIDDEN }).map_err(why)?;
+    Ok(true)
+}
+
+/// Turns one photo by a quarter. Its dots stay just as they are.
+fn turn(path: &Path, right: bool) -> Result<(), Why> {
+    /// No photo is as big as this.
+    const MOST: u64 = 1 << 30;
+    let at = file(path);
+    let wrong = |e: std::io::Error| why(number(&e));
+    let about = fs::symlink_metadata(&at).map_err(wrong)?;
+    if !about.is_file() || about.file_size() > MOST {
+        return Err(Why::CannotTurn);
+    }
+    let before = fs::read(&at).map_err(wrong)?;
+    let turned = photos::turned(&before, right).ok_or(Why::CannotTurn)?;
+    // For many photos this is the only date they have, so it stays. Only by two seconds is it another one, which is what
+    // every app looks at to see that something changed.
+    let date = about.modified().map_err(wrong)? + Duration::from_secs(2);
+    match turned {
+        photos::Turned::Note { at: place, was, now } => {
+            let mut photo = fs::File::options().read(true).write(true).open(&at).map_err(wrong)?;
+            let mut there = [0; 2];
+            photo.seek(SeekFrom::Start(place as u64)).and_then(|_| photo.read_exact(&mut there)).map_err(wrong)?;
+            if there != was {
+                return Err(Why::Changed);
+            }
+            photo.seek(SeekFrom::Start(place as u64)).and_then(|_| photo.write_all(&now)).and_then(|()| photo.sync_all()).map_err(wrong)?;
+            let _ = photo.set_modified(date);
+        }
+        photos::Turned::Whole(new) => {
+            // Whole and safe next to the old one first. Then the two change places in one step.
+            let half = half_name(&parent(path).ok_or(Why::Drive)?.to_vec(), name_of(path));
+            let written = fs::File::options().write(true).create_new(true).open(file(&half)).and_then(|mut f| {
+                f.write_all(&new)?;
+                f.sync_all()?;
+                f.set_modified(date)
+            });
+            let result = written.map_err(wrong).and_then(|()| {
+                let now = fs::symlink_metadata(&at).map_err(wrong)?;
+                if (now.file_size(), now.last_write_time()) != (about.file_size(), about.last_write_time()) || fs::read(file(&half)).map_err(wrong)? != new {
+                    return Err(Why::Changed);
+                }
+                patiently(|| win::take_over(&long(path), &long(&half))).map_err(why)
+            });
+            if let Err(why) = result {
+                // If Windows had taken the old one away already, the new one is all there is.
+                if fs::symlink_metadata(&at).is_ok() {
+                    let _ = fs::remove_file(file(&half));
+                } else {
+                    let _ = win::rename(&long(&half), &long(path));
+                }
+                return Err(why);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// "Trip" for three photos makes Trip 1.jpg, Trip 2.jpg and Trip 3.jpg.
@@ -1349,6 +1497,12 @@ fn undo(steps: &[Step], rules: &Rules, progress: &Progress, done: &mut Done) {
         {
             bin_copies(std::mem::take(&mut copies), progress, done);
         }
+        // A folder that was made for them can only go when they are out of it.
+        if let Step::Made { at } = step
+            && copies.iter().any(|c| is_in(c, at))
+        {
+            bin_copies(std::mem::take(&mut copies), progress, done);
+        }
         // Each gives the step it was, where the thing should be now, and where it is.
         let (path, result) = match step {
             Step::Moved { from, to } => (to, put_back(to, from, rules, progress).map(|at| (Step::Moved { from: to.clone(), to: at.clone() }, from, at))),
@@ -1368,6 +1522,8 @@ fn undo(steps: &[Step], rules: &Rules, progress: &Progress, done: &mut Done) {
                 continue;
             }
             Step::ReadOnly { at, on } => (at, rules.allow(at).and_then(|()| read_only(at, !on)).map(|_| (Step::ReadOnly { at: at.clone(), on: !on }, at, at.clone()))),
+            Step::Hidden { at, on } => (at, rules.allow(at).and_then(|()| hide(at, !on)).map(|_| (Step::Hidden { at: at.clone(), on: !on }, at, at.clone()))),
+            Step::Turned { at, right } => (at, rules.allow(at).and_then(|()| turn(at, !right)).map(|()| (Step::Turned { at: at.clone(), right: !right }, at, at.clone()))),
             Step::Made { at } => (at, fs::remove_dir(file(at)).map(|()| (Step::Removed { at: at.clone() }, at, at.clone())).map_err(|e| why(number(&e)))),
             Step::Removed { at } => (at, parent(at).ok_or(Why::Drive).and_then(|into| new_folder(into, name_of(at))).map(|(new, _)| (Step::Made { at: new.clone() }, at, new))),
         };
@@ -1412,6 +1568,44 @@ fn bin_copies(copies: Vec<Path>, progress: &Progress, done: &mut Done) {
     done.count += binned.steps.len();
     done.steps.append(&mut binned.steps);
     done.troubles.append(&mut binned.troubles);
+}
+
+/// Puts something back where it was. If that cannot be done, no folder is left behind that was made for it.
+fn out_of_the_bin(home: &Path, bin: &Path, rules: &Rules, progress: &Progress, done: &mut Done) -> Result<Path, Why> {
+    // What is in the safety net has no note, and must not be somewhere else as well.
+    let note = if net::is_held(bin) { None } else { Some(note_of(bin).ok_or(Why::NotHere)?) };
+    if note.is_none() && net::names(bin) != Some(1) {
+        return Err(Why::NotHere);
+    }
+    fs::symlink_metadata(file(bin)).map_err(|e| why(number(&e)))?;
+    let mut missing: Vec<&[u16]> = Vec::new();
+    let mut up = parent(home).ok_or(Why::Drive)?;
+    while !fs::metadata(file(up)).is_ok_and(|m| m.is_dir()) {
+        missing.push(up);
+        up = parent(up).ok_or(Why::NoPlace)?;
+    }
+    let before = done.steps.len();
+    let made = missing.iter().rev().try_for_each(|at| {
+        fs::create_dir(file(at)).map_err(|e| why(number(&e)))?;
+        done.steps.push(Step::Made { at: at.to_vec() });
+        Ok(())
+    });
+    let to = made.and_then(|()| put_back(bin, home, rules, progress));
+    match &to {
+        Ok(_) => {
+            if let Some(note) = note {
+                let _ = fs::remove_file(file(&note)); // only says where the thing came from
+            }
+        }
+        Err(_) => {
+            for step in done.steps.drain(before..).rev() {
+                if let Step::Made { at } = step {
+                    let _ = fs::remove_dir(file(&at)); // only an empty one goes
+                }
+            }
+        }
+    }
+    to
 }
 
 /// What is gone cannot be put back however often one asks, and it must not stand in the way of what was done before it.

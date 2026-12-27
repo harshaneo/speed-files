@@ -3,7 +3,7 @@
 //!
 //! Every call declared here only asks for information. Folders are opened with the right to list them, drives with
 //! the right to pass through, and nothing with any other right, so Windows itself refuses any change made through
-//! this file.
+//! this file. Only when the person asks to look further back, and says yes to Windows, is a drive opened to be read.
 #![allow(unsafe_code)]
 
 use std::ffi::c_void;
@@ -13,6 +13,9 @@ type Handle = *mut c_void;
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
+    fn FindFirstFileNameW(path: *const u16, flags: u32, len: *mut u32, name: *mut u16) -> Handle;
+    fn FindNextFileNameW(find: Handle, len: *mut u32, name: *mut u16) -> i32;
+    fn FindClose(find: Handle) -> i32;
     fn CreateFileW(name: *const u16, access: u32, share: u32, security: *const c_void, how: u32, flags: u32, template: Handle) -> Handle;
     fn CloseHandle(handle: Handle) -> i32;
     fn GetFileInformationByHandle(handle: Handle, about: *mut AboutFile) -> i32;
@@ -229,7 +232,11 @@ pub fn drives() -> Vec<Drive> {
     // While testing, only the made-up drives may be seen.
     let only = if cfg!(debug_assertions) { std::env::var("SPEED_TEST_DRIVES").ok() } else { None };
     let may = |letter: char| only.as_ref().is_none_or(|only| only.contains(letter));
-    let found = ('A'..='Z').enumerate().filter(|&(i, letter)| there >> i & 1 == 1 && may(letter)).filter_map(|(_, letter)| drive(letter)).collect();
+    let mut found: Vec<Drive> = ('A'..='Z').enumerate().filter(|&(i, letter)| there >> i & 1 == 1 && may(letter)).filter_map(|(_, letter)| drive(letter)).collect();
+    // A made-up drive does not say that it stays. With a "!" the test says it.
+    if only.is_some_and(|only| only.contains('!')) {
+        found.iter_mut().for_each(|d| d.can_leave = false);
+    }
     // SAFETY: gives back the mode we were given.
     unsafe { SetThreadErrorMode(old, null_mut()) };
     found
@@ -253,6 +260,24 @@ fn drive(letter: char) -> Option<Drive> {
     };
     let text = |s: &[u16]| String::from_utf16_lossy(s.split(|&c| c == 0).next().unwrap_or(&[]));
     ok.then(|| Drive { letter, label: text(&label), kind, system: text(&system), total, free, serial, can_leave: kind != DriveKind::Fixed || is_hotplug(letter) })
+}
+
+/// How much is free on a drive, and how much it holds.
+pub fn room_on(letter: char) -> Option<(u64, u64)> {
+    let root = [letter as u16, 58, 92, 0];
+    let (mut free, mut total) = (0, 0);
+    // SAFETY: `root` ends in 0, and both numbers are ours.
+    let ok = unsafe { GetDiskFreeSpaceExW(root.as_ptr(), &mut free, &mut total, null_mut()) };
+    (ok != 0).then_some((free, total))
+}
+
+/// Changes whenever something was written to a drive, or almost always. Asking does not wake it up.
+pub fn pulse(letter: char) -> Option<(Reached, u64)> {
+    let root = [letter as u16, 58, 92, 0];
+    let mut free = 0;
+    // SAFETY: `root` ends in 0, and `free` is ours.
+    let ok = unsafe { GetDiskFreeSpaceExW(root.as_ptr(), null_mut(), null_mut(), &mut free) };
+    (ok != 0).then(|| (reached(letter).unwrap_or_default(), free))
 }
 
 /// Asks the drive whether it can be pulled out while the PC is on. If it will not say, we take it that it can.
@@ -497,8 +522,64 @@ pub fn changed_since(letter: char, since: Reached, most: usize) -> Option<Vec<Ve
     if since.journal == 0 || now.journal != since.journal || since.next < first || since.next > now.next {
         return None;
     }
-    let (mut folders, mut at) = (std::collections::HashSet::new(), since.next);
-    let mut space = vec![0u64; 32768];
+    let mut folders = std::collections::HashSet::new();
+    let whole = read_journal(&drive, READ, now, since.next, |data| {
+        let next = take_journal_apart(data, |line| {
+            folders.insert(line.parent);
+            // A folder that came from somewhere else, or that was opened up to us, has to be looked into as well.
+            if line.attributes & FOLDER != 0 {
+                folders.insert(line.number);
+            }
+        })?;
+        (folders.len() <= most).then_some(next)
+    });
+    whole?;
+    folders.into_iter().filter_map(|number| path_of(&drive, number).transpose()).collect::<Result<_, _>>().ok()
+}
+
+/// Something that happened to one file or folder, as Windows wrote it into the journal of its drive.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Line {
+    /// The number the drive gave it. It keeps it when it moves or gets another name, and no other thing ever has it.
+    pub number: u64,
+    /// The same for the folder it is in, or was in until then.
+    pub parent: u64,
+    pub time: u64,
+    pub why: u32,
+    pub attributes: u32,
+    /// Empty, unless it was read with the rights of an administrator.
+    pub name: Vec<u16>,
+}
+
+/// Reasons in the journal.
+pub const DELETED: u32 = 0x200;
+pub const LEFT: u32 = 0x1000; // it had this name and this folder until now
+pub const ARRIVED: u32 = 0x2000;
+
+/// Everything in the journal of a drive from there on, or all there is if that is not in it any more. Says how far the
+/// journal is. With `whole` the names are told as well, and Windows only allows that to an administrator.
+pub fn journal(letter: char, from: Reached, whole: bool, mut each: impl FnMut(Line)) -> Option<Reached> {
+    const PLAIN: u32 = 0x0009_03AB; // FSCTL_READ_UNPRIVILEGED_USN_JOURNAL
+    const WHOLE: u32 = 0x0009_00BB; // FSCTL_READ_USN_JOURNAL
+    let drive = if whole { open_whole_drive(letter)? } else { open_drive(letter)? };
+    let (first, now) = journal_of(&drive)?;
+    let from = if from.journal == now.journal && from.next >= first && from.next <= now.next { from.next } else { first };
+    read_journal(&drive, if whole { WHOLE } else { PLAIN }, now, from, |data| take_journal_apart(data, &mut each))?;
+    Some(now)
+}
+
+/// Opened to be read, which only an administrator may. It is used for the journal, and for nothing else.
+fn open_whole_drive(letter: char) -> Option<Open> {
+    const TO_READ: u32 = 0x8000_0000; // GENERIC_READ
+    let path = [92, 92, 46, 92, letter as u16, 58, 0]; // \\.\C:
+    // SAFETY: `path` ends in 0.
+    let handle = unsafe { CreateFileW(path.as_ptr(), TO_READ, SHARE_ALL, null(), OPEN_EXISTING, 0, null_mut()) };
+    (handle != INVALID).then(|| Open(handle))
+}
+
+/// Reads up to where the journal was when it was asked. `each` gets piece after piece and says where the next one starts.
+fn read_journal(drive: &Open, how: u32, now: Reached, from: u64, mut each: impl FnMut(&[u8]) -> Option<u64>) -> Option<()> {
+    let (mut at, mut space) = (from, vec![0u64; 32768]);
     while at < now.next {
         let mut ask = [0u8; 48];
         ask[..8].copy_from_slice(&at.to_le_bytes());
@@ -508,26 +589,23 @@ pub fn changed_since(letter: char, since: Reached, most: usize) -> Option<Vec<Ve
         ask[42..44].copy_from_slice(&2u16.to_le_bytes());
         let mut wrote = 0;
         // SAFETY: both are ours and passed with their true lengths.
-        let ok = unsafe { DeviceIoControl(drive.0, READ, ask.as_ptr().cast(), 48, space.as_mut_ptr().cast(), size_of_val(&*space) as u32, &mut wrote, null_mut()) };
+        let ok = unsafe { DeviceIoControl(drive.0, how, ask.as_ptr().cast(), 48, space.as_mut_ptr().cast(), size_of_val(&*space) as u32, &mut wrote, null_mut()) };
         if ok == 0 {
             return None;
         }
         // SAFETY: any u64 is eight valid bytes, and the slice covers memory of ours.
         let data = unsafe { std::slice::from_raw_parts(space.as_ptr().cast::<u8>(), size_of_val(&*space).min(wrote as usize)) };
-        let next = take_journal_apart(data, &mut folders)?;
-        if folders.len() > most {
-            return None;
-        }
+        let next = each(data)?;
         if next <= at {
             break;
         }
         at = next;
     }
-    folders.into_iter().filter_map(|number| path_of(&drive, number).transpose()).collect::<Result<_, _>>().ok()
+    Some(())
 }
 
-/// Gives where to read on, and adds the numbers of the folders in which something changed.
-fn take_journal_apart(data: &[u8], folders: &mut std::collections::HashSet<u64>) -> Option<u64> {
+/// Gives where to read on, and tells every line that is in this piece.
+fn take_journal_apart(data: &[u8], mut each: impl FnMut(Line)) -> Option<u64> {
     let n4 = |at: usize| Some(u32::from_le_bytes(data.get(at..at + 4)?.try_into().ok()?));
     let n8 = |at: usize| Some(u64::from_le_bytes(data.get(at..at + 8)?.try_into().ok()?));
     let next = n8(0)?;
@@ -537,14 +615,116 @@ fn take_journal_apart(data: &[u8], folders: &mut std::collections::HashSet<u64>)
         if len < 60 || n4(at + 4)? & 0xFFFF != 2 {
             return None;
         }
-        folders.insert(n8(at + 16)?);
-        // A folder that came from somewhere else, or that was opened up to us, has to be looked into as well.
-        if n4(at + 52)? & FOLDER != 0 {
-            folders.insert(n8(at + 8)?);
-        }
+        let (long, start) = (n4(at + 56)? as usize & 0xFFFF, n4(at + 56)? as usize >> 16);
+        let name = data.get(at + start..at + start + long).filter(|_| start + long <= len)?;
+        let name = name.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
+        each(Line { number: n8(at + 8)?, parent: n8(at + 16)?, time: n8(at + 32)?, why: n4(at + 40)?, attributes: n4(at + 52)?, name });
         at += len;
     }
     Some(next)
+}
+
+/// What a drive says about a file or folder by its number.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Numbered {
+    /// Here it is now, with its size and date.
+    At { path: Vec<u16>, folder: bool, size: u64, time: u64 },
+    /// Nothing has this number any more.
+    Gone,
+    /// It is not for us to see, or the drive does not answer.
+    Silent,
+}
+
+/// Looks up very many numbers on one drive.
+pub struct Numbers {
+    drive: Open,
+    /// It cannot give anything by its number.
+    cannot: bool,
+}
+
+impl Numbers {
+    pub fn new(letter: char) -> Option<Numbers> {
+        let open = open_drive(letter)?;
+        let cannot = drive(letter).is_none_or(|d| d.system != "NTFS");
+        Some(Numbers { drive: open, cannot })
+    }
+
+    pub fn ask(&self, number: u64) -> Numbered {
+        if self.cannot || number == 0 {
+            return Numbered::Silent;
+        }
+        let which = [24u64, number, 0];
+        // SAFETY: `which` has the size Windows expects. No rights are asked for: we only want to know where it is.
+        let handle = unsafe { OpenFileById(self.drive.0, which.as_ptr().cast(), 0, SHARE_ALL, null(), FOLDERS_TOO) };
+        if handle == INVALID {
+            return if matches!(last_error(), 2 | 3 | 87) { Numbered::Gone } else { Numbered::Silent };
+        }
+        let (file, mut about) = (Open(handle), AboutFile::default());
+        // SAFETY: the file is open for as long as we hold it, and the answer has the documented form.
+        let ok = unsafe { GetFileInformationByHandle(file.0, &mut about) };
+        let Some(path) = final_path(&file).filter(|p| ok != 0 && p.get(5) == Some(&58)) else { return Numbered::Silent };
+        let mut path = path[4..].strip_suffix(&[92]).unwrap_or(&path[4..]).to_vec();
+        // The second name in our safety net is not a place where anybody would look for it.
+        if is_in_net(&path) {
+            let Some(other) = names_on_drive(&path).into_iter().find(|name| !is_in_net(name)) else { return Numbered::Gone };
+            path = [&path[..2], &other].concat();
+        }
+        let folder = about.attributes & FOLDER != 0;
+        let size = if folder { 0 } else { (about.size[0] as u64) << 32 | about.size[1] as u64 };
+        Numbered::At { path, folder, size, time: about.times[4] as u64 | (about.times[5] as u64) << 32 }
+    }
+}
+
+/// Whether a place is the safety net, or in it.
+pub fn is_in_net(path: &[u16]) -> bool {
+    path.split(|&c| c == 92).any(|part| part.iter().copied().eq(crate::scan::NET.encode_utf16()))
+}
+
+/// Every name that a file has on its drive, as whole paths without the letter.
+fn names_on_drive(path: &[u16]) -> Vec<Vec<u16>> {
+    let path: Vec<u16> = r"\\?\".encode_utf16().chain(path.iter().copied()).chain([0]).collect();
+    let mut name = vec![0u16; 32768];
+    let mut len = name.len() as u32;
+    let mut all = Vec::new();
+    // SAFETY: `path` ends in 0, and `len` always says how much room `name` has. What was found is closed once.
+    unsafe {
+        let find = FindFirstFileNameW(path.as_ptr(), 0, &mut len, name.as_mut_ptr());
+        let mut more = find != INVALID;
+        while more {
+            all.push(name[..(len as usize).min(name.len())].split(|&c| c == 0).next().unwrap_or_default().to_vec());
+            len = name.len() as u32;
+            more = FindNextFileNameW(find, &mut len, name.as_mut_ptr()) != 0;
+        }
+        if find != INVALID {
+            FindClose(find);
+        }
+    }
+    all
+}
+
+/// The number a drive gave to a file or folder. 0 if it does not say.
+pub fn number_of(path: &[u16]) -> u64 {
+    let path: Vec<u16> = r"\\?\".encode_utf16().chain(path.iter().copied()).chain([0]).collect();
+    // SAFETY: `path` ends in 0. No rights are asked for.
+    let handle = unsafe { CreateFileW(path.as_ptr(), 0, SHARE_ALL, null(), OPEN_EXISTING, FOLDERS_TOO | 0x0020_0000, null_mut()) }; // and the thing itself, not where it points
+    if handle == INVALID {
+        return 0;
+    }
+    let (file, mut about) = (Open(handle), AboutFile::default());
+    // SAFETY: the file is open for as long as we hold it, and the answer has the documented form.
+    let ok = unsafe { GetFileInformationByHandle(file.0, &mut about) };
+    if ok != 0 { (about.number[0] as u64) << 32 | about.number[1] as u64 } else { 0 }
+}
+
+/// How many names a file has on its drive. None if it is not there.
+pub fn names_of(path: &[u16]) -> Option<u32> {
+    let path: Vec<u16> = r"\\?\".encode_utf16().chain(path.iter().copied()).chain([0]).collect();
+    // SAFETY: `path` ends in 0. No rights are asked for.
+    let handle = unsafe { CreateFileW(path.as_ptr(), 0, SHARE_ALL, null(), OPEN_EXISTING, FOLDERS_TOO | 0x0020_0000, null_mut()) };
+    let file = (handle != INVALID).then(|| Open(handle))?;
+    let mut about = AboutFile::default();
+    // SAFETY: the file is open for as long as we hold it, and the answer has the documented form.
+    (unsafe { GetFileInformationByHandle(file.0, &mut about) } != 0).then_some(about.names)
 }
 
 /// The plain path of a folder by its number. Ok(None) if it is not there any more, or not for us to see.
@@ -821,6 +1001,62 @@ pub fn hash(kind: u32, parts: &[&[u8]]) -> Option<Vec<u8>> {
     let (from, mut out) = (parts.concat(), vec![0; long]);
     // SAFETY: both have the lengths that are given, and no key is used.
     (unsafe { (all.hash)(all.ways[way], null(), 0, from.as_ptr(), u32::try_from(from.len()).ok()?, out.as_mut_ptr(), long as u32) } == 0).then_some(out)
+}
+
+type OpenHash = unsafe extern "system" fn(Handle, *mut Handle, *mut u8, u32, *const u8, u32, u32) -> i32;
+type AddToHash = unsafe extern "system" fn(Handle, *const u8, u32, u32) -> i32;
+type EndHash = unsafe extern "system" fn(Handle, *mut u8, u32, u32) -> i32;
+type CloseHash = unsafe extern "system" fn(Handle) -> i32;
+
+/// The same for something that comes piece by piece, because it is too big to have at once.
+pub struct Hasher {
+    own: Handle,
+    long: usize,
+    add: AddToHash,
+    end: EndHash,
+    close: CloseHash,
+    _library: Library,
+}
+
+impl Hasher {
+    pub fn new(kind: u32) -> Option<Hasher> {
+        let all = secrets()?;
+        let (way, long) = match kind {
+            5 => (0, 16),
+            256 => (1, 32),
+            384 => (2, 48),
+            _ => (3, 64),
+        };
+        let library = Library::open("bcrypt.dll");
+        let mut own = null_mut();
+        // SAFETY: these are the shapes that Windows gives for these functions. It makes the room for the work itself, and
+        // the way is never closed.
+        unsafe {
+            let open: OpenHash = std::mem::transmute(library.find(b"BCryptCreateHash\0")?);
+            let add: AddToHash = std::mem::transmute(library.find(b"BCryptHashData\0")?);
+            let end: EndHash = std::mem::transmute(library.find(b"BCryptFinishHash\0")?);
+            let close: CloseHash = std::mem::transmute(library.find(b"BCryptDestroyHash\0")?);
+            (open(all.ways[way], &mut own, null_mut(), 0, null(), 0, 0) == 0).then_some(Hasher { own, long, add, end, close, _library: library })
+        }
+    }
+
+    pub fn add(&mut self, bytes: &[u8]) -> bool {
+        // SAFETY: it is open, and the length is that of the bytes.
+        bytes.chunks(1 << 30).all(|some| unsafe { (self.add)(self.own, some.as_ptr(), some.len() as u32, 0) } == 0)
+    }
+
+    pub fn end(self) -> Option<Vec<u8>> {
+        let mut out = vec![0; self.long];
+        // SAFETY: it is open, and there is just as much room as this kind needs.
+        (unsafe { (self.end)(self.own, out.as_mut_ptr(), out.len() as u32, 0) } == 0).then_some(out)
+    }
+}
+
+impl Drop for Hasher {
+    fn drop(&mut self) {
+        // SAFETY: it was opened by us, and is closed once.
+        unsafe { (self.close)(self.own) };
+    }
 }
 
 /// AES in blocks that lead to each other. What comes in has to be a number of whole blocks.

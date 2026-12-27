@@ -123,6 +123,11 @@ impl<'a> Drive<'a> {
     }
 }
 
+/// All the files in the file, whatever they hold.
+pub(crate) fn parts(data: &[u8]) -> Vec<Vec<u8>> {
+    Drive::open(data).map(|drive| drive.files.iter().map(|f| drive.bytes(f.1, f.2)).collect()).unwrap_or_default()
+}
+
 /// The words of any of them. None if it is locked, or none that we know.
 pub fn read(data: &[u8], out: &mut String) -> Option<()> {
     let drive = Drive::open(data)?;

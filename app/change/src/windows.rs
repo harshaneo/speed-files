@@ -17,8 +17,10 @@ type OnProgress = unsafe extern "system" fn(i64, i64, i64, i64, u32, u32, Object
 unsafe extern "system" {
     fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32;
     fn CopyFileExW(from: *const u16, to: *const u16, progress: Option<OnProgress>, data: *const c_void, cancel: *mut i32, flags: u32) -> i32;
+    fn CreateHardLinkW(new: *const u16, old: *const u16, security: *const c_void) -> i32;
     fn CreateDirectoryExW(like: *const u16, new: *const u16, security: *const c_void) -> i32;
     fn SetFileAttributesW(path: *const u16, attributes: u32) -> i32;
+    fn ReplaceFileW(old: *const u16, new: *const u16, keep: *const u16, flags: u32, one: *const c_void, two: *const c_void) -> i32;
     fn GetLastError() -> u32;
     fn LoadLibraryExW(name: *const u16, reserved: *mut c_void, flags: u32) -> *mut c_void;
     fn GetProcAddress(library: *mut c_void, name: *const u8) -> *const c_void;
@@ -238,11 +240,27 @@ mod tests {
 }
 
 /// Gives a thing another name or folder on the same drive. In one step: it is either fully done or not at all.
+/// Gives a file one more name on the same drive. It is there until the last of its names is taken away.
+pub fn second_name(file: &[u16], name: &[u16]) -> Result<(), u32> {
+    let (file, name) = (ended(file), ended(name));
+    // SAFETY: both texts end in 0, and the last has to be null.
+    answer(unsafe { CreateHardLinkW(name.as_ptr(), file.as_ptr(), null()) })
+}
+
 /// Fails if the new name is taken, or if it would have to go to another drive.
 pub fn rename(from: &[u16], to: &[u16]) -> Result<(), u32> {
     let (from, to) = (ended(from), ended(to));
     // SAFETY: both texts end in 0. No flags: do not replace, do not copy to another drive.
     answer(unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) })
+}
+
+/// The new writing of a file takes the place of the old one, with its name, its rights and the day it was made. This is
+/// only for a file that was written once more by ourselves, with everything in it that was in the old one.
+pub fn take_over(old: &[u16], new: &[u16]) -> Result<(), u32> {
+    const RIGHTS_IF_POSSIBLE: u32 = 2;
+    let (old, new) = (ended(old), ended(new));
+    // SAFETY: both texts end in 0, and nothing else is passed.
+    answer(unsafe { ReplaceFileW(old.as_ptr(), new.as_ptr(), null(), RIGHTS_IF_POSSIBLE, null(), null()) })
 }
 
 /// Copies one file with everything that belongs to it. Fails if the new name is taken.

@@ -26,7 +26,8 @@ fn ways(pane: &Pane, i: usize) -> [Buttons; 3] {
     let page = &pane.page;
     let (mut sorts, mut shapes, mut more) = (Vec::new(), Vec::new(), Vec::new());
     // What starts like a typed address stands by its name.
-    if page.body == Body::List && (page.sifts || !pane.finding()) {
+    let gone = matches!(pane.place, Place::Gone(_));
+    if page.body == Body::List && !gone && (page.sifts || !pane.finding()) {
         let now = pane.sorted_by();
         if pane.finding() {
             sorts.push((Sort::Best.says().into(), Act::Sort(i, Sort::Best), now == Sort::Best));
@@ -41,7 +42,12 @@ fn ways(pane: &Pane, i: usize) -> [Buttons; 3] {
         }
     }
     if !matches!(page.body, Body::Empty(_)) {
-        shapes = Shape::ALL.into_iter().filter(|&s| s != Shape::One || page.body == Body::List).map(|s| (s.name().into(), Act::Shape(i, s), pane.lay.shape == s)).collect();
+        shapes = Shape::ALL.into_iter().filter(|&s| s != Shape::One || (page.body == Body::List && !gone)).map(|s| (s.name().into(), Act::Shape(i, s), pane.lay.shape == s)).collect();
+    }
+    if gone {
+        more.push(("What this page remembers".into(), Act::For(i, Do::Memory), false));
+        more.push(("The safety net".into(), Act::For(i, Do::Net), false));
+        more.push(("Look further back".into(), Act::For(i, Do::Further), false));
     }
     if page.sifts {
         let filter = pane.filter;
@@ -407,7 +413,11 @@ fn item(s: &mut Scene, pane: &Pane, i: usize, n: usize, r: Rect, aside: bool, pi
         s.on_top(Act::Name); // a press in the name means the words and not the row
     }
     let (what, size) = (page::what(page, s.index, row), page::size(page, s.index, row));
-    let when = if row.drive.is_some() || row.extra.is_some() { String::new() } else { say::when(e.time, s.today) };
+    let when = match page.extra(n) {
+        Some(extra) => extra.gone.as_ref().map_or(String::new(), |g| say::when(g.seen, s.today)),
+        None if row.drive.is_some() => String::new(),
+        None => say::when(e.time, s.today),
+    };
     let label = page.labels.get(&row.id).map_or(String::new(), |&n| format!("{} label", kinds::label(n).name.to_lowercase()));
     let facts = [&what[..], &size, &when, &label, if hidden { "hidden" } else { "" }].into_iter().filter(|f| !f.is_empty()).fold(plain(&name), |all, fact| format!("{all}, {fact}"));
     let on = if pane.picked.is_empty() && !pane.picking { Some(held) } else { pane.can_pick(n).then_some(picked) };
@@ -448,11 +458,13 @@ fn as_tile(s: &mut Scene, pane: &Pane, n: usize, r: Rect, name: &[u16], look: Lo
     let drive = row.drive.is_some();
     let small = Font { line: 1.35, ..SMALL };
     let what = page::what(&pane.page, s.index, row);
-    let size = if drive { String::new() } else { page::size(&pane.page, s.index, row) };
+    // Where something is now may take both lines.
+    let long = pane.page.extra(n).is_some_and(|e| e.gone.is_some()) && s.p.words(&wide(&what), small, Some((most - 28.0, 2))).lines > 1;
+    let size = if drive || long { String::new() } else { page::size(&pane.page, s.index, row) };
     let words = s.p.words(name, NAME, Some((most, 2)));
     // What is not known yet keeps its room, so that nothing moves when it comes.
     let later = pane.page.opening && row.extra.is_none() && s.index.get(row.id).is(FOLDER);
-    let below = if drive { 21.0 + 20.0 } else if later { 42.0 } else { [&what, &size].iter().filter(|t| !t.is_empty()).count() as f32 * 21.0 };
+    let below = if drive { 21.0 + 20.0 } else if later { 42.0 } else { (long as usize + [&what, &size].iter().filter(|t| !t.is_empty()).count()) as f32 * 21.0 };
     let name_h = if naming { 30.0 } else { words.h };
     // Where the tile is too low for all of it, the size stands beside the kind.
     let mut y = r.y + ((r.h - name_h - below) / 2.0).max(3.0);
@@ -470,7 +482,7 @@ fn as_tile(s: &mut Scene, pane: &Pane, n: usize, r: Rect, name: &[u16], look: Lo
     }
     for text in [what, size].iter().filter(|t| !t.is_empty()) {
         // The check stands at the end of the last line.
-        let words = s.p.words(&wide(text), small, Some((most - 28.0, 1)));
+        let words = s.p.words(&wide(text), small, Some((most - 28.0, 1 + long as u32)));
         s.p.write(&words, x, y, look.soft);
         y += 20.0;
     }
@@ -486,10 +498,12 @@ fn as_line(s: &mut Scene, pane: &Pane, n: usize, r: Rect, name: &[u16], look: Lo
     let right = r.right() - 44.0;
     let room = right - x;
     // The columns stand under each other, and leave when the names need the room.
-    let (kind, date, size) = (if pane.page.spread { 130.0 } else { 100.0 }, 134.0, 76.0);
-    let shows = |least: f32| room - least >= 170.0;
-    let (has_size, has_date) = (shows(size), shows(size + date + BETWEEN));
-    let has_kind = shows(size + date + kind + BETWEEN * 2.0);
+    // For what is gone the kind is where it is now, and matters most.
+    let gone = matches!(pane.place, Place::Gone(_));
+    let (kind, date, size) = if gone { ((room * 0.42).min(420.0), 96.0, 76.0) } else { (if pane.page.spread { 130.0 } else { 100.0 }, 134.0, 76.0) };
+    let shows = |least: f32| room - least >= if gone { 130.0 } else { 170.0 };
+    let all = shows(size + date + kind + BETWEEN * 2.0);
+    let (has_size, has_date, has_kind) = if gone { (all, shows(kind + date + BETWEEN), shows(kind)) } else { (shows(size), shows(size + date + BETWEEN), all) };
     let middle = r.y + r.h / 2.0;
     let mut end = right;
     let write = |s: &mut Scene, text: &str, x: f32, most: f32, to_right: bool| {
@@ -513,9 +527,8 @@ fn as_line(s: &mut Scene, pane: &Pane, n: usize, r: Rect, name: &[u16], look: Lo
             end -= size + BETWEEN;
         }
         if has_date {
-            if row.extra.is_none() {
-                write(s, &say::short(s.index.get(row.id).time, s.today), end - date, date, false);
-            }
+            let time = pane.page.extra(n).map_or(s.index.get(row.id).time, |extra| extra.gone.as_ref().map_or(0, |g| g.seen));
+            write(s, &say::short(time, s.today), end - date, date, false);
             end -= date + BETWEEN;
         }
         if has_kind {

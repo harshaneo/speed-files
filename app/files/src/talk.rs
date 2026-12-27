@@ -4,14 +4,16 @@
 //! They all look alike and work alike. The first button is always the one that changes nothing, and Esc is the same.
 
 use crate::cause::{Cause, Far, Through, Watching};
+use crate::diary::Now;
 use crate::draw::{EDGE, PLAIN, SMALL, Scene, TALL, ease, number, scroll_bar};
 use crate::hands::{Ask, Do, text};
 use crate::know::{self, Known, State};
+use crate::number::{Number, in_groups};
 use crate::page::{Place, drive_name};
 use crate::{Act, Files, key, say, twice};
 use speed_base::index::{FOLDER, Index};
 use speed_base::windows::{DriveKind, own};
-use speed_change::{Path, Trouble, Why, name_of};
+use speed_change::{Path, Step, Trouble, Why, name_of, parent};
 use speed_window::{Colour, Font, Rect, Role, Thing, rect, wide};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex};
@@ -52,6 +54,8 @@ pub enum Talk {
     Known(Arc<Mutex<Option<Known>>>, Watching),
     /// A search that takes long.
     Slow(Watching),
+    /// The number that belongs to one file.
+    Number(Number),
 }
 
 /// How the dialog stands on the screen.
@@ -283,6 +287,60 @@ impl Files {
                     }
                     Sheet { which: 2, title: same.title.clone(), parts, buttons: vec![act("Leave them", Do::Keep), act(same.button, Do::DoSame)] }
                 }
+                Ask::PutBack(gone) => {
+                    let (name, was) = (say::cut(&text(name_of(&gone.path)), 60), text(parent(&gone.path).unwrap_or_default()));
+                    let parts = match &gone.fate {
+                        Now::Bin(Step::Binned { from, .. }) if gone.along => vec![Part::Words(format!("It is in the recycle bin with the folder {}. All of that folder comes back, to where it was.", say::cut(&text(name_of(from)), 60)))],
+                        Now::Net(all) if gone.folder => vec![Part::Words(format!("It was deleted for good, but the safety net holds {} of it. The folder comes back to where it was, with what is held.", say::many(all.len(), "file")))],
+                        Now::Net(_) => vec![Part::Words("It was deleted for good, but the safety net holds it. It comes back to where it was.".into())],
+                        _ => vec![Part::Words("It is in the recycle bin, and comes back to where it was.".into())],
+                    };
+                    Sheet { which: 10, title: format!("Put {name} back?"), parts: parts.into_iter().chain([Part::Words(format!("It was in {was}."))]).collect(), buttons: vec![act("Leave it", Do::Keep), act("Put it back", Do::DoPutBack)] }
+                }
+                Ask::Memory(seen) => {
+                    let mut parts = vec![Part::Words("When something is deleted, moved or gets another name, Speed Files keeps its name, where it was, its size and its dates. It never keeps what is in a file.".into())];
+                    parts.push(Part::Words("All of it stays on this PC. For drives you pull out it keeps a list of the names on them, to see what went in the meantime. Forgetting takes those lists away too.".into()));
+                    let on = self.view.diary.is_on();
+                    parts.push(Part::Words(match seen {
+                        _ if !on => "Right now nothing is remembered. The page only shows what is in the recycle bin.".into(),
+                        n => format!("Now it knows of {} that moved or went.", say::many(*n, "thing")),
+                    }));
+                    let buttons = if on { vec![act("Close", Do::Keep), act("Forget all of it", Do::Forget), act("Stop remembering", Do::Remember(false))] } else { vec![act("Close", Do::Keep), act("Remember from now on", Do::Remember(true))] };
+                    Sheet { which: 11, title: "What this page remembers".into(), parts, buttons }
+                }
+                Ask::Further => Sheet {
+                    which: 13,
+                    title: "Look further back?".into(),
+                    parts: vec![
+                        Part::Words("Windows keeps its own list on each drive of what was moved, renamed or deleted. On a drive with much going on, as C: mostly is, it reaches back hours or days. On others it can be months.".into()),
+                        Part::Words("Windows shows the names in it only to an administrator, so it asks you first. Speed Files then reads that list once and changes nothing.".into()),
+                        Part::Words("It shows what went and when, and where it is now. It cannot bring back what was deleted for good.".into()),
+                    ],
+                    buttons: vec![act("Not now", Do::Keep), act("Look", Do::LookFurther)],
+                },
+                Ask::Net => {
+                    let (on, holds) = (self.view.net.is_on(), self.view.net.holds());
+                    let mut parts = vec![
+                        Part::Words(format!("With it, a file that was deleted for good can come back for {} days, also if another app deleted it. It holds what is in Desktop, Documents, Downloads, Pictures, Music and Videos, and in the folders you pinned.", crate::net::DAYS)),
+                        Part::Words("Each file gets a second name in a hidden folder on the same drive. That takes no room. But a file you delete only frees its room when the net lets go of it.".into()),
+                        Part::Words(format!("It does not hold what was in a file before it was changed, files over {} GB, files that are kept online, and drives you pull out.", crate::net::BIGGEST / 1_000_000_000)),
+                    ];
+                    if on {
+                        parts.push(Part::Words(match holds.gone {
+                            0 => format!("Now it holds {}. None of them was deleted.", say::many(holds.files, "file")),
+                            n => format!("Now it holds {}. {} deleted, and {} {}.", say::many(holds.files, "file"), if n == 1 { "1 of them was".into() } else { format!("{} of them were", say::count(n)) }, if n == 1 { "takes" } else { "take" }, say::size(holds.room)),
+                        }));
+                    }
+                    if holds.gone > 0 {
+                        parts.push(Part::Words("If you turn it off, those that were deleted are gone for good.".into()));
+                    }
+                    let buttons = match (on, holds.gone) {
+                        (false, _) => vec![act("Leave it off", Do::Keep), act("Turn it on", Do::Hold(true))],
+                        (_, 0) => vec![act("Close", Do::Keep), act("Turn it off", Do::Hold(false))],
+                        _ => vec![act("Close", Do::Keep), act("Let go of the deleted ones", Do::LetGo), act("Turn it off", Do::Hold(false))],
+                    };
+                    Sheet { which: 12, title: "The safety net".into(), parts, buttons }
+                }
                 Ask::Folders => Sheet {
                     which: 3,
                     title: "Open folders from other apps here?".into(),
@@ -341,6 +399,7 @@ impl Files {
                 Sheet { which: 7, title: title.into(), parts, buttons }
             }
             Talk::Slow(watch) => self.slow_sheet(watch)?,
+            Talk::Number(number) => number_sheet(number),
         })
     }
 
@@ -515,6 +574,40 @@ impl Files {
             self.window.redraw();
         }
     }
+}
+
+fn number_sheet(number: &Number) -> Sheet {
+    let far = number.far();
+    let name = say::cut(&text(name_of(&number.path)), 60);
+    let mut buttons = vec![("Close".to_string(), Act::Do(Do::Hide))];
+    let mut parts = Vec::new();
+    match &far.found {
+        None => {
+            parts.push(Part::Words(format!("Every byte of it goes into this number ({}).", number.name())));
+            parts.push(Part::Bar(if far.total == 0 { 0.0 } else { (far.done as f64 / far.total as f64).min(1.0) as f32 }));
+            parts.push(Part::Fact("Read", format!("{} of {}", if far.done == 0 { "nothing yet".into() } else { say::size(far.done) }, say::size(far.total))));
+        }
+        Some(None) => parts.push(Part::Words("It could not be read to its end. It may be open in another app, or not be there any more.".into())),
+        Some(Some(found)) => {
+            match &number.copied {
+                Some(copied) if copied == found => {
+                    parts.push(Part::Head("The same as the one you copied".into()));
+                    parts.push(Part::Words(if number.kind == 5 { "So it arrived whole. This old kind of number (MD5) says nothing about whether somebody changed it on purpose." } else { "So this is exactly the file that number was made for, whole and not changed." }.into()));
+                }
+                Some(copied) => {
+                    parts.push(Part::Head("Not the one you copied".into()));
+                    parts.push(Part::Words("So this is another file, or it did not arrive whole. Do not open it if it came from the internet. Get it once more.".into()));
+                    parts.push(Part::Words(format!("You copied {}", in_groups(copied))));
+                }
+                None => {}
+            }
+            parts.push(Part::Head(number.name().into()));
+            parts.push(Part::Words(in_groups(found)));
+            parts.push(Part::Soft(if number.copied.is_some() { "Two files with the same number are the same, byte for byte." } else { "Two files with the same number are the same, byte for byte. If a website shows one for its download, copy that one there and open this again. Then the two are compared." }.into()));
+            buttons.push(("Copy the number".into(), Act::Do(Do::CopyNumber)));
+        }
+    }
+    Sheet { which: 9, title: format!("The number of {name}"), parts, buttons }
 }
 
 fn drive_part(d: &know::Drive) -> Part {

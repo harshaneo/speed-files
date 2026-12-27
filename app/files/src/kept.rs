@@ -26,6 +26,10 @@ pub struct Wishes {
     pub searches: Vec<Search>,
     /// The parts of the side panel that are closed.
     pub folded: [bool; 2],
+    /// Nothing is remembered about what goes away. See `diary.rs`.
+    pub forgets: bool,
+    /// The safety net is on.
+    pub net: bool,
 }
 
 /// More folders than this are not remembered. The oldest go first.
@@ -61,6 +65,8 @@ fn unpack_search(line: &[u16]) -> Option<Search> {
     Some(Search { at: at.to_vec(), typed: typed.to_vec(), filter, sort: sorts().find(|s| is(sort, s.1))?.0 })
 }
 
+const FORGETS: &str = "forget what is gone";
+const NET: &str = "safety net";
 const FOLDED: [&str; 2] = ["closed do", "closed go"];
 
 fn word(shape: Shape) -> &'static str {
@@ -77,6 +83,12 @@ impl Wishes {
         let mut text = wide(HEAD);
         if self.hidden {
             text.extend(wide("\r\nhidden"));
+        }
+        if self.forgets {
+            text.extend(wide(&format!("\r\n{FORGETS}")));
+        }
+        if self.net {
+            text.extend(wide(&format!("\r\n{NET}")));
         }
         for (folded, word) in self.folded.iter().zip(FOLDED) {
             if *folded {
@@ -110,6 +122,8 @@ impl Wishes {
         let mut wishes = Wishes::default();
         for line in lines {
             wishes.hidden |= line == wide("hidden");
+            wishes.forgets |= line == wide(FORGETS);
+            wishes.net |= line == wide(NET);
             for (folded, word) in wishes.folded.iter_mut().zip(FOLDED) {
                 *folded |= line == wide(word);
             }
@@ -174,6 +188,40 @@ pub fn write(name: &str, bytes: &[u8]) -> bool {
     done.is_ok()
 }
 
+/// The lists of drives that can be pulled out, by the serial number of each. Those that were not here for long go.
+const MOST_STICKS: usize = 8;
+
+fn stick(serial: u32) -> String {
+    format!("Speed Files drive {serial:08x}.bin")
+}
+
+/// All of them, the one that was here last first.
+fn sticks() -> Vec<PathBuf> {
+    let Some(folder) = file(LIST).and_then(|f| Some(f.parent()?.to_path_buf())) else { return Vec::new() };
+    let is_one = |name: &str| name.strip_prefix("Speed Files drive ").and_then(|n| n.strip_suffix(".bin")).is_some_and(|n| n.len() == 8 && u32::from_str_radix(n, 16).is_ok());
+    let mut all: Vec<_> = fs::read_dir(folder).into_iter().flatten().flatten().filter(|f| f.file_name().to_str().is_some_and(is_one)).map(|f| (f.metadata().and_then(|m| m.modified()).ok(), f.path())).collect();
+    all.sort_by(|a, b| b.cmp(a));
+    all.into_iter().map(|f| f.1).collect()
+}
+
+pub fn load_stick(serial: u32) -> Option<Vec<u8>> {
+    read(&stick(serial))
+}
+
+pub fn save_stick(serial: u32, list: &[u8]) -> bool {
+    let done = write(&stick(serial), list);
+    sticks().iter().skip(MOST_STICKS).for_each(|old| {
+        let _ = fs::remove_file(old);
+    });
+    done
+}
+
+pub fn forget_sticks() {
+    sticks().iter().for_each(|old| {
+        let _ = fs::remove_file(old);
+    });
+}
+
 /// Where the list of the drives is.
 pub fn list_file() -> Option<PathBuf> {
     file(LIST)
@@ -193,7 +241,7 @@ mod tests {
 
     #[test]
     fn wishes() {
-        let some = Wishes { hidden: true, pins: vec![wide(r"C:\Work\මගේ 😀"), wide(r"\\server\share")], shapes: vec![(wide("D:"), Shape::Big), (wide(r"D:\Old"), Shape::List), (wide("*found"), Shape::Tiles), (wide(r"D:\Old\Photos"), Shape::One)], folded: [false, true],
+        let some = Wishes { hidden: true, pins: vec![wide(r"C:\Work\මගේ 😀"), wide(r"\\server\share")], shapes: vec![(wide("D:"), Shape::Big), (wide(r"D:\Old"), Shape::List), (wide("*found"), Shape::Tiles), (wide(r"D:\Old\Photos"), Shape::One)], folded: [false, true], forgets: true, net: true,
             labels: vec![(wide(r"C:\Work\plan.txt"), 0), (wide(r"D:\Old"), 5)],
             searches: vec![
                 Search { at: Vec::new(), typed: wide("tax\t2026"), filter: Filter { kind: Some(crate::page::Sought::Paper), time: Some(crate::page::Since::Year), size: 1_000_000, inside: false, here: false }, sort: Sort::Oldest },

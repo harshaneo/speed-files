@@ -186,7 +186,10 @@ fn settle(index: &mut Index, folder: Id, result: Result<(), u32>, listing: &mut 
             if error == NOT_ALLOWED {
                 listing.clear();
                 listing.time = win::date_of(&index.path(folder));
+                // They are still there, so nothing went away.
+                let heard = index.heard.take();
                 index.replace(folder, listing);
+                index.heard = heard;
             }
             index.add_up_from(folder);
             change.any = true;
@@ -245,6 +248,10 @@ pub fn read_up_to(index: &RwLock<Index>, path: &[u16], check: bool) {
 /// Looks at one folder again and puts the differences in the index. New folders in it are read too, all the way down.
 /// True if anything was different.
 pub fn read_again(index: &RwLock<Index>, path: &[u16], reader: &mut Reader, listing: &mut Listing) -> bool {
+    // Windows tells of every change on a drive, also of those in the safety net. But that is not gone into.
+    if win::is_in_net(path) {
+        return false;
+    }
     let Some(folder) = index.read().unwrap().lookup(path) else { return false };
     let mut any = false;
     let mut todo = vec![folder];
@@ -288,7 +295,10 @@ fn size(found: &Found) -> u64 {
     }
 }
 
+/// The folder in which the safety net gives files a second name. It is not gone into, so nothing counts twice.
+pub const NET: &str = "Speed Files net";
+
 fn flags(found: &Found) -> u16 {
     let has = |bit: u32, flag: u16| if found.attributes & bit != 0 { flag } else { 0 };
-    has(win::FOLDER, index::FOLDER) | has(win::HIDDEN, index::HIDDEN) | has(win::SYSTEM, index::SYSTEM) | has(win::NOT_ON_THIS_PC, index::ONLINE) | if is_link(found) { index::LINK } else { 0 }
+    has(win::FOLDER, index::FOLDER) | has(win::HIDDEN, index::HIDDEN) | has(win::SYSTEM, index::SYSTEM) | has(win::NOT_ON_THIS_PC, index::ONLINE) | if is_link(found) || (found.attributes & win::FOLDER != 0 && found.name.iter().copied().eq(NET.encode_utf16())) { index::LINK } else { 0 }
 }

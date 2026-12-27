@@ -71,7 +71,7 @@ impl Step {
         };
         match self {
             Step::Moved { from, to } => [from, to].into_iter().for_each(follow),
-            Step::Copied { to: at } | Step::Binned { from: at, .. } | Step::Made { at } | Step::Removed { at } | Step::ReadOnly { at, .. } => follow(at),
+            Step::Copied { to: at } | Step::Binned { from: at, .. } | Step::Made { at } | Step::Removed { at } | Step::ReadOnly { at, .. } | Step::Hidden { at, .. } | Step::Turned { at, .. } => follow(at),
         }
     }
 }

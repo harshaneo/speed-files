@@ -79,7 +79,7 @@ macro_rules! keeping {
             *$name.lock().unwrap() = Some(list.to_vec());
             true
         }
-        const KEEPING: Keeping = Keeping { load, save, first: Vec::new() };
+        const KEEPING: Keeping = Keeping { load, save, first: Vec::new(), heed: false, sticks: None };
     };
 }
 
@@ -279,6 +279,33 @@ fn changes_during_the_check_are_not_lost() {
     assert!(together > 20);
 }
 
+/// Windows tells of every change on a drive. The second names in the safety net are not files of the person, so they never
+/// come into the list, however often something changes there.
+#[test]
+fn the_safety_net_is_never_gone_into() {
+    let place = Place::new("net");
+    place.put(r"mine\letter.txt", 5);
+    place.put(r"Speed Files net\b0\0026 letter.txt", 5);
+    let shelf = Shelf::open(Some(vec![place.0.to_str().unwrap().into()]), None, || {});
+    wait(&shelf);
+    let clean = || {
+        let index = shelf.index.read().unwrap();
+        assert!(index.lookup(&place.wide("Speed Files net")).is_some() && index.lookup(&place.wide(r"mine\letter.txt")).is_some());
+        assert!(index.lookup(&place.wide(r"Speed Files net\b0")).is_none(), "it went into the net");
+    };
+    clean();
+    place.put(r"Speed Files net\b1\0027 other.txt", 5);
+    shelf.look_now(&["Speed Files net", r"Speed Files net\b0", r"Speed Files net\b1"].map(|n| place.wide(n)));
+    clean();
+    place.put(r"mine\new.txt", 5);
+    let from = Instant::now();
+    while shelf.index.read().unwrap().lookup(&place.wide(r"mine\new.txt")).is_none() {
+        assert!(from.elapsed() < Duration::from_secs(15), "the watcher never told");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    clean();
+}
+
 #[test]
 fn what_is_shown_first_is_there_before_the_list() {
     static KEPT: Mutex<Option<Vec<u8>>> = Mutex::new(None);
@@ -297,7 +324,7 @@ fn what_is_shown_first_is_there_before_the_list() {
     place.put(r"mine\deep\one.txt", 5);
     place.put(r"mine\two.txt", 7);
     place.put(r"other\three.txt", 9);
-    let keeping = || Keeping { load, save, first: vec![place.wide("mine"), place.wide("not there")] };
+    let keeping = || Keeping { load, save, first: vec![place.wide("mine"), place.wide("not there")], heed: true, sticks: None };
     let shelf = place.open(keeping());
     wait(&shelf);
     wait_for_a_list(&KEPT);
@@ -318,4 +345,79 @@ fn what_is_shown_first_is_there_before_the_list() {
     wait(&shelf);
     assert!(!shelf.is_opening());
     assert!(whole(&shelf.index.read().unwrap()) == place.fresh());
+
+    // What went away while it was closed is told, once, and that nobody knows just when.
+    let lost = shelf.lost();
+    assert_eq!(lost.iter().map(|l| (l.path.clone(), l.folder, l.size, l.since > 0 && l.since < l.seen)).collect::<Vec<_>>(), [(place.wide(r"mine\two.txt"), false, 7, true)]);
+    assert!(shelf.lost().is_empty());
+    // And what goes now, with what was in it.
+    fs::remove_dir_all(place.0.join("mine")).unwrap();
+    let mut lost = Vec::new();
+    let from = Instant::now();
+    while !lost.iter().any(|l: &speed_base::lost::Lost| l.path == place.wide("mine")) {
+        assert!(from.elapsed() < Duration::from_secs(30), "never told: {lost:?}");
+        std::thread::sleep(Duration::from_millis(20));
+        lost.extend(shelf.lost());
+    }
+    assert!(lost.iter().all(|l| l.since == 0));
+    // It may have been looked at half way, so each file is told on its own or with its folder.
+    let of = |name: &str| lost.iter().any(|l| l.path == place.wide(name) || l.inside.iter().any(|i| [&l.path[..], &[92], &i.way].concat() == place.wide(name)));
+    assert!(of(r"mine\new.txt") && of(r"mine\deep\one.txt"), "{lost:?}");
+    shelf.heed(false);
+    fs::remove_dir_all(place.0.join("other")).unwrap();
+    std::thread::sleep(Duration::from_secs(4));
+    assert!(shelf.lost().is_empty());
+}
+
+/// The drive knows a file by its number, whatever it is called and wherever it lies.
+#[test]
+fn followed_by_its_number() {
+    use speed_base::windows::{ARRIVED, DELETED, LEFT, Line, Numbered, Numbers, journal, number_of, reached};
+    let place = Place::new("numbers");
+    fs::create_dir(place.0.join("a")).unwrap();
+    fs::create_dir(place.0.join("b")).unwrap();
+    fs::write(place.0.join(r"a\plan.txt"), "the plan").unwrap();
+    fs::write(place.0.join(r"a\junk.txt"), "junk").unwrap();
+    let letter = place.wide("a")[0] as u8 as char;
+    let Some(from) = reached(letter) else { return }; // this drive has no journal
+    let (plan, junk, a, b) = (number_of(&place.wide(r"a\plan.txt")), number_of(&place.wide(r"a\junk.txt")), number_of(&place.wide("a")), number_of(&place.wide("b")));
+    fs::rename(place.0.join(r"a\plan.txt"), place.0.join(r"b\other æ.txt")).unwrap();
+    fs::write(place.0.join(r"b\other æ.txt"), "worked on since").unwrap();
+    fs::remove_file(place.0.join(r"a\junk.txt")).unwrap();
+
+    let mut lines: Vec<Line> = Vec::new();
+    journal(letter, from, false, |line| lines.push(line)).unwrap();
+    let has = |number: u64, parent: u64, why: u32| lines.iter().any(|l| (l.number, l.parent) == (number, parent) && l.why & why != 0);
+    assert!(has(plan, a, LEFT) && has(plan, b, ARRIVED) && has(junk, a, DELETED) && !has(plan, a, DELETED));
+    // Without the rights of an administrator no names are told.
+    assert!(lines.iter().all(|l| l.name.is_empty()));
+    let numbers = Numbers::new(letter).unwrap();
+    let Numbered::At { path, folder, size, .. } = numbers.ask(plan) else { panic!() };
+    assert_eq!((path.to_ascii_lowercase_wide(), folder, size), (place.wide(r"b\other æ.txt").to_ascii_lowercase_wide(), false, 15));
+    assert_eq!(numbers.ask(junk), Numbered::Gone);
+    assert_eq!(number_of(&place.wide(r"a\junk.txt")), 0);
+}
+
+trait Small {
+    fn to_ascii_lowercase_wide(&self) -> Vec<u16>;
+}
+impl Small for Vec<u16> {
+    fn to_ascii_lowercase_wide(&self) -> Vec<u16> {
+        self.iter().map(|&c| if c < 128 { (c as u8).to_ascii_lowercase() as u16 } else { c }).collect()
+    }
+}
+
+/// Only counts, so no name of a real file is shown.
+#[test]
+#[ignore]
+fn what_windows_noted_here() {
+    let all = speed_base::recent::recent();
+    let gone = all.iter().filter(|u| speed_base::windows::number_of(&u.path) == 0).count();
+    let right = all.iter().filter(|u| u.number != 0 && speed_base::windows::number_of(&u.path) == u.number).count();
+    println!("{} places, {} with a number, {gone} not there any more, {right} there with that very number", all.len(), all.iter().filter(|u| u.number != 0).count());
+    for u in all.iter().filter(|u| u.number != 0 && speed_base::windows::number_of(&u.path) == 0) {
+        let now = speed_base::windows::Numbers::new(u.path[0] as u8 as char).map(|n| n.ask(u.number));
+        print!("{} ", speed_base::windows::Numbers::new(u.path[0] as u8 as char).is_some());
+        println!("{}", match now { Some(speed_base::windows::Numbered::At { .. }) => "is somewhere else", Some(speed_base::windows::Numbered::Gone) => "deleted", _ => ["no answer from C", "no answer from a drive with another letter"][(u.path[0] | 32 != 99) as usize] });
+    }
 }

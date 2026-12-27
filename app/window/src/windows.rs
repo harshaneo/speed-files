@@ -126,6 +126,7 @@ unsafe extern "system" {
     fn InvalidateRect(window: Handle, part: *const Box4<i32>, erase: i32) -> i32;
     fn ValidateRect(window: Handle, part: *const Box4<i32>) -> i32;
     fn GetClientRect(window: Handle, into: *mut Box4<i32>) -> i32;
+    fn GetWindowRect(window: Handle, into: *mut Box4<i32>) -> i32;
     fn SetCapture(window: Handle) -> Handle;
     fn ReleaseCapture() -> i32;
     fn TrackMouseEvent(track: *mut TrackMouse) -> i32;
@@ -172,6 +173,8 @@ unsafe extern "system" {
     fn GetModuleHandleExW(flags: u32, name: *const c_void, into: *mut Handle) -> i32;
     fn GetModuleFileNameW(library: Handle, into: *mut u16, len: u32) -> u32;
     fn SetUnhandledExceptionFilter(call: unsafe extern "system" fn(*const Fault) -> i32) -> *const c_void;
+    fn CreateNamedPipeW(name: *const u16, open: u32, mode: u32, most: u32, out: u32, into: u32, wait: u32, security: *const c_void) -> Handle;
+    fn ConnectNamedPipe(pipe: Handle, later: *mut c_void) -> i32;
     fn GlobalAlloc(flags: u32, bytes: usize) -> Handle;
     fn GlobalFree(memory: Handle) -> Handle;
     fn GlobalLock(memory: Handle) -> *mut c_void;
@@ -1164,6 +1167,8 @@ struct State {
     least: Cell<[f32; 2]>,
     /// Whether the window fills the screen.
     full: Cell<bool>,
+    /// It covers the whole screen, also the taskbar. This is where it was before, and whether it filled the screen then.
+    whole: Cell<Option<(Box4<i32>, bool)>>,
     /// Files that are about to go out of the window with the mouse, and whether they may move.
     leaving: RefCell<Option<(Vec<Vec<u16>>, bool)>>,
     /// They are out now, so what comes over the window may be our own.
@@ -1215,6 +1220,7 @@ const RANG: u32 = 0x8001;
 const OUT: u32 = 0x8002;
 const AGAIN: u32 = 0x8003;
 const READY: u32 = 0x8004;
+const WHOLE: u32 = 0x8005;
 const TIMER: usize = 1;
 /// Time to get the graphics card ready. Not sooner: while it starts, Windows is slower to show the new window.
 const CARD: usize = 2;
@@ -1236,11 +1242,23 @@ impl Window {
 
     /// Fill the screen, or go back.
     pub fn maximise(&self) {
+        if self.covers_all() {
+            return self.cover_all();
+        }
         unsafe { PostMessageW(self.0, 0x112, if self.is_maximised() { 0xF120 } else { 0xF030 }, 0) };
     }
 
     pub fn is_maximised(&self) -> bool {
         unsafe { IsZoomed(self.0) != 0 }
+    }
+
+    /// Cover the whole screen with nothing around it, or go back.
+    pub fn cover_all(&self) {
+        unsafe { PostMessageW(self.0, WHOLE, 0, 0) };
+    }
+
+    pub fn covers_all(&self) -> bool {
+        state_of(self.0).is_some_and(|s| s.whole.get().is_some())
     }
 
     pub fn set_title(&self, title: &[u16]) {
@@ -1354,7 +1372,7 @@ pub fn open_window(title: &str, size: [f32; 2], least: [f32; 2], make: impl FnOn
         let early = Drawer::start_early(window);
         let Some(mut drawer) = Drawer::new(window) else { return false };
         drawer.early = Some(early);
-        let state = Rc::new(State { app: RefCell::new(None), drawer: RefCell::new(drawer), scale: Cell::new(scale), sharp: Cell::new(sharp), inside: Cell::new(false), pressed: Cell::new(false), least: Cell::new(least), full: Cell::new(false), leaving: RefCell::default(), out: Cell::new(false), load: RefCell::default(), givers: RefCell::default(), reader: reader::Reader::default() });
+        let state = Rc::new(State { app: RefCell::new(None), drawer: RefCell::new(drawer), scale: Cell::new(scale), sharp: Cell::new(sharp), inside: Cell::new(false), pressed: Cell::new(false), least: Cell::new(least), full: Cell::new(false), whole: Cell::new(None), leaving: RefCell::default(), out: Cell::new(false), load: RefCell::default(), givers: RefCell::default(), reader: reader::Reader::default() });
         SetWindowLongPtrW(window, -21, Rc::as_ptr(&state) as isize);
         *state.app.borrow_mut() = Some(make(Window(window)));
 
@@ -1418,6 +1436,35 @@ fn shadow(window: Handle, on: bool) {
     }
 }
 
+/// Covers the whole screen, or goes back to how it was.
+fn cover_all(window: Handle, state: &State) {
+    const SHOW_ALL_OF_IT_ANEW: u32 = 0x34;
+    // SAFETY: the window is ours, and all structs have the documented form.
+    unsafe {
+        if let Some((was, full)) = state.whole.take() {
+            SetWindowPos(window, null_mut(), was.left, was.top, was.right - was.left, was.bottom - was.top, SHOW_ALL_OF_IT_ANEW);
+            shadow(window, true);
+            if full {
+                ShowWindow(window, 3);
+            }
+            return;
+        }
+        let full = IsZoomed(window) != 0;
+        if full {
+            ShowWindow(window, 9);
+        }
+        let mut was = Box4::default();
+        let mut info = MonitorInfo { bytes: size_of::<MonitorInfo>() as u32, whole: Box4::default(), work: Box4::default(), flags: 0 };
+        if GetWindowRect(window, &mut was) == 0 || GetMonitorInfoW(MonitorFromWindow(window, 2), &mut info) == 0 {
+            return;
+        }
+        state.whole.set(Some((was, full)));
+        shadow(window, false);
+        let all = info.whole;
+        SetWindowPos(window, null_mut(), all.left, all.top, all.right - all.left, all.bottom - all.top, SHOW_ALL_OF_IT_ANEW);
+    }
+}
+
 fn draw(window: Handle, state: &State) {
     // SAFETY: the window is ours. Done before drawing, so that asking to be drawn again while drawing is not lost.
     unsafe { ValidateRect(window, null()) };
@@ -1470,6 +1517,14 @@ unsafe extern "system" fn on_message(window: Handle, what: u32, a: usize, b: isi
             0x14 => return 1,             // erase: we draw everything
             0x05 => {
                 InvalidateRect(window, null(), 0); // new size
+                if a != 1 && state.whole.get().is_some() {
+                    // Windows made it smaller, for example to put it on one half of the screen. So it does not cover it any more.
+                    let mut info = MonitorInfo { bytes: size_of::<MonitorInfo>() as u32, whole: Box4::default(), work: Box4::default(), flags: 0 };
+                    if GetMonitorInfoW(MonitorFromWindow(window, 2), &mut info) != 0 && (low & 0xFFFF, high & 0xFFFF) != (info.whole.right - info.whole.left, info.whole.bottom - info.whole.top) {
+                        state.whole.set(None);
+                        shadow(window, a != 2);
+                    }
+                }
                 if a != 1 {
                     if state.full.replace(a == 2) != (a == 2) {
                         shadow(window, a != 2);
@@ -1504,7 +1559,8 @@ unsafe extern "system" fn on_message(window: Handle, what: u32, a: usize, b: isi
                 let mut area = Box4::default();
                 GetClientRect(window, &mut area);
                 let (px, py) = ((x * scale) as i32, (y * scale) as i32);
-                if IsZoomed(window) == 0 {
+                let whole = state.whole.get().is_some();
+                if IsZoomed(window) == 0 && !whole {
                     let side = if px < edge { 0 } else if px >= area.right - edge { 2 } else { 1 };
                     let level = if py < edge { 0 } else if py >= area.bottom - edge { 2 } else { 1 };
                     let found = [[13, 12, 14], [10, 0, 11], [16, 15, 17]][level][side];
@@ -1514,6 +1570,7 @@ unsafe extern "system" fn on_message(window: Handle, what: u32, a: usize, b: isi
                 }
                 return match part(x, y) {
                     Part::Inside => 1,
+                    Part::Bar if whole => 1, // there is nowhere to move it
                     Part::Bar => 2,
                     Part::Maximise => 9,
                 };
@@ -1574,7 +1631,7 @@ unsafe extern "system" fn on_message(window: Handle, what: u32, a: usize, b: isi
             }
             0x20A => {
                 let (x, y) = from_screen();
-                tell(Event::Wheel { x, y, by: -(((a >> 16) & 0xFFFF) as i16 as f32) / 120.0 });
+                tell(Event::Wheel { x, y, by: -(((a >> 16) & 0xFFFF) as i16 as f32) / 120.0, held: held() });
             }
             0x100 | 0x104 => {
                 tell(Event::Key { key: a as u16, held: held() });
@@ -1627,6 +1684,7 @@ unsafe extern "system" fn on_message(window: Handle, what: u32, a: usize, b: isi
                 thank_givers(&state);
             }
             AGAIN => Window(window).redraw(),
+            WHOLE => cover_all(window, &state),
             READY => {
                 // Never busy here: a message only comes between two pictures. If it were, the card would just not be used.
                 if let Ok(mut drawer) = state.drawer.try_borrow_mut() {
@@ -1873,6 +1931,39 @@ pub fn paste_files(window: Window) -> Option<(Vec<Vec<u16>>, bool)> {
 pub fn has_files() -> bool {
     // SAFETY: only asks.
     unsafe { IsClipboardFormatAvailable(FILES) != 0 }
+}
+
+/// A picture that some app copied: a whole PNG, or the dots as Windows has them.
+pub enum Copied {
+    Png(Vec<u8>),
+    Dots(Vec<u8>),
+}
+
+const PICTURE: u32 = 8;
+/// Only in test builds: a file with such dots, which takes the place of a picture on the clipboard.
+const TEST_PICTURE: &str = "SPEED_TEST_PICTURE";
+
+fn as_png() -> u32 {
+    let name = ended("PNG");
+    // SAFETY: the text ends in 0. The same name always gives the same number.
+    unsafe { RegisterClipboardFormatW(name.as_ptr()) }
+}
+
+pub fn has_picture() -> bool {
+    if made_up(TEST_CLIPBOARD).is_some() {
+        return made_up(TEST_PICTURE).is_some();
+    }
+    // SAFETY: only asks.
+    unsafe { IsClipboardFormatAvailable(PICTURE) != 0 || IsClipboardFormatAvailable(as_png()) != 0 }
+}
+
+pub fn paste_picture(window: Window) -> Option<Copied> {
+    if made_up(TEST_CLIPBOARD).is_some() {
+        return std::fs::read(made_up(TEST_PICTURE)?).ok().map(Copied::Dots);
+    }
+    // Only a PNG keeps what is see-through.
+    let png = offered(window, as_png(), usize::MAX).filter(|p| p.starts_with(b"\x89PNG\r\n\x1A\n"));
+    png.map(Copied::Png).or_else(|| offered(window, PICTURE, usize::MAX).map(Copied::Dots))
 }
 
 /// Files that were moved are not where the clipboard says any more.
@@ -2178,6 +2269,20 @@ pub fn run_as_admin(path: &[u16], then: impl FnOnce(bool) + Send + 'static) {
     run(path, Some(ended("runas")), then);
 }
 
+/// Lets the app that prints such files print it, as Windows does. `then` hears whether there is one.
+pub fn print_file(path: &[u16], then: impl FnOnce(bool) + Send + 'static) {
+    run(path, Some(ended("print")), then);
+}
+
+/// Makes a photo the picture behind everything on the desktop. It takes a moment.
+pub fn put_on_desktop(path: &[u16]) -> bool {
+    const PICTURE: u32 = 0x14;
+    const KEEP_AND_TELL: u32 = 3;
+    let mut path: Vec<u16> = path.iter().copied().chain([0]).collect();
+    // SAFETY: the text ends in 0, and Windows only reads it.
+    unsafe { SystemParametersInfoW(PICTURE, 0, path.as_mut_ptr().cast(), KEEP_AND_TELL) != 0 }
+}
+
 fn run(path: &[u16], how: Option<Vec<u16>>, then: impl FnOnce(bool) + Send + 'static) {
     let file: Vec<u16> = path.iter().copied().chain([0]).collect();
     let end = path.iter().rposition(|&c| c == 92).unwrap_or(0);
@@ -2192,6 +2297,64 @@ fn run(path: &[u16], how: Option<Vec<u16>>, then: impl FnOnce(bool) + Send + 'st
             (result, std::io::Error::last_os_error().raw_os_error())
         };
         then(result > 32 || (how.is_some() && error == Some(SAID_NO)));
+    });
+}
+
+/// Starts this program once more as an administrator, with this word and the name of a pipe, and gives what that one sends
+/// through the pipe. Windows asks the person first. The error says whether they said no.
+pub fn ask_admin(word: &str, pipe: &str, then: impl FnOnce(Result<Vec<u8>, bool>) + Send + 'static) {
+    use std::hash::{BuildHasher, Hasher};
+    use std::io::Read;
+    use std::os::windows::{ffi::OsStrExt, io::FromRawHandle};
+    use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+    const COMES_IN: u32 = 1;
+    const ONLY_MINE: u32 = 0x0008_0000; // fails if somebody has a pipe with this name already
+    const NOT_FROM_OUTSIDE: u32 = 8;
+    const THERE_ALREADY: i32 = 535;
+    const SAID_NO: i32 = 1223;
+    const MOST: u64 = 64 << 20;
+    // Nobody can guess it, so nobody can be there before the helper.
+    let chance = || std::collections::hash_map::RandomState::new().build_hasher().finish();
+    let pipe = format!("{pipe}{:016x}{:016x}", chance(), chance());
+    let words = ended(&format!("{word} {pipe}"));
+    std::thread::spawn(move || {
+        let Ok(program) = std::env::current_exe() else { return then(Err(false)) };
+        let program: Vec<u16> = program.as_os_str().encode_wide().chain([0]).collect();
+        let name = ended(&pipe);
+        // SAFETY: the name ends in 0, and the handle belongs to the file from here on, which closes it.
+        let mut comes = unsafe {
+            let handle = CreateNamedPipeW(name.as_ptr(), COMES_IN | ONLY_MINE, NOT_FROM_OUTSIDE, 1, 0, 65536, 0, null());
+            if handle as isize == -1 {
+                return then(Err(false));
+            }
+            std::fs::File::from_raw_handle(handle.cast())
+        };
+        let how = ended("runas");
+        // SAFETY: all texts end in 0 and live through the call.
+        let (result, error) = unsafe {
+            CoInitializeEx(null_mut(), 6);
+            let result = ShellExecuteW(null_mut(), how.as_ptr(), program.as_ptr(), words.as_ptr(), null(), 0);
+            (result, std::io::Error::last_os_error().raw_os_error())
+        };
+        if result <= 32 {
+            return then(Err(error == Some(SAID_NO)));
+        }
+        // If the helper never comes, this waits for nobody: then we come ourselves, and send nothing.
+        let here = Arc::new(AtomicBool::new(false));
+        let (came, at) = (here.clone(), pipe.clone());
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(30));
+            if !came.load(Ordering::Relaxed) {
+                let _ = std::fs::OpenOptions::new().write(true).open(at);
+            }
+        });
+        // SAFETY: the handle is open as long as `comes` lives.
+        let met = unsafe { ConnectNamedPipe(std::os::windows::io::AsRawHandle::as_raw_handle(&comes).cast(), null_mut()) != 0 } || std::io::Error::last_os_error().raw_os_error() == Some(THERE_ALREADY);
+        here.store(true, Ordering::Relaxed);
+        let mut all = Vec::new();
+        // At the end the other side is gone, and Windows calls that an error on some pipes.
+        let _ = comes.by_ref().take(MOST).read_to_end(&mut all);
+        then(if met && !all.is_empty() { Ok(all) } else { Err(false) });
     });
 }
 

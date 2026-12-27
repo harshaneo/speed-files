@@ -51,6 +51,8 @@ pub const BIGGEST: Drawing = &[(LEAF, "M6 38h14v20H6z"), (GREEN, "M25 24h14v34H2
 /// A folder one can look through, and two that are held next to each other.
 pub const HOLLOW: Drawing = &[(AMBER, "M4 9h20l6 7h30v41H4z"), (WHITE, "M10 27h44v24H10z")];
 pub const COMPARE: Drawing = &[(AMBER, "M2 6h13l4 5h21v20H2z"), (YELLOW, "M0 17h42l-2.500 18H2.500z"), (GREEN, "M26 31h13l4 5h21v20H26z"), (LEAF, "M22 42h42l-2.500 18H24.500z")];
+/// A sheet that only a question is left of.
+pub const GONE: Drawing = &[(0xD3E2FB, "M12 4h28l14 14v42H12z"), (0x93B2E4, "M40 4l14 14H40z"), (BLUE, "M22 31a10 10 0 1 1 12.500 9.700V46h-5V36.500h2.500a5 5 0 1 0-5-5.500zM29.500 49h5v5h-5z")];
 /// A paper label with a hole for the string, in every colour there is.
 pub const LABELS: [Drawing; 6] = [
     &[(RED, TAG), (ROSE, TAG_LIGHT), (WHITE, HOLE)],
@@ -88,6 +90,7 @@ pub mod sign {
     pub const COPY: Drawing = &[(PALE, "M2 1h13v16H2z"), (BLUE, "M9 7h13v16H9z")];
     pub const ZIP: Drawing = &[(0xF0C07A, "M5 3h14l3 6H2z"), (0xCC8C3E, "M2 9h20v13H2z"), (0x8A5216, "M10 3h4v11h-4z")];
     pub const UNZIP: Drawing = &[(0xCC8C3E, "M2 12h20v11H2z"), (GREEN, "M9.5 10V7H6l6-7 6 7h-3.5v3z")];
+    pub const BACK: Drawing = &[(STEEL, "M3 11h18l-2 12H5z"), (GREEN, "M9.500 17V8H6l6-7 6 7h-3.500v9z")];
     pub const ADDRESS: Drawing = &[(BLUE, "M2 4h20v4H2zM2 10.5h20v4H2zM2 17h12v4H2z")];
     pub const DELETE: Drawing = &[(RED, "M4 8h16l-2 15H6z"), (0xA31510, "M2 3h7V1h6v2h7v4H2z")];
     pub const FIND: Drawing = &[(BLUE, "M1 9.5a8.5 8.5 0 1 1 17 0a8.5 8.5 0 1 1-17 0zM5 9.5a4.5 4.5 0 1 1 9 0a4.5 4.5 0 1 1-9 0z"), (AMBER, "M13.5 16.5l3-3 7 7-3 3z")];

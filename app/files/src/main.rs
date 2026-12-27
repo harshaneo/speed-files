@@ -10,6 +10,8 @@ mod cause;
 mod compare;
 mod crash;
 mod details;
+mod diary;
+mod net;
 mod draw;
 mod drawings;
 mod elsewhere;
@@ -22,9 +24,12 @@ mod kinds;
 mod know;
 mod items;
 mod more;
+mod number;
 mod one;
 mod page;
+mod past;
 mod panel;
+mod pasted;
 mod read;
 mod say;
 mod shape;
@@ -38,7 +43,7 @@ use hands::{Do, Hands};
 use page::{Filter, Page, Place, Search, Sort, View};
 use speed_change::{Job, Progress, Rules, Step, is_in, join, name_of, parent};
 use speed_base::index::{FOLDER, Id, Index, LINK, TOP};
-use speed_base::shelf::{Keeping, Shelf};
+use speed_base::shelf::{Keeping, Sticks, Shelf};
 use speed_base::windows::leads_to;
 use speed_window::wide;
 use speed_window::{App, Bell, Button, Contrast, Event, Fate, Heard, Held, Load, Paint, Part, Pictures, Pointer, Rect, Role, Thing, Touch, Window, Words, contrast_wanted, copy_text, dark_wanted, key, motion_wanted, open_window, paste_text, run_file, start_of_text};
@@ -296,6 +301,8 @@ impl Pane {
         let around: Vec<(usize, Id)> = if walks { (self.held.saturating_sub(8)..self.page.rows.len().min(self.held + 9)).filter(|&n| n != self.held).filter_map(|n| Some((n, now(&self.page.rows[n])?))).collect() } else { Vec::new() };
         self.asked = asked;
         let was = self.held;
+        // Something that is gone is in no list, so it is known by where it was.
+        let gone = self.gone(&[]).filter(|_| self.wish.is_none()).map(|g| (g.path.clone(), g.seen));
         let before_this = std::mem::take(&mut self.page);
         self.page = page::make(shelf, index, view, &mut self.place, typed, by, self.filter, Some(&before_this));
         self.page.put_labels(index, view, &self.place, typed.is_some());
@@ -322,6 +329,13 @@ impl Pane {
         self.anchor = anchor.and_then(|id| self.page.rows.iter().position(|r| r.id == id));
         self.recount(index);
         self.hold_again(index, keep, on);
+        if let Some((path, seen)) = gone {
+            let all = || self.page.rows.iter().enumerate().filter_map(|(n, r)| Some((n, self.page.extras[r.extra?].gone.as_deref()?))).filter(|(_, g)| g.path == path);
+            // The same path may have gone more than once.
+            if let Some(row) = all().find(|(_, g)| g.seen == seen).or_else(|| all().next()).map(|(n, _)| n) {
+                self.held = row;
+            }
+        }
         if same && self.wish.is_none() && !around.is_empty() {
             let places: HashMap<Id, usize> = self.page.rows.iter().enumerate().map(|(n, r)| (r.id, n)).collect();
             let moved = around.iter().filter_map(|(n, id)| Some(*places.get(id)? as isize - *n as isize)).collect();
@@ -487,6 +501,10 @@ struct Files {
     /// Tabs that were closed, the last one at the end, and where each of them was.
     shut: Vec<(usize, Tab)>,
     keeper: Arc<Keeper>,
+    /// Opened from another window with one thing in it. The tabs of the first one are kept, not these.
+    guest: bool,
+    /// How far the wheel was turned with Ctrl, for the next shape.
+    pinch: f32,
     /// The other tabs are from last time, and it is not known yet whether their folders are still there.
     unsure: bool,
     look: Look,
@@ -543,23 +561,25 @@ struct Files {
 
 impl Files {
     /// Starts with the tabs from last time, and with `place` in front if there is one.
-    fn new(window: Window, place: Option<Place>) -> Files {
+    fn new(window: Window, place: Option<Place>, guest: bool) -> Files {
         let bell: Bell = window.bell();
-        let (tabs, tab) = first_tabs(tabs::load(), place);
+        let (tabs, tab) = first_tabs(tabs::load().filter(|_| !guest), place);
         let look = kept_look();
         let wishes = kept::Wishes::load();
-        let folded = wishes.folded;
+        let (folded, heed) = (wishes.folded, !wishes.forgets);
         let first = wishes.pins.iter().filter(|p| !elsewhere::is_far(p)).cloned().collect();
         let mut files = Files {
             window,
             view: View::new(wishes, move || bell.ring()),
-            shelf: Shelf::open(None, Some(Keeping { load: kept::load, save: kept::save, first }), move || bell.ring()),
+            shelf: Shelf::open(None, Some(Keeping { load: kept::load, save: kept::save, first, heed, sticks: Some(Sticks { load: kept::load_stick, save: kept::save_stick }) }), move || bell.ring()),
             glance: glance::Glance::new(move || bell.ring()),
             pictures: Pictures::new(bell),
             tabs,
             tab,
             shut: Vec::new(),
             keeper: Arc::new(Keeper::start()),
+            guest,
+            pinch: 0.0,
             unsure: true,
             look,
             dark: dark_wanted(),
@@ -594,6 +614,9 @@ impl Files {
             talk: None,
             shown: None,
         };
+        files.view.diary.open(files.shelf.clone(), files.view.net.clone(), move || bell.ring());
+        let bell = files.window.bell();
+        files.view.net.open(files.shelf.clone(), move || bell.ring());
         files.arrived();
         files
     }
@@ -653,6 +676,9 @@ impl Files {
 
     /// Remembers the tabs for the next start.
     fn keep_tabs(&self, anyway: bool) {
+        if self.guest {
+            return;
+        }
         let drives = self.shelf.drives();
         let stays = |path: &[u16]| drives.iter().any(|d| !d.can_leave && path.starts_with(&[d.letter as u16, 58]));
         self.keeper.keep(tabs::pack(&self.tabs, self.tab, stays), anyway);
@@ -721,6 +747,24 @@ impl Files {
         }
     }
 
+    /// The wheel with Ctrl makes things bigger or smaller, as it does in every other app.
+    fn pinch(&mut self, pane: usize, by: f32) {
+        const ORDER: [Shape; 4] = [Shape::List, Shape::Tiles, Shape::Big, Shape::One];
+        self.pinch = if self.pinch * by < 0.0 { by } else { self.pinch + by };
+        if self.pinch.abs() < 1.0 {
+            return;
+        }
+        let bigger = self.pinch < 0.0;
+        self.pinch = 0.0;
+        self.turn_to(pane);
+        let now = ORDER.iter().position(|s| *s == self.me().lay.shape).unwrap_or(0);
+        let next = if bigger { now + 1 } else { now.wrapping_sub(1) };
+        if let Some(shape) = ORDER.get(next).filter(|s| **s != Shape::One || (self.me().page.body == page::Body::List && !matches!(self.me().place, Place::Gone(_)))) {
+            self.act(Act::Shape(pane, *shape), Held::default());
+        }
+        self.window.redraw();
+    }
+
     /// Takes a row in the hand. Nothing else changes.
     fn hold(&mut self, pane: usize, row: usize) {
         self.turn_to(pane);
@@ -745,6 +789,13 @@ impl Files {
 
     fn open_row(&mut self, pane: usize, row: usize, new_tab: bool) {
         let page = &self.tabs[self.tab].panes[pane].page;
+        if let Some(gone) = page.extra(row).and_then(|extra| extra.gone.as_deref()).cloned() {
+            return match &gone.fate {
+                diary::Now::Here(at) => self.show_folder(at.clone(), new_tab),
+                diary::Now::Bin(_) | diary::Now::Net(_) => self.ask_put_back(gone),
+                diary::Now::Lost => self.do_to(Do::WasIn, vec![gone.path]),
+            };
+        }
         if let Some(extra) = page.extra(row) {
             let place = extra.place.clone();
             return if new_tab { self.open_tab(place) } else { self.go(place) };
@@ -1548,7 +1599,10 @@ impl Files {
                     self.end_find();
                 } else if !self.said.is_empty() {
                     self.said.clear();
-                } else if self.hands.carry.take().is_none() && !self.me().back.is_empty() {
+                } else if self.hands.carry.take().is_some() {
+                } else if self.window.covers_all() {
+                    self.window.cover_all();
+                } else if !self.me().back.is_empty() {
                     self.step(true);
                 }
             }
@@ -1612,6 +1666,7 @@ impl Files {
             // While there are words to delete, or an address is typed, this key never touches a file.
             (key::DELETE, _) if again && !typing => {}
             (key::DELETE, _) if !again && (!typing || !self.me().picked.is_empty() && !self.me().addressing && !self.me().field.has_after()) => self.do_it(Do::Delete),
+            (0x41, true) if held.shift && !(typing && self.me().addressing) => self.do_it(Do::PickRest), // A
             (0x41, true) if !typing || empty && !self.me().addressing => self.do_it(Do::PickAll), // A
             (0x43, true) if held.shift => self.do_it(Do::CopyPath), // C
             (0x43 | 0x58, true) if self.me().field.marked().is_empty() && !(typing && self.me().addressing) => self.take(k == 0x43), // C and X
@@ -1620,7 +1675,10 @@ impl Files {
             (0x5A | 0x59, true) if typing && self.me().addressing => {} // nobody means a file with it there
             (0x5A, true) => self.do_it(if held.shift { Do::Redo } else { Do::Undo }), // Z
             (0x59, true) => self.do_it(Do::Redo), // Y
-            (0x4E, true) if held.shift => self.do_it(Do::NewFolder), // N
+            (0x4E, true) => self.do_it(if held.shift { Do::NewFolder } else { Do::NewWindow }), // N
+            (key::F11, _) => self.window.cover_all(),
+            (0x50, true) => self.do_it(Do::Print), // P
+            (0x52, true) => self.do_it(Do::Turn(!held.shift)), // R
             (key::BACKSPACE, _) if empty => {
                 if !again && !self.me().addressing {
                     self.step(true);
@@ -1985,7 +2043,7 @@ impl App for Files {
                 self.pressed = None;
                 self.drag_lost();
             }
-            Event::Wheel { x, y, by } => {
+            Event::Wheel { x, y, by, held } => {
                 self.by_keys = false;
                 if self.is_talking() {
                     return self.talk_wheel(by);
@@ -2007,6 +2065,9 @@ impl App for Files {
                     return self.window.redraw();
                 }
                 let pane = self.spots.iter().find(|(r, act)| matches!(act, Act::Pane(_)) && r.has(x, y)).and_then(|s| Files::pane_of(s.1)).unwrap_or(self.at());
+                if held.ctrl {
+                    return self.pinch(pane, by);
+                }
                 let motion = self.motion;
                 if self.tabs[self.tab].panes.get(pane).is_some_and(|p| p.lay.shape == Shape::One) {
                     self.turn_to(pane);
@@ -2155,14 +2216,21 @@ fn first_tabs(last: Option<(Vec<Tab>, usize)>, place: Option<Place>) -> (Vec<Tab
     (tabs, last)
 }
 
+/// No path can start like this.
+pub const NEW_WINDOW: &str = "*new";
+
 fn main() {
     if std::env::args_os().nth(1).is_some_and(|word| word == more::WORD) {
         use std::os::windows::ffi::OsStrExt;
         return more::help(std::env::args_os().skip(2).map(|p| p.encode_wide().collect()).collect());
     }
+    if std::env::args_os().nth(1).is_some_and(|word| word == past::WORD) {
+        return past::help(&std::env::args_os().nth(2).unwrap_or_default().to_string_lossy());
+    }
     crash::watch();
-    // `speed-files C:\Some folder` starts there.
-    let place = std::env::args_os().nth(1).map(|at| {
+    // `speed-files C:\Some folder` starts there, and with this word before it, with nothing but that.
+    let guest = std::env::args_os().nth(1).is_some_and(|word| word == NEW_WINDOW);
+    let place = std::env::args_os().nth(1 + guest as usize).map(|at| {
         use std::os::windows::ffi::OsStrExt;
         let mut at: Vec<u16> = at.encode_wide().collect();
         while at.last().is_some_and(|c| [92, 47, 34].contains(c)) {
@@ -2172,13 +2240,14 @@ fn main() {
     });
     let mut ours = None;
     open_window("Speed Files", [1240.0, 860.0], [480.0, 420.0], |window| {
-        let files = Files::new(window, place);
-        ours = Some((files.shelf.clone(), files.keeper.clone()));
+        let files = Files::new(window, place, guest);
+        ours = Some((files.shelf.clone(), files.keeper.clone(), files.view.diary.clone()));
         Box::new(files)
     });
     // The window is gone by now, so nobody waits for this.
-    if let Some((shelf, keeper)) = ours {
+    if let Some((shelf, keeper, diary)) = ours {
         keeper.finish();
+        diary.put_away(&shelf);
         shelf.put_away();
     }
 }
@@ -2458,6 +2527,65 @@ mod tests {
             // Nothing is said about the folder that was asked about itself.
             assert_eq!(show(Place::Hollow(wide(room.join("Old").join("empty").to_str().unwrap()))), ["in it"]);
         }
+        drop(index);
+        std::fs::remove_dir_all(&room).unwrap();
+    }
+
+    #[test]
+    fn what_is_gone_is_shown() {
+        use diary::{Gone, Now, Seen};
+        let room = std::env::temp_dir().join(format!("speed-files-test-gone-{}", std::process::id()));
+        std::fs::create_dir_all(room.join("Work")).unwrap();
+        std::fs::write(room.join("Work/plan.txt"), "x").unwrap();
+        let shelf = Shelf::open(Some(vec![room.to_str().unwrap().into()]), None, || {});
+        while shelf.is_counting() || shelf.is_checking() {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let at = |way: &str| wide(room.join(way).to_str().unwrap());
+        let view = View::new(kept::Wishes::default(), || {});
+        let index = shelf.index.read().unwrap();
+        let mut pane = Pane::new(Place::Gone(Vec::new()));
+        pane.refresh(&shelf, &index, &view);
+        assert_eq!(pane.page.body, page::Body::Empty("Looking for what went away."));
+
+        let bin = |way: &str| Now::Bin(speed_change::Step::Binned { from: at(way), bin: at(r"$Recycle.Bin\S\$R1.txt") });
+        let day = 24 * 3600 * 10_000_000;
+        let today = speed_base::windows::now();
+        let gone = vec![Gone::made_up(at(r"Work\plan old.txt"), bin(r"Work\plan old.txt"), today), Gone::made_up(at(r"Else\plan.txt"), Now::Here(at(r"Work\plan.txt")), today - 40 * day), Gone::made_up(at(r"Work\draft plan.txt"), Now::Here(at(r"Work\plan.txt")), today - 40 * day), Gone::made_up(at(r"Else\list.txt"), Now::Lost, today - 41 * day)];
+        view.diary.show(Seen { start: today - 50 * day, gone, along: Vec::new() });
+        let rows = |pane: &Pane| pane.page.extras.iter().map(|e| format!("{}: {}", String::from_utf16_lossy(&e.name), e.what)).collect::<Vec<_>>();
+        pane.refresh(&shelf, &index, &view);
+        assert_eq!(rows(&pane), ["plan old.txt: in the bin", "plan.txt: now in Work", "draft plan.txt: now called plan.txt", "list.txt: not found"]);
+        assert!(pane.page.groups.len() >= 2 && pane.page.groups[0].name == "Today" && pane.page.about.starts_with("4 things moved or went. Remembered since "));
+
+        // The hand stays on its thing when something else goes.
+        (pane.held, pane.touched) = (3, true);
+        let mut more = (*view.diary.seen().unwrap()).gone.clone();
+        more.insert(0, Gone::made_up(at("new.txt"), Now::Lost, today));
+        view.diary.show(Seen { start: today, gone: more, along: Vec::new() });
+        pane.refresh(&shelf, &index, &view);
+        assert_eq!((pane.held, pane.gone(&[]).unwrap().path.clone()), (4, at(r"Else\list.txt")));
+        assert_eq!((pane.gone(&[at("new.txt")]).is_some(), pane.gone(&[at("other.txt")]).is_none()), (true, true));
+
+        // Only from one folder, and only with that name.
+        let mut pane = Pane::new(Place::Gone(at("Else")));
+        pane.refresh(&shelf, &index, &view);
+        assert_eq!(rows(&pane), ["plan.txt: now in Work", "list.txt: not found"]);
+        pane.field.put(&wide("LIS"));
+        pane.refresh(&shelf, &index, &view);
+        assert_eq!((rows(&pane), &pane.page.about[..]), (vec!["list.txt: not found".to_string()], "1 thing by that name"));
+
+        // When anything is looked for, what has another name now or is gone stands below what was found.
+        let mut pane = Pane::new(Place::Home);
+        pane.field.put(&wide("plan"));
+        pane.refresh(&shelf, &index, &view);
+        assert_eq!((pane.page.rows.len(), rows(&pane)), (3, vec!["plan old.txt: in the bin".to_string(), "draft plan.txt: now called plan.txt".into()]));
+        assert_eq!(pane.page.groups.iter().map(|g| (&g.name[..], g.from)).collect::<Vec<_>>(), [("Best first", 0), ("Not there any more", 1)]);
+        let mut pane = Pane::new(Place::Home);
+        pane.field.put(&wide("list"));
+        pane.refresh(&shelf, &index, &view);
+        assert_eq!((rows(&pane), &pane.page.body), (vec!["list.txt: not found".to_string()], &page::Body::List));
+        assert_eq!(pane.page.groups.iter().map(|g| (&g.name[..], g.from)).collect::<Vec<_>>(), [("Not there any more", 0)]);
         drop(index);
         std::fs::remove_dir_all(&room).unwrap();
     }

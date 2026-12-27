@@ -19,7 +19,7 @@ pub fn pack(tabs: &[Tab], now: usize, stays: impl Fn(&[u16]) -> bool) -> Vec<u16
     let may = |pane: &Pane| match &pane.place {
         Place::At(at) => stays(at),
         Place::Compare(at, ..) => stays(at),
-        Place::Biggest(at) | Place::Twice(at) | Place::Hollow(at) => at.is_empty() || stays(at),
+        Place::Biggest(at) | Place::Twice(at) | Place::Hollow(at) | Place::Gone(at) => at.is_empty() || stays(at),
         Place::Zip(..) => false,
         Place::Home | Place::JustUsed | Place::Label(_) => true,
     };
@@ -40,7 +40,7 @@ pub fn pack(tabs: &[Tab], now: usize, stays: impl Fn(&[u16]) -> bool) -> Vec<u16
             let place = match &pane.place {
                 Place::At(at) if stays(at) => at.clone(),
                 // It opens as the folder it is about.
-                Place::Biggest(at) | Place::Twice(at) | Place::Hollow(at) | Place::Compare(at, ..) if !at.is_empty() && stays(at) => at.clone(),
+                Place::Biggest(at) | Place::Twice(at) | Place::Hollow(at) | Place::Gone(at) | Place::Compare(at, ..) if !at.is_empty() && stays(at) => at.clone(),
                 Place::JustUsed => wide("used"),
                 _ => wide("home"),
             };

@@ -7,11 +7,13 @@
 pub mod find;
 pub mod index;
 pub mod kept;
+pub mod lost;
 pub mod names;
 mod office;
 pub mod order;
 pub mod packs;
 mod pdf;
+pub mod recent;
 pub mod scan;
 pub mod shelf;
 mod seven;
