@@ -3,10 +3,11 @@
 
 use crate::Files;
 use crate::hands::text;
+use crate::kinds::{Kind, kind};
 use speed_base::windows::sort_key;
 use speed_change::paper::{Leaf, inks, pages_of};
 use speed_change::{Job, Maker, New, Path, Progress, Why, name_of, names, notes, parent, read_whole};
-use speed_window::{Made, Shape, picture_about, picture_as, wide};
+use speed_window::{Made, Recipe, Shape, Shots, Sound, picture_about, picture_as, wide};
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 
@@ -20,6 +21,16 @@ pub enum Into {
     Jpg,
     Png,
     Pdf,
+    /// Only the sound of a film or a song.
+    Mp3,
+}
+
+/// How good that is, in bits a second. Hardly anybody hears a difference to more.
+pub const MP3: u32 = 256_000;
+
+/// A film, or a song that is something else so far.
+pub fn can_be_mp3(name: &[u16]) -> bool {
+    matches!(kind(&text(name)), Kind::Video | Kind::Music) && !matches!(&end_of(name)[..], "mp3" | "mid")
 }
 
 /// The end of a name in small letters.
@@ -34,17 +45,20 @@ pub fn is_picture(name: &[u16]) -> bool {
 
 /// What these can become that they are not already.
 pub fn ways(what: &[Path]) -> Vec<Into> {
+    if what.iter().all(|p| can_be_mp3(name_of(p))) {
+        return vec![Into::Mp3];
+    }
     let ends: Vec<String> = what.iter().map(|p| end_of(name_of(p))).collect();
     let not = |all: &[&str]| ends.iter().any(|e| !all.contains(&&e[..]));
     [(Into::Jpg, not(&["jpg", "jpeg", "jpe", "jfif"])), (Into::Png, not(&["png"])), (Into::Pdf, true)].into_iter().filter(|w| w.1).map(|w| w.0).collect()
 }
 
-fn with_end(name: &[u16], end: &str) -> Path {
+pub fn with_end(name: &[u16], end: &str) -> Path {
     [&name[..names::ending_at(name, false)], &wide(end)].concat()
 }
 
 /// Why Windows could not read it.
-fn unread(path: &[u16]) -> Why {
+pub fn unread(path: &[u16]) -> Why {
     match &end_of(name_of(path))[..] {
         "heic" | "heif" => Why::FromShop("the HEVC Video Extensions"),
         "avif" => Why::FromShop("the free AV1 Video Extension"),
@@ -94,6 +108,11 @@ pub fn by_name(what: &mut [Path]) {
 
 impl Files {
     pub fn turn_into(&mut self, mut what: Vec<Path>, into: Into) {
+        if into == Into::Mp3 {
+            what.retain(|p| can_be_mp3(name_of(p)));
+            let news = what.iter().map(|p| New { from: p.clone(), into: parent(p).unwrap_or(p).to_vec(), name: with_end(name_of(p), ".mp3"), dated: true }).collect();
+            return self.order(crate::trim::film_job(news, Recipe { part: None, seen: Shots::Gone, heard: Sound::Mp3(MP3) }));
+        }
         what.retain(|p| is_picture(name_of(p)));
         let Some(first) = what.first().cloned() else { return };
         let folder = parent(&first).unwrap_or(&first).to_vec();
@@ -102,7 +121,7 @@ impl Files {
             // Those that are of this kind already are left out.
             what.retain(|p| ways(std::slice::from_ref(p)).contains(&into));
             let news = what.iter().map(|p| New { from: p.clone(), into: parent(p).unwrap_or(p).to_vec(), name: with_end(name_of(p), end), dated: true }).collect();
-            let by = Maker(Arc::new(move |n, progress: &Progress| one(&what[n], shape, progress)));
+            let by = Maker::Bytes(Arc::new(move |n, progress: &Progress| one(&what[n], shape, progress)));
             return self.order(Job::Make { what: news, folder: None, by });
         }
         let size: u64 = what.iter().filter_map(|p| std::fs::metadata(text(p)).ok()).map(|m| m.len()).sum();
@@ -112,7 +131,7 @@ impl Files {
         by_name(&mut what);
         let name = if what.len() == 1 { with_end(name_of(&first), ".pdf") } else { wide("Photos.pdf") };
         let new = New { from: what[0].clone(), into: folder, name, dated: false };
-        let by = Maker(Arc::new(move |_, progress: &Progress| {
+        let by = Maker::Bytes(Arc::new(move |_, progress: &Progress| {
             let go_on = || !progress.stop.load(Relaxed);
             let (mut rest, mut ready) = (what.iter(), Vec::new().into_iter());
             pages_of(|| {

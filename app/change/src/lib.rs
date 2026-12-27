@@ -118,9 +118,15 @@ pub struct New {
     pub dated: bool,
 }
 
-/// Makes the bytes of the file with this number.
+/// Makes the file with this number.
 #[derive(Clone)]
-pub struct Maker(pub Arc<dyn Fn(usize, &Progress) -> Result<Vec<u8>, Why> + Send + Sync>);
+pub enum Maker {
+    /// Its bytes.
+    Bytes(Arc<dyn Fn(usize, &Progress) -> Result<Vec<u8>, Why> + Send + Sync>),
+    /// Those that can be too big for the memory are written where it says, under a name that nothing has yet. What it
+    /// gives back is written there for it.
+    File(Arc<dyn Fn(usize, &Path, &Progress) -> Result<Option<Vec<u8>>, Why> + Send + Sync>),
+}
 
 impl std::fmt::Debug for Maker {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -130,7 +136,11 @@ impl std::fmt::Debug for Maker {
 
 impl PartialEq for Maker {
     fn eq(&self, other: &Maker) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
+        match (self, other) {
+            (Maker::Bytes(a), Maker::Bytes(b)) => Arc::ptr_eq(a, b),
+            (Maker::File(a), Maker::File(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
     }
 }
 
@@ -229,6 +239,10 @@ pub enum Why {
     CannotRead,
     /// It needs a password, or whoever made it wants it to stay as it is.
     Protected,
+    /// A film or a song that is broken, or of a kind that Windows cannot read here.
+    CannotPlay,
+    /// It cannot get as small as it should without getting useless.
+    CannotShrink,
     /// More than fits into memory.
     TooBig,
     /// Windows needs this from Microsoft's shop first.
@@ -313,7 +327,7 @@ impl Progress {
     }
 
     /// Waits here for as long as the job is paused. False if it was stopped, which also ends a pause.
-    fn goes_on(&self) -> bool {
+    pub fn goes_on(&self) -> bool {
         while self.pause.load(Relaxed) && !self.stop.load(Relaxed) {
             std::thread::sleep(Duration::from_millis(30));
         }
@@ -653,8 +667,11 @@ const BIGGEST_PHOTO: u64 = 1 << 30;
 
 /// Writes a whole file next to this one, under a name that says it is not finished, and reads it again to be sure.
 fn put_beside(path: &Path, bytes: &[u8], date: std::time::SystemTime) -> Result<Path, Why> {
+    put_at(half_name(&parent(path).ok_or(Why::Drive)?.to_vec(), name_of(path)), bytes, date)
+}
+
+fn put_at(half: Path, bytes: &[u8], date: std::time::SystemTime) -> Result<Path, Why> {
     let wrong = |e: std::io::Error| why(number(&e));
-    let half = half_name(&parent(path).ok_or(Why::Drive)?.to_vec(), name_of(path));
     let mut to = fs::File::options().write(true).create_new(true).open(file(&half)).map_err(wrong)?;
     let written = to.write_all(bytes).and_then(|()| to.sync_all()).and_then(|()| to.set_modified(date)).and_then(|()| fs::read(file(&half)));
     drop(to);
@@ -1108,10 +1125,25 @@ fn make(what: &[New], folder: Option<&(Path, Vec<u16>)>, by: &Maker, progress: &
             let n = next.fetch_add(1, Relaxed);
             let Some(one) = what.get(n) else { break };
             progress.begin(&one.from);
-            let made = by.0(n, progress).and_then(|bytes| if progress.stop.load(Relaxed) { Err(Why::Stopped) } else { Ok(bytes) }).and_then(|bytes| {
-                let date = fs::metadata(file(&one.from)).ok().filter(|_| one.dated).and_then(|m| m.modified().ok()).unwrap_or_else(std::time::SystemTime::now);
-                put_beside(&join(own.as_ref().unwrap_or(&one.into), &one.name), &bytes, date)
-            });
+            let date = || fs::metadata(file(&one.from)).ok().filter(|_| one.dated).and_then(|m| m.modified().ok()).unwrap_or_else(std::time::SystemTime::now);
+            let into = own.as_ref().unwrap_or(&one.into);
+            let made = match by {
+                Maker::Bytes(by) => by(n, progress).and_then(|bytes| if progress.stop.load(Relaxed) { Err(Why::Stopped) } else { put_beside(&join(into, &one.name), &bytes, date()) }),
+                Maker::File(by) => {
+                    // Two of them can have the same name, and are made at the same time. So each has a number of its own.
+                    let half = (n as u32 + 1..).map(|n| join(into, &names::unfinished(&one.name, n))).find(|half| fs::symlink_metadata(file(half)).is_err());
+                    let half = half.unwrap_or_else(|| half_name(into, &one.name));
+                    let made = by(n, &half, progress).and_then(|bytes| match bytes {
+                        _ if progress.stop.load(Relaxed) => Err(Why::Stopped),
+                        Some(bytes) => put_at(half.clone(), &bytes, date()),
+                        None => fs::File::options().write(true).open(file(&half)).and_then(|f| f.sync_all().and_then(|()| f.set_modified(date()))).map_err(|e| why(number(&e))).map(|()| half.clone()),
+                    });
+                    if made.is_err() {
+                        let _ = patiently(|| fs::remove_file(file(&half)).map_err(|e| number(&e)));
+                    }
+                    made
+                }
+            };
             results.lock().unwrap().push((n, made));
             progress.files.fetch_add(1, Relaxed);
         }

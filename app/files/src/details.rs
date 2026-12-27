@@ -22,7 +22,7 @@ pub fn at(time: u64) -> String {
 }
 
 /// 1:02:03, or 3:24
-fn long(tenths_of_micro: u64) -> String {
+pub fn long(tenths_of_micro: u64) -> String {
     let s = tenths_of_micro.div_ceil(10_000_000);
     if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) } else { format!("{}:{:02}", s / 60, s % 60) }
 }

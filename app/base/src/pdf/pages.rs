@@ -169,9 +169,14 @@ struct Layers {
     off: Vec<usize>,
 }
 
+/// Another JPEG for this one, with how wide and high it is. None leaves it as it is.
+pub type Swap = Box<dyn Fn(&[u8]) -> Option<(Vec<u8>, u32, u32)>>;
+
 /// Puts a new PDF together, one old one after the other.
 #[derive(Default)]
 pub struct Builder {
+    /// Every photo in it goes through this, if it is there.
+    pub swap: Option<Swap>,
     all: Vec<Done>,
     pages: Vec<usize>,
     marks: Vec<Mark>,
@@ -335,7 +340,22 @@ impl<'a> Copier<'_, 'a> {
             let mut stream = false;
             if let Some((Thing::Dict(all), bytes)) = self.pdf.raw(id) {
                 out.extend(b"<<");
-                self.inside(&all, &["Length"], &mut out);
+                // Photos lie in it as whole JPEG files. Not those with inks for printing, and not those that are masks.
+                let says = |name: &str, what: &str| all.iter().any(|a| a.0 == name.as_bytes() && matches!(self.pdf.get(&a.1), ref t if t.is(what) || matches!(t, Thing::List(l) if l.len() == 1 && self.pdf.get(&l[0]).is(what))));
+                // And none whose colours are numbers of a list, or are written in a way of their own.
+                let get = |name: &str| all.iter().find(|a| a.0 == name.as_bytes()).map(|a| self.pdf.get(&a.1));
+                let own = |t: &Thing| matches!(self.pdf.get(t), Thing::Dict(d) if d.iter().any(|a| a.0 == b"ColorTransform"));
+                let odd = matches!(get("ColorSpace"), Some(Thing::List(l)) if l.first().is_some_and(|f| self.pdf.get(f).is("Indexed")))
+                    || matches!(get("Mask"), Some(Thing::List(_)))
+                    || get("DecodeParms").is_some_and(|p| own(&p) || matches!(&p, Thing::List(l) if l.iter().any(own)));
+                let new = self.to.swap.as_ref().filter(|_| !odd && says("Subtype", "Image") && says("Filter", "DCTDecode")).and_then(|swap| swap(bytes)).filter(|new| new.0.len() < bytes.len());
+                if let Some((_, wide, high)) = &new {
+                    self.inside(&all, &["Length", "Width", "Height"], &mut out);
+                    let _ = write!(out, "/Width {wide} /Height {high}");
+                } else {
+                    self.inside(&all, &["Length"], &mut out);
+                }
+                let bytes = new.as_ref().map_or(bytes, |new| &new.0);
                 let _ = write!(out, "/Length {}>>\nstream\n", bytes.len());
                 out.extend(bytes);
                 out.extend(b"\nendstream");

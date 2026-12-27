@@ -256,7 +256,11 @@ mod reader;
 
 #[path = "photo/windows.rs"]
 mod photo;
-pub use photo::{picture_about, picture_as};
+pub use photo::{picture_about, picture_as, picture_small};
+
+#[path = "film/windows.rs"]
+mod film;
+pub use film::{film_about, film_made_up, film_make, film_start};
 
 #[path = "more/windows.rs"]
 mod more;
@@ -2479,7 +2483,8 @@ pub struct Want {
     pub time: u64,
     /// The longest side, in dots of the screen.
     pub size: u32,
-    /// Of a PDF: which page, and how often it is turned to the right by a quarter. None is the usual picture of a file.
+    /// Of a PDF: which page, and how often it is turned to the right by a quarter. Of a film: the thousandth of a second
+    /// at which it is seen, and 1 if one a little before it will do. None is the usual picture of a file.
     pub page: Option<(u32, u8)>,
 }
 
@@ -2579,6 +2584,9 @@ static NEXT: AtomicU64 = AtomicU64::new(1);
 
 fn fetch(want: &Want) -> Option<Picture> {
     let pdf = want.path.len() > 4 && String::from_utf16_lossy(&want.path[want.path.len() - 4..]).eq_ignore_ascii_case(".pdf");
+    if let Some((at, near)) = want.page.filter(|_| !pdf) {
+        return film::film_picture(&want.path, u64::from(at) * 10_000, want.size, near == 1);
+    }
     if let Some((_, turns)) = want.page {
         return first_page(want).map(|p| (0..turns % 4).fold(p, |p, _| turned(p)));
     }

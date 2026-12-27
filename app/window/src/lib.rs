@@ -6,7 +6,7 @@
 mod shape;
 mod windows;
 
-pub use windows::{picture_about, picture_as, Bell, Contrast, Paint, Picture, Pictures, Pointer, Want, Window, Words, contrast_wanted, extras_of, facts_of, seal_of, Shield, guards, unlisted_guard, virus_list_date, let_in_front, Copied, print_file, ask_admin, run_as_admin, run_with_right, copy_files, copy_text, dark_wanted, fonts_from, forget_files, has_files, has_picture, has_text, motion_wanted, open_window, leave, open_with, paste_files, paste_picture, paste_text, put_on_desktop, run_file, start_of_text, when_it_breaks};
+pub use windows::{film_about, film_made_up, film_make, film_start, picture_about, picture_as, picture_small, Bell, Contrast, Paint, Picture, Pictures, Pointer, Want, Window, Words, contrast_wanted, extras_of, facts_of, seal_of, Shield, guards, unlisted_guard, virus_list_date, let_in_front, Copied, print_file, ask_admin, run_as_admin, run_with_right, copy_files, copy_text, dark_wanted, fonts_from, forget_files, has_files, has_picture, has_text, motion_wanted, open_window, leave, open_with, paste_files, paste_picture, paste_text, put_on_desktop, run_file, start_of_text, when_it_breaks};
 
 /// What a picture is turned into.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -27,6 +27,62 @@ pub struct Made {
     pub pages: u32,
     /// The colours it means (an ICC profile). Empty if they are the usual ones.
     pub colours: Vec<u8>,
+}
+
+/// What is known of a film or a song. Times are in tenths of a microsecond, as Windows counts them.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Film {
+    /// As it is seen. Zero if there are no pictures in it.
+    pub wide: u32,
+    pub high: u32,
+    pub long: u64,
+    pub sound: bool,
+    /// So many bits a second for the pictures, if the file says so, and so many pictures a second.
+    pub bits: u32,
+    pub rate: f64,
+    /// Its pictures can go into a new file just as they are.
+    pub keeps: bool,
+    /// Windows can read its pictures here.
+    pub reads: bool,
+}
+
+/// Why it did not work with a film.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FilmNo {
+    /// Broken, or of a kind that this Windows cannot read.
+    CannotRead,
+    NoRoom,
+    Stopped,
+    Other(u32),
+}
+
+/// What happens to the pictures of a film.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shots {
+    /// They go into the new one as they are. Then it can only start at certain pictures.
+    Same,
+    /// In this size, as it is seen, and with about so many bits a second.
+    New { wide: u32, high: u32, bits: u32 },
+    Gone,
+}
+
+/// And to its sound.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sound {
+    Same,
+    New(u32),
+    /// Only sound, as a file of its own, with up to so many bits a second.
+    Mp3(u32),
+    Gone,
+}
+
+/// How one film becomes another.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Recipe {
+    /// From here to there. None is all of it.
+    pub part: Option<(u64, u64)>,
+    pub seen: Shots,
+    pub heard: Sound,
 }
 
 /// Something that Windows or another app adds to a right click.

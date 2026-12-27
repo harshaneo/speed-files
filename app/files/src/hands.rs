@@ -120,6 +120,10 @@ pub enum Do {
     /// What pictures can become, and one of them.
     Becomes,
     Become(crate::turn::Into),
+    /// Files that are too big for something, and a piece of a film.
+    Fit,
+    CutFilm,
+    Trim(crate::trim::Step),
     /// The pages of a PDF, one of them, and what can be done with them. And several PDFs as one.
     Pages,
     Leaf(usize),
@@ -542,6 +546,8 @@ pub fn reason(why: Why) -> String {
         Why::CannotRead => "this kind of picture cannot be read here, or it is broken".into(),
         Why::FromShop(what) => format!("Windows cannot open this kind of photo here. For most it needs {what} from the Microsoft Store"),
         Why::Protected => "it needs a password, or whoever made it wants it to stay as it is".into(),
+        Why::CannotPlay => "Windows cannot read this film or song here, or it is broken".into(),
+        Why::CannotShrink => "it cannot get that small and still be of use".into(),
         Why::TooBig => "it is bigger than 1 GB".into(),
         Why::Other(n) => format!("Windows says no, with number {n}"),
     }
@@ -1394,6 +1400,17 @@ impl Files {
         if !folder && from.is_none() && what.len() <= crate::turn::MANY && what.iter().all(|p| crate::turn::is_picture(name_of(p))) {
             add(if what.len() == 1 { "Turn it into" } else { "Turn them into" }, "more", Do::Becomes);
         }
+        if !folder && from.is_none() {
+            if one.is_some_and(|p| crate::kinds::kind(&text(name_of(p))) == crate::kinds::Kind::Video && !is_far(p)) {
+                add("Cut a piece out", "", Do::CutFilm);
+            }
+            if what.len() <= crate::turn::MANY && what.iter().all(|p| crate::turn::can_be_mp3(name_of(p))) {
+                add(if what.len() == 1 { "Turn it into" } else { "Turn them into" }, "more", Do::Becomes);
+            }
+            if what.len() <= crate::fit::MANY && what.iter().any(|p| crate::fit::may_shrink(name_of(p))) && what.iter().all(|p| !is_far(p) && !self.is_folder_in(index, i, p)) {
+                add(if what.len() == 1 { "Make it fit" } else { "Make them fit" }, "", Do::Fit);
+            }
+        }
         if !folder && ours && what.iter().all(|p| crate::book::is_pdf(p)) {
             match what.len() {
                 1 => add("Turn, take out or sign pages", "", Do::Pages),
@@ -1808,7 +1825,7 @@ impl Files {
                 Do::Becomes => {
                     use crate::turn::{Into, ways};
                     let many = menu.what.len() > 1;
-                    let name = |w| match w { Into::Jpg => "JPG", Into::Png => "PNG", Into::Pdf if many => "One PDF", Into::Pdf => "PDF" };
+                    let name = |w| match w { Into::Jpg => "JPG", Into::Png => "PNG", Into::Pdf if many => "One PDF", Into::Pdf => "PDF", Into::Mp3 => "MP3, only the sound" };
                     let items = ways(&menu.what).into_iter().map(|w| (name(w).to_string(), "", Do::Become(w))).collect();
                     self.hands.menu = Some(Menu { items, on: self.by_keys.then_some(0), since: Instant::now(), ..menu });
                     self.window.redraw();
@@ -1998,6 +2015,13 @@ impl Files {
                     self.shape_crop(Some(shape));
                 }
             }
+            Do::Fit => self.make_it_fit(what),
+            Do::CutFilm => {
+                if let Some(path) = what.into_iter().next() {
+                    self.open_trim(path);
+                }
+            }
+            Do::Trim(step) => self.trim_step(step),
             Do::CropTurn => self.shape_crop(None),
             Do::CropEnd => self.end_crop(),
             Do::CropSave(over) => {

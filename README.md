@@ -94,6 +94,19 @@ Right-click photos and choose **Turn them into** to make JPG, PNG or a PDF of th
 
 Right-click a PDF and choose **Turn, take out or sign pages**. There you can also make each page its own file. You sign it with your mouse or pen. Pick several PDFs and choose **Join** to make one of them. The PDF itself is never changed: what you make is a new file next to it.
 
+### Too big for an email
+
+Right-click photos, videos, songs or PDFs and choose **Make it fit**. Say how big they may be, all together: from 500 KB for strict forms to 14 MB for an email and 100 MB for chats. Speed Files tells you first what will come of it, and says so if it cannot work. In a PDF only the photos can get smaller. You get new files, and the old ones stay.
+
+### Cut a piece out of a video
+
+Right-click a video and choose **Cut a piece out**. Pull at the two ends under the picture, and save. There are two ways:
+
+- **Without loss** takes the pictures along as they are. Such a piece can only start at some of the pictures, so it may start a little earlier. Speed Files says how much.
+- **Exactly there** starts and ends just where you say. For that the pictures are written anew, which takes longer.
+
+You can also save only its sound as MP3. For a whole video or a song in another format, choose **Turn it into**, then **MP3**. All of this happens on your PC, and what you make is always a new file. Speed Files reads the videos that Windows can read.
+
 ### Send to my phone
 
 Pick files, right-click and choose **Send to my phone**. Point the phone's camera at the square code, and the phone loads them over your Wi-Fi. It needs no app, and nothing goes through the internet. The phone gets only what you picked, and only while the window is open. It is not encrypted, so use it at home and not in a café.
@@ -219,6 +232,8 @@ You can delete that folder at any time while the app is closed. Things you open 
 | `Ctrl` and the wheel | Bigger or smaller |
 | `Ctrl R` `Ctrl Shift R` | Turn a photo right or left |
 | `Ctrl P` | Print |
+| `Left` `Right` | While cutting a video: one second back or forward. With `Shift` a tenth, with `Ctrl` ten seconds |
+| `S` `E` | While cutting a video: start here, end here |
 
 ## Tell us what went wrong
 
@@ -240,6 +255,7 @@ The crash file says where in the code it broke. It does not hold the names of yo
 - **Look further back** with the administrator's yes, and drives that are really pulled out
 - a rule for **When this is plugged in** with a real USB drive
 - **Send to my phone** with a real phone. We only fetched the files on the PC itself
+- videos straight from a phone, and HEVC, MKV, AVI and WMV videos. We cut and shrank only videos we made ourselves
 - HEIC and WebP photos, with Microsoft's extensions for them
 - **Clean up** where Windows asks for permission, and emptying the recycle bin with it
 - the virus check with Windows Defender, and with a real virus. With ESET NOD32 it found the harmless test file

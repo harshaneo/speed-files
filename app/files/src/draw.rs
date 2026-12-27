@@ -207,7 +207,7 @@ impl Scene<'_, '_> {
     /// Something that can be pressed.
     pub fn hear_button(&mut self, r: Rect, act: Act, name: String, on: bool) {
         let (role, on, name) = match act {
-            Act::Sort(..) | Act::Shape(..) | Act::Do(Do::Hidden(_) | Do::CropAs(_)) | Act::For(_, Do::Kind(_) | Do::Time(_) | Do::Inside(_)) => (Role::Choice, Some(on), name),
+            Act::Sort(..) | Act::Shape(..) | Act::Do(Do::Hidden(_) | Do::CropAs(_) | Do::Trim(crate::trim::Step::Same | crate::trim::Step::Exact)) | Act::For(_, Do::Kind(_) | Do::Time(_) | Do::Inside(_)) => (Role::Choice, Some(on), name),
             Act::Tab(_) => (Role::Tab, Some(on), name),
             _ if on => (Role::Button, None, format!("{name}, on")),
             _ => (Role::Button, None, name),
@@ -497,7 +497,9 @@ impl Files {
         for pane in &mut tab.panes {
             pane.read.away();
         }
-        // The photo that is being cut is the one in the hand, or it ends.
+        // The photo or film that is being cut is the one in the hand, or it ends.
+        let time_of_hand = tab.panes[active].card.time;
+        self.trim = self.trim.take().filter(|t| self.big.is_some() && tab.panes[active].card.path.as_ref() == Some(&t.path));
         self.crop = self.crop.take().filter(|c| self.big.is_some() && tab.panes[active].card.path.as_ref() == Some(&c.path));
         if let Some(crop) = &mut self.crop {
             let time = tab.panes[active].card.time;
@@ -509,6 +511,12 @@ impl Files {
             s.room = all;
             s.p.clip(all);
             crop::draw(&mut s, crop, &tab.panes[active], all, &self.pictures);
+            s.p.unclip();
+        } else if let Some(trim) = &mut self.trim {
+            trim.time = time_of_hand;
+            s.room = all;
+            s.p.clip(all);
+            crate::trim::draw(&mut s, trim, &tab.panes[active], all, &self.pictures);
             s.p.unclip();
         } else if let Some(book) = &mut self.book {
             s.room = all;

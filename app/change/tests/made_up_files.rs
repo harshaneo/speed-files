@@ -1366,7 +1366,7 @@ fn made_files_get_free_names_and_keep_the_date() {
     ["1.heic", "2.heic", "bad.heic", "1.jpg"].iter().for_each(|n| room.put(n, n));
     let before = room.all();
     let new = |name: &str| New { from: room.at(&format!("{name}.heic")), into: room.at(""), name: wide(&format!("{name}.jpg")), dated: true };
-    let by = Maker(std::sync::Arc::new(|n, _| [Ok(b"one".to_vec()), Ok(b"two".to_vec()), Err(Why::CannotRead)][n].clone()));
+    let by = Maker::Bytes(std::sync::Arc::new(|n, _| [Ok(b"one".to_vec()), Ok(b"two".to_vec()), Err(Why::CannotRead)][n].clone()));
     let job = Job::Make { what: vec![new("1"), new("2"), new("bad")], folder: None, by: by.clone() };
     let mut history = History::default();
     let done = go(&job, false);
@@ -1383,9 +1383,48 @@ fn made_files_get_free_names_and_keep_the_date() {
     let folder = Some((room.at(""), wide("Pages")));
     let done = go(&Job::Make { what: vec![new("1"), new("2")], folder: folder.clone(), by }, false);
     assert_eq!((done.steps.len(), room.text("Pages/1.jpg"), room.text("Pages/2.jpg")), (3, "one".into(), "two".into()));
-    let none = Maker(std::sync::Arc::new(|_, _| Err(Why::CannotRead)));
+    let none = Maker::Bytes(std::sync::Arc::new(|_, _| Err(Why::CannotRead)));
     assert_eq!(go(&Job::Make { what: vec![new("1")], folder: Some((room.at(""), wide("Nothing"))), by: none }, false).steps, []);
     assert!(!room.file("Nothing").exists());
+}
+
+#[test]
+fn what_writes_its_file_itself_leaves_nothing_half_done() {
+    let room = Room::new("writes");
+    ["a.mov", "b.mov", "c.mov", "a.mp4"].iter().for_each(|n| room.put(n, n));
+    let before = room.all();
+    let new = |n: &str| New { from: room.at(&format!("{n}.mov")), into: room.at(""), name: wide(&format!("{n}.mp4")), dated: true };
+    let what = vec![new("a"), new("b"), new("c")];
+    let at = |half: &Path| std::path::PathBuf::from(String::from_utf16(half).unwrap());
+    // One writes its file, one gives its bytes back, and one fails when half of it is there.
+    let by = Maker::File(std::sync::Arc::new(move |n, half: &Path, _: &Progress| match n {
+        1 => Ok(Some(b"bytes".to_vec())),
+        n => {
+            fs::write(at(half), "half").unwrap();
+            if n == 0 { Ok(None) } else { Err(Why::NoRoom(0, 0)) }
+        }
+    }));
+    let job = Job::Make { what: what.clone(), folder: None, by };
+    let mut history = History::default();
+    let done = go(&job, false);
+    history.keep(&job, &done);
+    assert_eq!(whys(&done), [Why::NoRoom(0, 0)]);
+    assert_eq!((room.text("a.mp4"), room.text("a (2).mp4"), room.text("b.mp4")), ("a.mp4".into(), "half".into(), "bytes".into()));
+    assert_eq!(room.all().len(), before.len() + 2);
+    let date = |n: &str| fs::metadata(room.file(n)).unwrap().last_write_time();
+    assert_eq!(date("a (2).mp4"), date("a.mov"));
+    let undo = history.undo();
+    kept(&mut history, undo, false);
+    assert_eq!(room.all(), before);
+    // Stopped in the middle of the first one.
+    let progress = Progress::default();
+    let by = Maker::File(std::sync::Arc::new(move |_, half: &Path, progress: &Progress| {
+        fs::write(at(half), "half").unwrap();
+        progress.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if progress.goes_on() { Ok(None) } else { Err(Why::Stopped) }
+    }));
+    let done = run(&Job::Make { what, folder: Some((room.at(""), wide("Small"))), by }, &Rules::of_this_pc(), &progress);
+    assert!(done.stopped && room.all() == before, "{done:?}");
 }
 
 #[test]

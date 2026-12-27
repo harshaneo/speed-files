@@ -25,6 +25,8 @@ const INKS: Guid = dots(0x1C);
 const LINES: u32 = 64;
 /// About 400 megapixels. More is no photo.
 const MOST: u64 = 400_000_000;
+/// Makes pictures smaller, dot by dot, with all of the dots counting.
+const EVENLY: u32 = 3;
 /// JPEG loses a little. At this, nobody sees it.
 const GOOD: f32 = 0.93;
 
@@ -142,12 +144,18 @@ pub fn picture_about(file: &[u8]) -> Option<Made> {
 /// right. `page` is which one of them, if there are more in it. None if Windows cannot read it, or if `go_on` said no.
 pub fn picture_as(file: &[u8], page: u32, shape: Shape, up: u16, go_on: &dyn Fn() -> bool) -> Option<Made> {
     // SAFETY: COM is started.
-    started(|| unsafe { made(file, page, shape, up, go_on) })
+    started(|| unsafe { made(file, page, shape, up, (u32::MAX, GOOD), go_on) })
+}
+
+/// The same photo as a smaller JPEG. Its longer side is no longer than `most`, and `good` is how little gets lost, up to 1.
+pub fn picture_small(file: &[u8], up: u16, most: u32, good: f32, go_on: &dyn Fn() -> bool) -> Option<Made> {
+    // SAFETY: COM is started.
+    started(|| unsafe { made(file, 0, Shape::Jpg, up, (most, good), go_on) })
 }
 
 /// # Safety
 /// COM has to be started on this thread.
-unsafe fn made(file: &[u8], page: u32, shape: Shape, up: u16, go_on: &dyn Fn() -> bool) -> Option<Made> {
+unsafe fn made(file: &[u8], page: u32, shape: Shape, up: u16, (most, good): (u32, f32), go_on: &dyn Fn() -> bool) -> Option<Made> {
     // SAFETY: slots and forms as documented. Everything is held until its last use, and all spaces have their true length.
     unsafe {
         let Open { factory, frame, wide, high, pages, form, colours } = open(file, page)?;
@@ -170,6 +178,18 @@ unsafe fn made(file: &[u8], page: u32, shape: Shape, up: u16, go_on: &dyn Fn() -
             }
             source = turner;
         }
+        let mut size = (wide, high);
+        if wide.max(high) > most {
+            let less = |n: u32| ((u64::from(n) * u64::from(most) + u64::from(wide.max(high)) / 2) / u64::from(wide.max(high))).max(1) as u32;
+            size = (less(wide), less(high));
+            let mut object = null_mut();
+            let scaler = Shared::take(call!(factory.0, 11, (*mut Object) -> i32, &mut object), object)?;
+            if call!(scaler.0, 8, (Object, u32, u32, u32) -> i32, source.0, size.0, size.1, EVENLY) < 0 {
+                return None;
+            }
+            source = scaler;
+        }
+        let (wide, high) = size;
         // Turned to the right by quarters, after it was flipped from left to right.
         let way = [0, 8, 2, 8 | 2, 8 | 3, 1, 8 | 1, 3][usize::from(up.clamp(1, 8)) - 1];
         if way != 0 {
@@ -199,7 +219,7 @@ unsafe fn made(file: &[u8], page: u32, shape: Shape, up: u16, go_on: &dyn Fn() -
         if let (Some(bag), Shape::Jpg) = (&bag, shape) {
             let name = ended("ImageQuality");
             let setting = Setting { kind: 0, value: 4, form: 0, hint: 0, name: name.as_ptr(), class: Guid(0, 0, 0, [0; 8]) };
-            let value = Value { kind: 4, rest: [0; 3], number: GOOD, more: [0; 3] };
+            let value = Value { kind: 4, rest: [0; 3], number: good, more: [0; 3] };
             call!(bag.0, 4, (u32, *const Setting, *const Value) -> i32, 1, &setting, &value);
         }
         let mut wish = to;
@@ -301,6 +321,9 @@ mod tests {
             let beside = match up { 2 | 3 => (corner.0 - 1, corner.1), 4 => (corner.0 + 1, corner.1), 5 | 6 => (corner.0, corner.1 + 1), _ => (corner.0, corner.1 - 1) };
             assert_eq!(at(&after, w, beside.0, beside.1), at(&before, wide, 1, 0), "{up}");
         }
+        let small = picture_small(PHOTO, 6, wide.max(high) / 2, 0.8, &|| true).unwrap();
+        assert_eq!((small.wide.max(small.high), small.wide < small.high), (wide.max(high) / 2, wide > high));
+        assert!(small.bytes.len() < PHOTO.len() && seen(&small.bytes).0 == small.wide);
         assert!(picture_as(PHOTO, 0, Shape::Png, 1, &|| false).is_none());
         assert!(picture_as(b"no picture at all", 0, Shape::Png, 1, &|| true).is_none());
     }

@@ -671,7 +671,7 @@ impl Files {
             let what = (1..=takes.len()).map(|n| New { from: from.clone(), into: into.clone(), name: wide(&format!("{stem} page {n:0digits$}.pdf")), dated: false }).collect();
             // It is read once, for all of them.
             let file: Mutex<Option<Arc<Vec<u8>>>> = Mutex::default();
-            let by = Maker(Arc::new(move |n, progress: &Progress| {
+            let by = Maker::Bytes(Arc::new(move |n, progress: &Progress| {
                 let file = {
                     let mut file = file.lock().unwrap();
                     match &*file {
@@ -691,7 +691,7 @@ impl Files {
                 _ => format!("{stem} new.pdf"),
             };
             let new = New { from: from.clone(), into, name: wide(&name), dated: false };
-            Job::Make { what: vec![new], folder: None, by: Maker(Arc::new(move |_, progress: &Progress| made(&read(&from)?, &takes, progress))) }
+            Job::Make { what: vec![new], folder: None, by: Maker::Bytes(Arc::new(move |_, progress: &Progress| made(&read(&from)?, &takes, progress))) }
         };
         if step == Step::Only {
             // The others are still there, for the next file.
@@ -856,7 +856,7 @@ impl Dialog for Joiner {
         let what: Vec<(Path, Option<SystemTime>, usize)> = self.files.iter().filter_map(|(p, f)| Some((p.clone(), f.lock().unwrap().clone()?.ok()?))).map(|(p, (book, time))| (p, time, book.pages.len())).collect();
         let Some((first, ..)) = what.first().cloned() else { return true };
         let new = New { from: first.clone(), into: parent(&first).unwrap_or(&first).to_vec(), name: wide("Joined.pdf"), dated: false };
-        let by = Maker(Arc::new(move |_, progress: &Progress| {
+        let by = Maker::Bytes(Arc::new(move |_, progress: &Progress| {
             let mut new = Builder::new();
             for (path, time, pages) in &what {
                 if time_of(path) != *time {

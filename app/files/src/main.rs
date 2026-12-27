@@ -19,6 +19,7 @@ mod draw;
 mod drawings;
 mod elsewhere;
 mod field;
+mod fit;
 mod glance;
 mod grow;
 mod hands;
@@ -45,6 +46,7 @@ mod stick;
 mod tabs;
 mod talk;
 mod tidy;
+mod trim;
 mod turn;
 mod tools;
 mod twice;
@@ -572,6 +574,8 @@ struct Files {
     talk: Option<talk::Talk>,
     /// A photo that is being cut.
     crop: Option<crop::Crop>,
+    /// The film a piece is cut out of.
+    trim: Option<trim::Trim>,
     /// The pages of a PDF, instead of the list.
     book: Option<book::Book>,
     /// What it does by itself, because the person said so once.
@@ -634,6 +638,7 @@ impl Files {
             hands: Hands::default(),
             talk: None,
             crop: None,
+            trim: None,
             book: None,
             tidying: tidy::Tidying::new(),
             sticks: stick::Sticks::default(),
@@ -663,7 +668,7 @@ impl Files {
     /// After any change of place: tell the shelf what is on the screen, so it keeps that right first.
     fn arrived(&mut self) {
         self.stale = true;
-        (self.big, self.crop, self.book) = (None, None, None);
+        (self.big, self.crop, self.trim, self.book) = (None, None, None, None);
         self.opened = None;
         self.said.clear();
         (self.hands.menu, self.hands.naming) = (None, None);
@@ -1192,9 +1197,10 @@ impl Files {
         }
         self.window.point(match over {
             _ if self.hands.drag.is_some() => Pointer::Arrow,
-            Some(Act::Frame) => match (&self.crop, &self.book) {
-                (Some(crop), _) => crop.pointer(self.mouse.0, self.mouse.1),
-                (_, Some(book)) => book.pointer(self.mouse.0, self.mouse.1),
+            Some(Act::Frame) => match (&self.crop, &self.trim, &self.book) {
+                (Some(crop), ..) => crop.pointer(self.mouse.0, self.mouse.1),
+                (_, Some(trim), _) => trim.pointer(self.mouse.0, self.mouse.1),
+                (.., Some(book)) => book.pointer(self.mouse.0, self.mouse.1),
                 _ => Pointer::Arrow,
             },
             Some(Act::Field(_) | Act::Address(_) | Act::Find(_) | Act::Name) => Pointer::Text,
@@ -1319,6 +1325,8 @@ impl Files {
             Some(Act::Frame) => {
                 if let Some(crop) = &mut self.crop {
                     crop.down(x, y);
+                } else if let Some(trim) = &mut self.trim {
+                    trim.down(x, y);
                 } else if let Some(book) = &mut self.book {
                     book.down(x, y);
                 }
@@ -1631,7 +1639,7 @@ impl Files {
         self.caret_since = Instant::now();
         self.window.redraw();
         self.spaced = false;
-        if self.crop.is_some() && self.crop_key(k, held) || self.book.is_some() && self.book_key(k, held) {
+        if self.crop.is_some() && self.crop_key(k, held) || self.trim.is_some() && self.trim_key(k, held) || self.book.is_some() && self.book_key(k, held) {
             return;
         }
         if self.big.is_some() && self.hands.ask.is_none() && self.big_key(k, held) {
@@ -1826,7 +1834,7 @@ impl Files {
         if self.hands.naming.is_some() {
             return self.name_typed(&[c]);
         }
-        if self.crop.is_some() || self.book.is_some() {
+        if self.crop.is_some() || self.trim.is_some() || self.book.is_some() {
             if c == 32 && matches!(self.focus, Act::Do(_)) {
                 self.act(self.focus, Held::default());
             }
@@ -2065,6 +2073,9 @@ impl App for Files {
                 } else if let (Some(Act::Frame), Some(crop)) = (self.pressed, &mut self.crop) {
                     crop.drag(x, y);
                     self.window.redraw();
+                } else if let (Some(Act::Frame), Some(trim)) = (self.pressed, &mut self.trim) {
+                    trim.drag(x, y);
+                    self.window.redraw();
                 } else if let (Some(Act::Frame), Some(book)) = (self.pressed, &mut self.book) {
                     book.drag(x, y);
                     self.window.redraw();
@@ -2088,6 +2099,9 @@ impl App for Files {
             Event::Up { x, y, held } => {
                 let pressed = self.pressed.take();
                 self.window.redraw();
+                if let Some(trim) = &mut self.trim {
+                    trim.up();
+                }
                 if let Some(crop) = &mut self.crop {
                     crop.up();
                 }
@@ -2111,6 +2125,9 @@ impl App for Files {
             }
             Event::Lost => {
                 self.pressed = None;
+                if let Some(trim) = &mut self.trim {
+                    trim.up();
+                }
                 if let Some(crop) = &mut self.crop {
                     crop.up();
                 }
@@ -2127,7 +2144,7 @@ impl App for Files {
                 if self.hands.menu.is_none() && self.wheel_reads(x, y, by) {
                     return;
                 }
-                if self.crop.is_some() {
+                if self.crop.is_some() || self.trim.is_some() {
                     return;
                 }
                 if let Some(book) = &mut self.book {
@@ -2195,6 +2212,7 @@ impl App for Files {
                 }
                 self.hear();
                 self.crop_heard();
+                self.trim_heard();
                 self.book_heard();
                 self.others_heard();
                 self.name_the_app();
