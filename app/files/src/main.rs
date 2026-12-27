@@ -6,6 +6,7 @@
 mod about;
 mod big;
 mod card;
+mod compare;
 mod crash;
 mod details;
 mod draw;
@@ -27,10 +28,11 @@ mod say;
 mod shape;
 mod tabs;
 mod tools;
+mod twice;
 
 use field::Field;
 use hands::{Do, Hands};
-use page::{Filter, Page, Place, Sort, View};
+use page::{Filter, Page, Place, Search, Sort, View};
 use speed_change::{Job, Progress, Rules, Step, is_in, join, name_of, parent};
 use speed_base::index::{FOLDER, Id, Index, LINK, TOP};
 use speed_base::shelf::{Keeping, Shelf};
@@ -227,8 +229,26 @@ impl Pane {
         }
     }
 
+    fn asleep(self) -> Pane {
+        let (scroll, held) = (self.goal, self.card.path.filter(|_| self.touched));
+        Pane { sort: self.sort, back: self.back, ahead: self.ahead, scroll, goal: scroll, wish: held, ..Pane::new(self.place) }
+    }
+
     fn finding(&self) -> bool {
         !self.field.is_blank()
+    }
+
+    /// What is looked for here, to keep it on the side. Only on the drives.
+    fn asked(&self) -> Option<Search> {
+        if !self.finding() || !self.page.sifts || self.page.from().is_some() {
+            return None;
+        }
+        let at = match &self.place {
+            Place::At(at) if self.filter.here => at.clone(),
+            _ => Vec::new(),
+        };
+        let filter = page::Filter { here: !at.is_empty(), ..self.filter };
+        Some(Search { at, typed: wide(String::from_utf16_lossy(self.field.text()).trim()), filter, sort: self.found_sort })
     }
 
     fn sorted_by(&self) -> Sort {
@@ -256,6 +276,7 @@ impl Pane {
         let was = self.held;
         let before_this = std::mem::take(&mut self.page);
         self.page = page::make(shelf, index, view, &mut self.place, typed, by, self.filter, Some(&before_this));
+        self.page.put_labels(index, view, &self.place, typed.is_some());
         self.stamp = self.stamp.wrapping_add(1).max(1);
         let shape = shape::of(self, &view.shapes);
         if shape != self.lay.shape {
@@ -422,7 +443,15 @@ impl Tab {
     fn new(place: Place) -> Tab {
         Tab { panes: vec![Pane::new(place)], active: 0, spare: None }
     }
+
+    /// Only what it takes to open it again. Its pages are gone, and every search with them.
+    fn asleep(self) -> Tab {
+        Tab { panes: self.panes.into_iter().map(Pane::asleep).collect(), active: self.active, spare: self.spare.map(Pane::asleep) }
+    }
 }
+
+/// So many closed tabs can come back.
+const SHUT: usize = 10;
 
 struct Files {
     window: Window,
@@ -433,6 +462,8 @@ struct Files {
     glance: glance::Glance,
     tabs: Vec<Tab>,
     tab: usize,
+    /// Tabs that were closed, the last one at the end, and where each of them was.
+    shut: Vec<(usize, Tab)>,
     keeper: Arc<Keeper>,
     /// The other tabs are from last time, and it is not known yet whether their folders are still there.
     unsure: bool,
@@ -488,14 +519,16 @@ impl Files {
         let (tabs, tab) = first_tabs(tabs::load(), place);
         let look = kept_look();
         let wishes = kept::Wishes::load();
+        let folded = wishes.folded;
         let mut files = Files {
             window,
-            view: View { hidden: wishes.hidden, pins: wishes.pins, shapes: wishes.shapes, elsewhere: elsewhere::Elsewhere::new(move || bell.ring()), inside: inside::Inside::new(move || bell.ring()) },
+            view: View::new(wishes, move || bell.ring()),
             shelf: Shelf::open(None, Some(Keeping { load: kept::load, save: kept::save }), move || bell.ring()),
             glance: glance::Glance::new(move || bell.ring()),
             pictures: Pictures::new(bell),
             tabs,
             tab,
+            shut: Vec::new(),
             keeper: Arc::new(Keeper::start()),
             unsure: true,
             look,
@@ -510,7 +543,7 @@ impl Files {
             aloud: Heard::default(),
             aloud_acts: Vec::new(),
             header: 112.0,
-            folded: wishes.folded,
+            folded,
             panel: (0.0, 0.0),
             over: None,
             mouse: (-1.0, -1.0),
@@ -612,8 +645,11 @@ impl Files {
         if pane.place == Place::JustUsed {
             pane.sort = Sort::Newest;
         }
-        if let Place::Biggest(_) = pane.place {
+        if let Place::Biggest(_) | Place::Twice(_) = pane.place {
             pane.sort = Sort::Biggest;
+        }
+        if let Place::Hollow(_) = pane.place {
+            pane.sort = Sort::Name;
         }
         pane.field = Field::default();
         pane.start();
@@ -814,13 +850,29 @@ impl Files {
 
     fn shut_tab(&mut self, tab: usize) {
         if self.tabs.len() > 1 {
-            self.tabs.remove(tab);
+            let shut = self.tabs.remove(tab);
+            self.shut.push((tab, shut.asleep()));
+            if self.shut.len() > SHUT {
+                self.shut.remove(0);
+            }
             self.show_tab(if tab < self.tab { self.tab - 1 } else { self.tab });
         }
     }
 
+    /// The tab that was closed last comes back, to where it was.
+    fn reopen_tab(&mut self) {
+        match self.shut.pop() {
+            Some((at, tab)) => {
+                self.tab = at.min(self.tabs.len());
+                self.tabs.insert(self.tab, tab);
+                self.arrived();
+            }
+            None => self.tell("No tab was closed since Speed Files was opened."),
+        }
+    }
+
     /// One side or two. The side you work in stays, the other one is remembered.
-    fn sides(&mut self) {
+    pub fn sides(&mut self) {
         let tab = &mut self.tabs[self.tab];
         if tab.panes.len() == 2 {
             tab.spare = Some(tab.panes.remove(1 - tab.active));
@@ -919,6 +971,9 @@ impl Files {
             Act::Place(_, n) => {
                 if let Some(spot) = self.me().page.spots.get(n).cloned() {
                     if held.ctrl { self.open_tab(spot.place) } else { self.go(spot.place) }
+                    if let Some(search) = spot.search {
+                        self.look_for(&search);
+                    }
                 }
             }
             Act::To(pane, Do::More) => {
@@ -1050,6 +1105,7 @@ impl Files {
                     Some(Act::Open(pane) | Act::Look(pane) | Act::Big(pane)) => self.open_menu(pane, Some(self.tabs[self.tab].panes[pane].held), (x, y)),
                     Some(Act::Pane(pane)) if self.big.is_some() => self.open_menu(pane, Some(self.tabs[self.tab].panes[pane].held), (x, y)),
                     Some(Act::Place(pane, n)) => self.open_place_menu(pane, n, (x, y)),
+                    Some(Act::Tab(_) | Act::Shut(_) | Act::NewTab) => self.open_tab_menu((x, y)),
                     Some(Act::Pane(pane) | Act::Day(pane, _) | Act::Field(pane)) => self.open_menu(pane, None, (x, y)),
                     _ => {}
                 }
@@ -1134,6 +1190,16 @@ impl Files {
         self.said.clear();
         self.stale = true;
         self.window.redraw();
+    }
+
+    /// Looks for the same as when it was kept.
+    fn look_for(&mut self, search: &Search) {
+        let pane = self.me();
+        pane.addressing = false;
+        pane.field.put(&search.typed);
+        pane.filter = search.filter;
+        self.typed_over();
+        self.me().found_sort = search.sort;
     }
 
     /// Ends the search, or the typing of an address.
@@ -1409,6 +1475,7 @@ impl Files {
             (key::F6, _) if self.tabs[self.tab].panes.len() == 2 => self.turn_to(1 - self.at()),
             (key::F5, _) => {
                 self.view.elsewhere.refresh();
+                self.view.twice.forget();
                 self.look_again();
                 self.stale = true;
             }
@@ -1419,6 +1486,7 @@ impl Files {
                     self.pick(pane, row, false);
                 }
             }
+            (0x54, true) if held.shift => self.reopen_tab(), // T
             (0x54, true) => self.open_tab(Place::Home), // T
             (0x57, true) => {
                 // W
@@ -1486,7 +1554,7 @@ impl Files {
         };
         // How far a job is changes all the time, and only its start is news.
         let news = match self.strip_says() {
-            Some(says) if says.part.is_some() => self.hands.busy.as_ref().map(|b| b.words.clone()).unwrap_or_default(),
+            Some(says) if says.part.is_some() => self.hands.busy.as_ref().map(|b| if b.is_paused() { format!("Paused. {}", b.words) } else { b.words.clone() }).unwrap_or_default(),
             Some(says) => says.words,
             None if self.tabs[self.tab].panes[self.at()].finding() => self.tabs[self.tab].panes[self.at()].page.about.clone(),
             None => String::new(),
@@ -1913,7 +1981,7 @@ mod tests {
             assert!(since.elapsed().as_secs() < 60, "never done");
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
-        let view = View { hidden: false, pins: Vec::new(), shapes: Vec::new(), elsewhere: elsewhere::Elsewhere::new(|| {}), inside: inside::Inside::new(|| {}) };
+        let view = View::new(kept::Wishes::default(), || {});
         let mut pane = Pane::new(Place::At(at.clone()));
         shelf.look_at(vec![at.clone()]);
         pane.refresh(&shelf, &shelf.index.read().unwrap(), &view);
@@ -1956,7 +2024,7 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
         let index = shelf.index.read().unwrap();
-        let view = View { hidden: false, pins: Vec::new(), shapes: Vec::new(), elsewhere: elsewhere::Elsewhere::new(|| {}), inside: inside::Inside::new(|| {}) };
+        let view = View::new(kept::Wishes::default(), || {});
         let big = wide(room.join("Big").to_str().unwrap());
         let show = |place: Place, typed: &str, filter: Filter| {
             let mut pane = Pane::new(place);
@@ -1982,6 +2050,134 @@ mod tests {
         assert_eq!(index.deep(index.lookup(&big).unwrap(), false, 100), (3, 1, false));
         drop(index);
         std::fs::remove_dir_all(&room).unwrap();
+    }
+
+    #[test]
+    fn files_you_have_twice() {
+        let room = std::env::temp_dir().join(format!("speed-files-test-twice-{}", std::process::id()));
+        for (name, says) in [("a/plan.txt", "the same plan"), ("b/plan old.txt", "the same plan"), ("b/other.txt", "another plan!"), ("a/pic.jpg", "a picture"), ("b/pic.jpg", "a picture"), ("b/pic 2.jpg", "a picture")] {
+            std::fs::create_dir_all(room.join(name).parent().unwrap()).unwrap();
+            std::fs::write(room.join(name), says).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let shelf = Shelf::open(Some(vec![room.to_str().unwrap().into()]), None, || {});
+        let view = View::new(kept::Wishes::default(), || {});
+        let mut pane = Pane::new(Place::Twice(Vec::new()));
+        let show = |pane: &mut Pane| {
+            let index = shelf.index.read().unwrap();
+            pane.refresh(&shelf, &index, &view);
+            let names: Vec<String> = pane.page.rows.iter().map(|r| String::from_utf16_lossy(&page::name(&index, r.id))).collect();
+            (names, pane.page.groups.iter().map(|g| (g.name.clone(), g.from)).collect::<Vec<_>>())
+        };
+        let since = Instant::now();
+        while !pane.page.about.ends_with("free.") {
+            assert!(since.elapsed().as_secs() < 60, "never done: {}", pane.page.about);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            show(&mut pane);
+        }
+        let (names, groups) = show(&mut pane);
+        assert_eq!(names, ["pic.jpg", "pic.jpg", "pic 2.jpg", "plan.txt", "plan old.txt"]);
+        assert_eq!(groups, [("pic.jpg, 1 KB each".to_string(), 0), ("plan.txt, 1 KB each".to_string(), 3)]);
+        assert_eq!(pane.page.about, "2 files are there more than once. With one of each, 1 KB would be free.");
+        pane.filter.kind = Some(page::Sought::Photo);
+        assert_eq!(show(&mut pane).0.len(), 3);
+        pane.filter = Filter::default();
+        // One is changed and one is gone, so nothing is there twice but the two pictures that are left.
+        std::fs::write(room.join("b/plan old.txt"), "a newer  plan").unwrap();
+        std::fs::remove_file(room.join("a/pic.jpg")).unwrap();
+        shelf.look_now(&[wide(room.join("a").to_str().unwrap()), wide(room.join("b").to_str().unwrap())]);
+        assert_eq!(show(&mut pane).0, ["pic.jpg", "pic 2.jpg"]);
+        drop(shelf);
+        std::fs::remove_dir_all(&room).unwrap();
+    }
+
+    #[test]
+    fn labels_and_kept_searches() {
+        let room = std::env::temp_dir().join(format!("speed-files-test-labels-{}", std::process::id()));
+        std::fs::create_dir_all(room.join("Work")).unwrap();
+        for file in ["Work/plan.txt", "Work/other.txt", "plan b.txt"] {
+            std::fs::write(room.join(file), "x").unwrap();
+        }
+        let at = |file: &str| wide(room.join(file).to_str().unwrap());
+        let shelf = Shelf::open(Some(vec![room.to_str().unwrap().into()]), None, || {});
+        while shelf.is_counting() || shelf.is_checking() {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let index = shelf.index.read().unwrap();
+        // One of them is not there any more.
+        let labels = vec![(at("Work\\plan.txt"), 3), (at("Work"), 0), (at("lost.txt"), 3), (at("plan b.txt"), 3)];
+        let view = View::new(kept::Wishes { labels, ..kept::Wishes::default() }, || {});
+        let labels = |pane: &Pane| pane.page.rows.iter().map(|r| (String::from_utf16_lossy(&page::name(&index, r.id)), pane.page.labels.get(&r.id).copied())).collect::<Vec<_>>();
+        let some = |name: &str, label: Option<u8>| (name.to_string(), label);
+
+        let mut pane = Pane::new(Place::At(at("Work")));
+        pane.sort = Sort::Name;
+        pane.refresh(&shelf, &index, &view);
+        assert_eq!(labels(&pane), [some("other.txt", None), some("plan.txt", Some(3))]);
+        assert!(pane.asked().is_none());
+        // Only the colours that are used are on the side, after everything else.
+        let names: Vec<String> = pane.page.spots.iter().map(|s| String::from_utf16_lossy(&s.name)).collect();
+        assert_eq!(names[names.len() - 2..], ["Red", "Green"]);
+
+        // Found things have theirs too, and what is looked for can be kept.
+        pane.field.put(&wide(" plan "));
+        pane.filter.here = true;
+        pane.refresh(&shelf, &index, &view);
+        assert_eq!(labels(&pane), [some("plan.txt", Some(3))]);
+        let asked = pane.asked().unwrap();
+        assert_eq!((asked.at.clone(), asked.typed.clone(), asked.place()), (at("Work"), wide("plan"), Place::At(at("Work"))));
+
+        let mut pane = Pane::new(Place::Label(3));
+        pane.sort = Sort::Name;
+        pane.refresh(&shelf, &index, &view);
+        assert_eq!(labels(&pane), [some("plan b.txt", Some(3)), some("plan.txt", Some(3))]);
+        drop(index);
+        std::fs::remove_dir_all(&room).unwrap();
+    }
+
+    #[test]
+    fn folders_with_nothing_in_them() {
+        let room = std::env::temp_dir().join(format!("speed-files-test-hollow-{}", std::process::id()));
+        for folder in ["Old/empty/in it/deeper", "Old/full", "Old/hides", "alone", "node_modules/none"] {
+            std::fs::create_dir_all(room.join(folder)).unwrap();
+        }
+        std::fs::write(room.join("Old/full/a.txt"), "").unwrap();
+        std::fs::write(room.join("Old/hides/secret.txt"), "x").unwrap();
+        assert!(std::process::Command::new("attrib").arg("+h").arg(room.join("Old/hides/secret.txt")).status().unwrap().success());
+        let shelf = Shelf::open(Some(vec![room.to_str().unwrap().into()]), None, || {});
+        while shelf.is_counting() || shelf.is_checking() {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let index = shelf.index.read().unwrap();
+        for hidden in [false, true] {
+            let view = View::new(kept::Wishes { hidden, ..kept::Wishes::default() }, || {});
+            let show = |place: Place| {
+                let mut pane = Pane::new(place);
+                pane.sort = Sort::Name;
+                pane.refresh(&shelf, &index, &view);
+                pane.page.rows.iter().map(|r| String::from_utf16_lossy(&page::name(&index, r.id))).collect::<Vec<_>>()
+            };
+            assert_eq!(show(Place::Hollow(Vec::new())), ["alone", "empty"]);
+            assert_eq!(show(Place::Hollow(wide(room.join("Old").to_str().unwrap()))), ["empty"]);
+            // Nothing is said about the folder that was asked about itself.
+            assert_eq!(show(Place::Hollow(wide(room.join("Old").join("empty").to_str().unwrap()))), ["in it"]);
+        }
+        drop(index);
+        std::fs::remove_dir_all(&room).unwrap();
+    }
+
+    #[test]
+    fn a_closed_tab_remembers_its_place() {
+        let mut tab = Tab::new(Place::At(wide(r"C:\a")));
+        let pane = &mut tab.panes[0];
+        (pane.sort, pane.goal, pane.touched, pane.card.path) = (Sort::Name, 300.0, true, Some(wide(r"C:\a\b")));
+        pane.back.push(Stay { place: Place::JustUsed, sort: Sort::Newest, scroll: 0.0, held: None, search: pane.search() });
+        pane.picked.insert(wide(r"C:\a\b"));
+        tab.spare = Some(Pane::new(Place::Home));
+        let mut tab = tab.asleep();
+        let pane = tab.panes.remove(0);
+        assert!(pane.place == Place::At(wide(r"C:\a")) && pane.sort == Sort::Name && pane.scroll == 300.0 && pane.wish == Some(wide(r"C:\a\b")) && pane.back.len() == 1);
+        assert!(pane.picked.is_empty() && pane.page.rows.is_empty() && tab.spare.is_some());
     }
 
     #[test]

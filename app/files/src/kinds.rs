@@ -33,7 +33,7 @@ pub fn kind(name: &str) -> Kind {
         "txt" | "md" | "log" | "ini" | "json" | "xml" | "html" | "htm" | "css" | "js" | "ts" | "rs" | "py" | "c" | "h" | "cpp" | "cs" | "java" | "toml" | "yaml" | "yml" | "srt" => Kind::Text,
         "xls" | "xlsx" | "ods" | "csv" | "xlsm" => Kind::Sheet,
         "ppt" | "pptx" | "odp" | "pps" | "ppsx" => Kind::Slides,
-        "zip" | "rar" | "7z" | "gz" | "tar" | "xz" | "cab" | "iso" => Kind::Zip,
+        "zip" | "rar" | "7z" | "gz" | "tar" | "xz" | "tgz" | "bz2" | "tbz2" | "cab" | "iso" => Kind::Zip,
         "mp3" | "wav" | "flac" | "m4a" | "ogg" | "aac" | "wma" | "opus" | "mid" => Kind::Music,
         "mp4" | "mkv" | "avi" | "mov" | "webm" | "wmv" | "m4v" | "flv" | "mpg" | "mpeg" => Kind::Video,
         "exe" | "msi" | "msix" | "appx" | "lnk" | "bat" | "cmd" | "ps1" | "scr" => Kind::App,
@@ -50,7 +50,7 @@ pub fn called(name: &str) -> String {
         Kind::Text => "Text".into(),
         Kind::Sheet => "Spreadsheet".into(),
         Kind::Slides => "Slides".into(),
-        Kind::Zip => "Zip".into(),
+        Kind::Zip => ending(name).filter(|e| !e.eq_ignore_ascii_case("zip")).map_or("Zip".into(), str::to_uppercase),
         Kind::Music => "Music".into(),
         Kind::Video => "Video".into(),
         Kind::App if name.to_ascii_lowercase().ends_with(".lnk") => "Shortcut".into(),
@@ -74,6 +74,30 @@ pub const THIS_PC: Icon = icon(drawings::PC);
 pub const USED: Icon = icon(drawings::USED);
 pub const FOUND: Icon = icon(drawings::FOUND);
 pub const BIGGEST: Icon = icon(drawings::BIGGEST);
+pub const TWICE: Icon = icon(drawings::TWICE);
+pub const HOLLOW: Icon = icon(drawings::HOLLOW);
+pub const COMPARE: Icon = icon(drawings::COMPARE);
+
+/// A colour that things can be marked with.
+pub struct Label {
+    pub name: &'static str,
+    pub icon: Icon,
+}
+
+/// Their names are also what is kept between starts, so they never change.
+pub const LABELS: [Label; 6] = [
+    Label { name: "Red", icon: icon(drawings::LABELS[0]) },
+    Label { name: "Orange", icon: icon(drawings::LABELS[1]) },
+    Label { name: "Yellow", icon: icon(drawings::LABELS[2]) },
+    Label { name: "Green", icon: icon(drawings::LABELS[3]) },
+    Label { name: "Blue", icon: icon(drawings::LABELS[4]) },
+    Label { name: "Violet", icon: icon(drawings::LABELS[5]) },
+];
+
+pub fn label(n: u8) -> &'static Label {
+    const ALL: &[Label; 6] = &LABELS;
+    &ALL[n as usize % ALL.len()]
+}
 pub const PHONE: Icon = icon(drawings::PHONE);
 
 pub fn drive(kind: DriveKind, can_leave: bool) -> Icon {

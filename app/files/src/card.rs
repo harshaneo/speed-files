@@ -109,9 +109,13 @@ pub fn icon_of_place(pane: &Pane, index: &Index) -> Icon {
         Place::Home => kinds::THIS_PC,
         Place::JustUsed => kinds::USED,
         Place::Biggest(_) => kinds::BIGGEST,
+        Place::Twice(_) => kinds::TWICE,
+        Place::Hollow(_) => kinds::HOLLOW,
+        Place::Label(n) => kinds::label(*n).icon,
+        Place::Compare(..) => kinds::COMPARE,
         Place::Zip(_, inside) if inside.is_empty() => kinds::file(Kind::Zip),
         Place::Zip(..) => kinds::folder(None, false, false, true),
-        place => pane.page.spots.iter().find(|s| s.place == *place).map_or_else(|| kinds::folder(None, false, false, pane.page.own.is_some() || matches!(place, Place::At(at) if index.lookup(at).is_some_and(|id| index.inside(id).len() > 0))), |s| s.icon),
+        place => pane.page.spots.iter().find(|s| s.search.is_none() && s.place == *place).map_or_else(|| kinds::folder(None, false, false, pane.page.own.is_some() || matches!(place, Place::At(at) if index.lookup(at).is_some_and(|id| index.inside(id).len() > 0))), |s| s.icon),
     }
 }
 
@@ -241,7 +245,8 @@ impl Files {
             if row.known.is_none() && e.parent != TOP {
                 card.facts.push(("In", self.called_place(page, its, e.parent)));
             }
-            let also = [(ONLINE, "Kept online"), (HIDDEN, "Hidden")].iter().filter(|a| e.is(a.0)).map(|a| a.1).collect::<Vec<_>>().join(", ");
+            let label = page.labels.get(&row.id).map(|&n| format!("{} label", kinds::label(n).name));
+            let also = [(ONLINE, "Kept online"), (HIDDEN, "Hidden")].iter().filter(|a| e.is(a.0)).map(|a| a.1.to_string()).chain(label).collect::<Vec<_>>().join(", ");
             if !also.is_empty() {
                 card.facts.push(("Also", also));
             }
@@ -257,7 +262,7 @@ impl Files {
                 if pane.finding() && pane.filter.inside {
                     card.words = speed_base::words::plain(&plain(pane.field.text()));
                 }
-                card.read = (!sheet && speed_base::words::how(&name).is_some()).then(|| (path.clone(), e.time));
+                card.read = (!sheet && card.photo.is_none() && speed_base::words::how(&name).is_some()).then(|| (path.clone(), e.time));
             }
         }
         if e.is(FOLDER) && !e.is(LINK) {
@@ -296,7 +301,17 @@ impl Files {
             }
             Place::At(at) => its.lookup(at),
             Place::Zip(zip, inside) => its.lookup(&if inside.is_empty() { zip.clone() } else { join(zip, inside) }),
-            Place::JustUsed | Place::Biggest(_) => {
+            Place::Hollow(_) | Place::Label(_) => {
+                card.facts.push((if let Place::Label(_) = pane.place { "Things" } else { "Folders" }, say::count(page.rows.len())));
+                return card;
+            }
+            Place::Compare(..) => {
+                if let Some(look) = &page.compared {
+                    card.facts.extend([("Different", say::count(look.found().diffs.len())), ("The same", say::count(look.found().same))]);
+                }
+                return card;
+            }
+            Place::JustUsed | Place::Biggest(_) | Place::Twice(_) => {
                 card.facts.push(("Files", say::count(page.rows.len())));
                 let all: u64 = page.rows.iter().filter(|r| r.extra.is_none()).map(|r| its.get(r.id).size).sum();
                 card.facts.push(("Together", say::size(all)));
@@ -309,7 +324,10 @@ impl Files {
             card.drive(&page.drives[drive..=drive]);
             return card;
         }
-        card.facts.push(("Kind", if matches!(pane.place, Place::Zip(..)) { "Zip" } else { "Folder" }.into()));
+        card.facts.push(("Kind", match &pane.place {
+            Place::Zip(zip, inside) if inside.is_empty() => kinds::called(&plain(name_of(zip))),
+            _ => "Folder".into(),
+        }));
         card.facts.push(("Holds", say::many(page.rows.len(), "thing")));
         if e.size > 0 {
             card.facts.push(("Size", say::size(e.size)));

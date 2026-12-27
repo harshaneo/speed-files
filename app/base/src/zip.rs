@@ -18,9 +18,11 @@ pub struct Packed {
     pub time: u64,
     /// It needs a password.
     pub locked: bool,
-    how: u16,
-    sum: u32,
-    at: u64,
+    /// Things of the same lot are packed together, so they only come out one after the other.
+    pub lot: usize,
+    pub(crate) how: u16,
+    pub(crate) sum: u32,
+    pub(crate) at: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -208,12 +210,12 @@ fn listed(b: &[u8], shift: u64) -> Option<(Option<Packed>, usize)> {
         Err(_) => raw.iter().map(|&b| if b < 128 { b as char } else { OLD_LETTERS[b as usize - 128] }).collect(),
     };
     let folder = text.ends_with(['/', '\\']);
-    let path = clean(&text).map(|path| Packed { path, folder, size: if folder { 0 } else { size }, small, time, locked: flags & 1 == 1, how, sum, at: at.saturating_add(shift) });
+    let path = clean(&text).map(|path| Packed { path, folder, size: if folder { 0 } else { size }, small, time, locked: flags & 1 == 1, lot: 0, how, sum, at: at.saturating_add(shift) });
     Some((path, len))
 }
 
 /// The parts of a name, each one as Windows can take it. None if it climbs out of the zip.
-fn clean(name: &str) -> Option<Vec<String>> {
+pub(crate) fn clean(name: &str) -> Option<Vec<String>> {
     let mut parts = Vec::new();
     for part in name.split(['/', '\\']) {
         if part.is_empty() || part == "." {

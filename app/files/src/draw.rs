@@ -565,7 +565,7 @@ impl Files {
         let typing = hands.naming.is_some() || matches!(self.focus, Act::Field(_));
         let blink = (self.active && caret_time < CALM && typing).then(|| 530 - (caret_time % 530) as u32 + 1);
         // A job says how far it is, but only if it takes a while.
-        let news = hands.busy.as_ref().map(|b| 401u32.saturating_sub(b.since.elapsed().as_millis() as u32).max(120));
+        let news = hands.busy.as_ref().filter(|b| !b.is_paused()).map(|b| 401u32.saturating_sub(b.since.elapsed().as_millis() as u32).max(120));
         let tab = hands.drag.is_some().then_some(120);
         self.hands = hands;
         self.keep_heard(heard);
@@ -618,7 +618,7 @@ fn status(s: &mut Scene, pane: &Pane, i: usize, y: f32, w: f32, narrow: bool) {
 /// The drive this page is on, or else the one Windows is on.
 fn drive_of(pane: &Pane) -> Option<&Drive> {
     let at = match &pane.place {
-        Place::At(at) | Place::Biggest(at) | Place::Zip(at, _) => at.first().copied().filter(|_| at.get(1) == Some(&58)),
+        Place::At(at) | Place::Biggest(at) | Place::Twice(at) | Place::Hollow(at) | Place::Compare(at, ..) | Place::Zip(at, _) => at.first().copied().filter(|_| at.get(1) == Some(&58)),
         _ => None,
     };
     let own = || std::env::var("SystemDrive").ok().and_then(|d| d.encode_utf16().next());
@@ -641,7 +641,12 @@ fn strip_plan(s: &mut Scene, says: Option<Strip>, w: f32) -> Option<Said> {
     let all: f32 = widths.iter().map(|w| w + EDGE).sum();
     let most = w - 40.0;
     // Next to the words if there is room, or else under them.
-    let one = s.p.words(&wide(&says.words), PLAIN, None).w;
+    let mut one = s.p.words(&wide(&says.words), PLAIN, None).w;
+    // While something is being done the words change all the time, and the buttons stay where they are.
+    if let Some(busy) = s.hands.busy.as_ref().filter(|_| says.part.is_some()) {
+        one = one.max(busy.wide.get());
+        busy.wide.set(one);
+    }
     let beside = one + all <= most;
     let words = s.p.words(&wide(&says.words), PLAIN, Some((if beside { one + 1.0 } else { most }, 0)));
     let (mut x, mut y) = if beside { (20.0 + one + EDGE, 0.0) } else { (20.0, words.h + 8.0) };
@@ -698,7 +703,7 @@ fn draw_menu(s: &mut Scene, menu: &Menu, w: f32, h: f32) {
     let (one, two) = texts.iter().fold((0f32, 0f32), |m, t| (m.0.max(t.0.w), m.1.max(t.1.w)));
     let checks = menu.items.iter().any(|i| i.1 == "✓");
     // A colour of the window stands in front of its name.
-    let dab = if menu.items.iter().any(|i| matches!(i.2, Do::Look(_))) { 34.0 } else { 0.0 };
+    let dab = if menu.items.iter().any(|i| matches!(i.2, Do::Look(_) | Do::Label(Some(_)))) { 34.0 } else { 0.0 };
     let (mw, mh) = ((one + two + dab + 40.0 + if two > 0.0 || checks { 40.0 } else { 0.0 }).max(220.0), tall * texts.len() as f32 + 8.0);
     let up = menu.at.1 + mh > h - 6.0 && menu.at.1 > h / 2.0;
     let y = if up { menu.at.1 - mh } else { menu.at.1 }.min(h - mh - 6.0).max(6.0);
@@ -727,6 +732,9 @@ fn draw_menu(s: &mut Scene, menu: &Menu, w: f32, h: f32) {
                 look => Colours::look(*look, false).band,
             });
         }
+        if let Do::Label(Some(n)) = act {
+            label(s, *n, r.x + 14.0, line.y + (tall - 26.0) / 2.0, 26.0, if on { s.c.on } else { s.c.ground });
+        }
         s.p.write(text, r.x + 20.0 + dab, line.y + (tall - text.h) / 2.0, ink);
         s.p.write(keys, r.right() - 20.0 - keys.w, line.y + (tall - keys.h) / 2.0, if on { ink } else { s.c.soft });
         if *sign == "✓" {
@@ -739,6 +747,13 @@ fn draw_menu(s: &mut Scene, menu: &Menu, w: f32, h: f32) {
     s.inside = 0;
     s.p.unclip();
     s.p.frame(shown, 4.0, s.c.hand);
+}
+
+/// A colour label. Something of the ground stays around it, so that it is seen on everything.
+pub fn label(s: &mut Scene, n: u8, x: f32, y: f32, size: f32, ground: Colour) {
+    let more = 2.0;
+    s.p.shape(crate::drawings::TAG, rect(0.0, 0.0, 64.0, 64.0), rect(x - more, y - more, size + more * 2.0, size + more * 2.0), true, ground);
+    s.icon(crate::kinds::label(n).icon, x, y, size);
 }
 
 /// A name that was refused shakes its head.

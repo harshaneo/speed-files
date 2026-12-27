@@ -13,7 +13,7 @@
 
 On the left it asks **What do you want to do?** and offers what fits the thing you picked. Your folders and drives are right below. Your files are in the middle, and a look inside the one you picked is on the right. Everything stays in its place, so you never have to search for a button.
 
-It is one small file of about 2 MB. Nothing gets installed, it has no ads and no account, and it does not send anything over the internet.
+It is one small file of about 3 MB. Nothing gets installed, it has no ads and no account, and it does not send anything over the internet.
 
 > **This is an alpha version.** It moves, renames and deletes real files. Please try it on files you have a copy of.
 
@@ -30,7 +30,7 @@ Windows may warn you that the app comes from an unknown publisher, because it is
 
 ### Find while you type
 
-Just start typing, wherever you are, and names from all your drives show up. It can also look for words inside text files and documents.
+Just start typing, wherever you are, and names from all your drives show up. It can also look for words inside your files: text, PDF, Word, Excel, PowerPoint, OpenOffice, e-books, mails and more. Change **In names** to **Inside files** for that.
 
 Small slips are fine: `lighthuose` finds the lighthouse. Names of folders count too, so `pictures boat` finds a boat inside Pictures.
 
@@ -40,7 +40,7 @@ Small slips are fine: `lighthuose` finds the lighthouse. Names of folders count 
 | `"old plans"` | these words, exactly like this |
 | `plan -garden` | plans, but not the one of the garden |
 
-You can also choose a kind, a time and a size, and in a folder you can change **Whole PC** to **Only in here**.
+You can also choose a kind, a time and a size, and in a folder you can change **Whole PC** to **Only in here**. A search you need often can stay on the left: choose **Keep this search**.
 
 ![Typing the word light shows seven things that were found, with the word marked in yellow in their names](pictures/find.png)
 
@@ -70,6 +70,18 @@ Move or copy from one to the other without losing your place. There are tabs too
 
 ![Two folders next to each other in one window](pictures/side-by-side.png)
 
+### Compare two folders
+
+Pick two folders, right-click and choose **Compare these two**. You see what is only in one of them and what is newer. Then make one like the other, or give both everything. It says what it will do before it does it.
+
+![Two folders with photos compared. 8 things are different, 14 files are the same. Buttons offer to make one like the other or to give both everything.](pictures/compare.png)
+
+### Tidy up
+
+Right-click an empty spot in a folder to find **Files you have twice** and **Empty folders**. They are only shown. What goes is up to you.
+
+**Colour labels** mark what belongs together. All things with the same colour are one click away, on the left.
+
 ### Four colours
 
 Blue sky is the one in most pictures here. The others are Green field, Red evening and Night. Choose one under **Look**, or let it follow Windows: blue when Windows is light, night when it is dark. Contrast themes work as well.
@@ -84,8 +96,11 @@ Blue sky is the one in most pictures here. The others are Green field, Red eveni
 
 ### And the rest
 
-- **Everyday work.** Move, copy, rename, delete, and make or open zips.
+- **Everyday work.** Move, copy, rename, delete, and put things in a new folder. A long copy can be paused.
 - **Fast copying.** Many small files are copied side by side.
+- **Packed files.** Make zips, and open zip, 7z, rar, tar and cab like a folder.
+- **Folders from other apps.** If you want, they open in Speed Files too. It is off until you turn it on under **Look**.
+- **Open a terminal here,** right in the folder you see.
 - **As administrator.** For programs that need it. Windows asks you first, as always.
 - **Other apps.** What programs such as 7-Zip add to the right-click menu of Windows is here too.
 - **Undo.** Moving, copying, renaming and deleting to the recycle bin can be taken back with `Ctrl Z`.
@@ -103,8 +118,10 @@ All files in these pictures are made up.
 Speed Files does not send anything over the internet. It keeps a few small files in `%LOCALAPPDATA%\speed.exe`:
 
 - a list of the names on your drives, so that it can find them at once
-- your tabs, your chosen folders and your look
+- your tabs, your chosen folders, kept searches, colour labels and your look
 - `Speed Files crash.txt`, only if something went wrong
+
+It changes a setting of Windows only if you choose **Open folders from other apps here**. Turn that off again before you delete or move Speed Files, or folders will open nowhere. Turning it off puts back what was there before.
 
 You can delete that folder at any time while the app is closed. Things you open out of a zip are put in `Speed Files opened` in your temp folder.
 
@@ -122,6 +139,7 @@ You can delete that folder at any time while the app is closed. Things you open 
 | `F2` `Delete` | Rename, delete |
 | `Ctrl Z` `Ctrl Y` | Undo, do again |
 | `Ctrl T` `Ctrl W` `Ctrl Tab` | New tab, close it, next one |
+| `Ctrl Shift T` | Open the closed tab again |
 | `Ctrl Shift N` `Ctrl H` | New folder, show hidden things |
 
 ## Tell us what went wrong
@@ -143,7 +161,11 @@ The crash file says where in the code it broke. It does not hold the names of yo
 - files that OneDrive keeps online
 - a very fast screen, such as 144 Hz
 - running next to a real game
+- rar files that are really squeezed: we have no program that makes them
+- opening folders from other apps, on a real PC
 - the screen reader, by ear
+
+**It cannot do this yet:** open packed files or read documents that have a password, open 7z files made with PPMd, and find words on scanned pages.
 
 If you try one of these, we would love to hear how it went.
 
@@ -157,7 +179,7 @@ cd app
 cargo +1.101.0-x86_64-pc-windows-gnu build --release -p speed-files
 ```
 
-The app is then in `app/target/release/speed-files.exe`. `cargo test --workspace` runs the tests. They only change files they made themselves, in your temp folder, and a few of those pass through your recycle bin.
+The app is then in `app/target/release/speed-files.exe`. `cargo test --workspace` runs the tests. They only change files they made themselves, in your temp folder, and a few of those pass through your recycle bin. One test uses a key of its own in the registry and removes it again.
 
 | Folder | What is in it |
 | --- | --- |

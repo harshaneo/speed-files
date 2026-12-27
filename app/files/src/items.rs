@@ -1,7 +1,8 @@
 //! Your things: the name of the place, how they are sorted and shown, and the things themselves as tiles, as a list or big.
 
+use crate::compare::{Wish, names_of};
 use crate::card::{icon_of, icon_of_place, row_name};
-use crate::draw::{EDGE, NEW, PLAIN, SMALL, Scene, TALL, ease, fills, mix, number, plain, scroll_bar, used};
+use crate::draw::{EDGE, NEW, PLAIN, SMALL, Scene, TALL, ease, fills, label, mix, number, plain, scroll_bar, used};
 use crate::glance::Glance;
 use crate::hands::Do;
 use crate::kinds::{self, Kind};
@@ -27,8 +28,10 @@ fn ways(pane: &Pane, i: usize) -> [Buttons; 3] {
         if pane.finding() {
             sorts.push(("Best first".into(), Act::Sort(i, Sort::Best), now == Sort::Best));
         }
-        // The biggest files stand by their size, or it would be another page.
-        if !matches!(pane.place, Place::Biggest(_)) || pane.finding() {
+        // The biggest files stand by their size, or it would be another page. Files that are the same stand together.
+        if matches!(pane.place, Place::Hollow(_)) && !pane.finding() {
+            sorts.extend([("Newest", Sort::Newest), ("A to Z", Sort::Name)].map(|(text, by)| (text.into(), Act::Sort(i, by), now == by)));
+        } else if !matches!(pane.place, Place::Biggest(_) | Place::Twice(_) | Place::Compare(..)) || pane.finding() {
             sorts.extend([("Newest", Sort::Newest), ("A to Z", Sort::Name), ("Biggest", Sort::Biggest), ("Kind", Sort::Kind)].map(|(text, by)| (text.into(), Act::Sort(i, by), now == by)));
         }
     }
@@ -39,6 +42,13 @@ fn ways(pane: &Pane, i: usize) -> [Buttons; 3] {
         let filter = pane.filter;
         let kind = SOUGHT.iter().find(|k| k.0 == filter.kind).map_or("", |k| k.1);
         let time = SINCE.iter().find(|t| t.0 == filter.time).map_or("", |t| t.1);
+        if matches!(pane.place, Place::Twice(_)) && !pane.finding() {
+            if page.body == Body::List {
+                more.push(("Pick the extra ones".into(), Act::For(i, Do::PickExtra), false));
+            }
+            more.push((kind.into(), Act::Sift(i, 0), filter.kind.is_some()));
+            return [sorts, shapes, more];
+        }
         more.push((kind.into(), Act::Sift(i, 0), filter.kind.is_some()));
         more.push((time.into(), Act::Sift(i, 1), filter.time.is_some()));
         // Among the biggest ones nobody needs to ask for big ones, and very few files that can be read are big.
@@ -50,7 +60,25 @@ fn ways(pane: &Pane, i: usize) -> [Buttons; 3] {
             if matches!(pane.place, Place::At(_)) && page.from().is_none() && crate::elsewhere::key(&pane.place).is_none() {
                 more.push((HOW_FAR[filter.here as usize].1.into(), Act::Sift(i, 3), filter.here));
             }
+            if let Some(asked) = pane.asked() {
+                let kept = page.spots.iter().any(|s| s.search.as_ref().is_some_and(|s| s.is_like(&asked)));
+                more.push((if kept { "Kept on the side" } else { "Keep this search" }.into(), Act::For(i, Do::KeepSearch), kept));
+            }
         }
+    }
+    if let Some(look) = &page.compared {
+        // Before everything was compared nobody can say what is to be done.
+        if look.is_over() && page.body == Body::List {
+            let [a, b] = names_of(&look.asked.sides).map(|name| say::cut(&name, 24));
+            more.push((format!("Make {b} like {a}"), Act::For(i, Do::Same(Wish::Like(1))), false));
+            more.push((format!("Make {a} like {b}"), Act::For(i, Do::Same(Wish::Like(0))), false));
+            more.push(("Give both everything".into(), Act::For(i, Do::Same(Wish::Both)), false));
+        }
+        if !look.found().gone {
+            more.push(("Compare every byte".into(), Act::For(i, Do::Every), look.asked.every));
+        }
+    } else if matches!(pane.place, Place::Hollow(_)) && !pane.finding() && page.body == Body::List {
+        more.push(("Pick all of them".into(), Act::For(i, Do::PickAll), false));
     }
     if page.unseen > 0 {
         more.push((format!("Show {} hidden", say::count(page.unseen)), Act::For(i, Do::Hidden(true)), false));
@@ -344,6 +372,14 @@ fn item(s: &mut Scene, pane: &Pane, i: usize, n: usize, r: Rect, aside: bool, pi
         let part = if s.motion { 1.0 - (1.0 - (t / 0.5).min(1.0)).powi(3) } else { 1.0 };
         s.p.line(x, under + 6.0, w * part, 3.0, if held { ink } else { s.c.hand });
     }
+    if let Some(&n) = page.labels.get(&row.id).filter(|_| row.extra.is_none()) {
+        let (x, y, size) = match pane.lay.shape {
+            Shape::List => (r.x + 4.0, r.y + 21.0, 18.0),
+            Shape::Big => (r.x + 10.0, r.y + 108.0, 30.0),
+            _ => (r.x + 5.0, r.y + r.h / 2.0 + 8.0, 24.0),
+        };
+        label(s, n, x, y, size, ground);
+    }
     s.show_target(r, act);
     if !held {
         s.show_focus(r, act, s.c.ink);
@@ -351,7 +387,8 @@ fn item(s: &mut Scene, pane: &Pane, i: usize, n: usize, r: Rect, aside: bool, pi
     s.spot(r, act);
     let (what, size) = (page::what(page, s.index, row), page::size(page, s.index, row));
     let when = if row.drive.is_some() || row.extra.is_some() { String::new() } else { say::when(e.time, s.today) };
-    let facts = [&what[..], &size, &when, if hidden { "hidden" } else { "" }].into_iter().filter(|f| !f.is_empty()).fold(plain(&name), |all, fact| format!("{all}, {fact}"));
+    let label = page.labels.get(&row.id).map_or(String::new(), |&n| format!("{} label", kinds::label(n).name.to_lowercase()));
+    let facts = [&what[..], &size, &when, &label, if hidden { "hidden" } else { "" }].into_iter().filter(|f| !f.is_empty()).fold(plain(&name), |all, fact| format!("{all}, {fact}"));
     let on = if pane.picked.is_empty() && !pane.picking { Some(held) } else { pane.can_pick(n).then_some(picked) };
     s.hear(r, Some(act), number((i, "row", &page.title, &name)), Thing { role: Role::Row, name: facts, on, count: Some((n + 1, page.rows.len())), ..Thing::default() });
 

@@ -5,6 +5,11 @@ use speed_base::windows::{Local, local};
 pub const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
 /// 118,638
+/// A long name, as far as there is room for it on a button.
+pub fn cut(name: &str, most: usize) -> String {
+    if name.chars().count() <= most { name.into() } else { format!("{}\u{2026}", name.chars().take(most - 1).collect::<String>().trim_end()) }
+}
+
 pub fn count(n: usize) -> String {
     let digits = n.to_string();
     let mut out = String::new();
@@ -32,6 +37,16 @@ pub fn size(bytes: u64) -> String {
         999_500_000.. => format!("{} GB", short(n / 1e9)),
         999_500.. => format!("{} MB", short(n / 1e6)),
         _ => format!("{} KB", (n / 1e3).round().max(1.0)),
+    }
+}
+
+/// How long something still takes, in steps that people can follow: "about 2 minutes left".
+pub fn left(seconds: f64) -> String {
+    match seconds {
+        5400.0.. => format!("about {} left", many((seconds / 3600.0).round() as usize, "hour")),
+        55.0.. => format!("about {} left", many((seconds / 60.0).round() as usize, "minute")),
+        7.5.. => format!("about {} seconds left", (seconds / 5.0).ceil() as usize * 5),
+        _ => "a few seconds left".into(),
     }
 }
 

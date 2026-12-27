@@ -3,7 +3,7 @@
 use crate::page::Filter;
 use speed_base::index::{BURIED, FOLDER, GONE, Index, ONLINE};
 use speed_base::shelf::Shelf;
-use speed_base::words::{LARGEST, holds, how, plain};
+use speed_base::words::{self, holds, how, plain};
 use speed_change::Path;
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
@@ -104,7 +104,7 @@ fn worth(index: &Index, asked: &Asked) -> Vec<Path> {
         .filter(|&id| {
             let e = index.get(id);
             let name = std::str::from_utf8(index.name(id)).unwrap_or("");
-            !e.is(never) && e.size > 0 && e.size >= asked.filter.size && e.size <= LARGEST && e.time >= since && how(name).is_some() && within.is_none_or(|folder| index.is_within(id, folder)) && asked.filter.fits_kind(name, false)
+            !e.is(never) && e.size >= asked.filter.size && e.time >= since && words::worth(name, e.size) && within.is_none_or(|folder| index.is_within(id, folder)) && asked.filter.fits_kind(name, false)
         })
         .collect();
     ids.sort_unstable_by_key(|&id| std::cmp::Reverse(index.get(id).time));

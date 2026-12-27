@@ -153,7 +153,7 @@ pub fn unpack(bytes: &[u8]) -> Option<Kept> {
             return None;
         }
     }
-    (entries.len() == count && next == count && name_at == names.len() && odd.0.is_empty()).then_some(Kept { index: Index { entries, names, plain, gone: 0, ordered: true, turns: 0 }, places, reached, time })
+    (entries.len() == count && next == count && name_at == names.len() && odd.0.is_empty()).then_some(Kept { index: Index { entries, names, plain, gone: 0, ordered: true, turns: 0, changes: 0 }, places, reached, time })
 }
 
 struct Rest<'a>(&'a [u8]);

@@ -40,6 +40,7 @@ unsafe extern "system" {
 #[link(name = "shell32")]
 unsafe extern "system" {
     fn SHCreateItemFromParsingName(path: *const u16, bind: Object, kind: *const Guid, item: *mut Object) -> i32;
+    fn SHChangeNotify(what: i32, flags: u32, one: *const c_void, two: *const c_void);
 }
 
 /// The functions for devices. They are only fetched when somebody takes a drive out, so the start stays quick.
@@ -90,6 +91,12 @@ const DEVICE_NAME: PropertyKey = PropertyKey(Guid(0x78C34FC8, 0x104A, 0x4ACA, [0
 #[link(name = "advapi32")]
 unsafe extern "system" {
     fn RegGetValueW(root: Object, key: *const u16, value: *const u16, flags: u32, kind: *mut u32, into: *mut c_void, bytes: *mut u32) -> i32;
+    fn RegSetKeyValueW(root: Object, key: *const u16, value: *const u16, kind: u32, from: *const c_void, bytes: u32) -> i32;
+    fn RegDeleteKeyValueW(root: Object, key: *const u16, value: *const u16) -> i32;
+    fn RegOpenKeyExW(root: Object, key: *const u16, options: u32, access: u32, into: *mut Object) -> i32;
+    fn RegQueryInfoKeyW(key: Object, class: *mut u16, class_len: *mut u32, reserved: *mut u32, keys: *mut u32, key_len: *mut u32, class_most: *mut u32, values: *mut u32, name_len: *mut u32, value_len: *mut u32, security: *mut u32, time: *mut u64) -> i32;
+    fn RegDeleteKeyW(root: Object, key: *const u16) -> i32;
+    fn RegCloseKey(key: Object) -> i32;
 }
 
 #[repr(C)]
@@ -100,6 +107,9 @@ const FILE_OPERATION: Guid = Guid(0x3AD05575, 0x8857, 0x4850, [0x92, 0x77, 0x11,
 const I_FILE_OPERATION: Guid = Guid(0x947AAB5F, 0x0A5C, 0x4C13, [0xB4, 0xD6, 0x4B, 0xF7, 0x83, 0x6F, 0xC9, 0xF8]);
 const I_SHELL_ITEM: Guid = Guid(0x43826D1E, 0xE718, 0x42EE, [0xBC, 0x55, 0xA1, 0xE2, 0x61, 0xC3, 0x7B, 0xFE]);
 const I_UNKNOWN: Guid = Guid(0, 0, 0, [0xC0, 0, 0, 0, 0, 0, 0, 0x46]);
+const SHELL_LINK: Guid = Guid(0x00021401, 0, 0, [0xC0, 0, 0, 0, 0, 0, 0, 0x46]);
+const I_SHELL_LINK: Guid = Guid(0x000214F9, 0, 0, [0xC0, 0, 0, 0, 0, 0, 0, 0x46]);
+const I_PERSIST_FILE: Guid = Guid(0x0000010B, 0, 0, [0xC0, 0, 0, 0, 0, 0, 0, 0x46]);
 const I_SINK: Guid = Guid(0x04B0F1A7, 0x9490, 0x44BC, [0x96, 0xE1, 0x42, 0x96, 0xA3, 0x12, 0x52, 0xE2]);
 
 /// Calls number `$slot` in the list of functions of a Windows object.
@@ -236,11 +246,12 @@ pub fn rename(from: &[u16], to: &[u16]) -> Result<(), u32> {
 }
 
 /// Copies one file with everything that belongs to it. Fails if the new name is taken.
-/// `done` grows while it runs, and it ends early, leaving nothing, when `stop` is set.
-pub fn copy_file(from: &[u16], to: &[u16], done: &AtomicU64, stop: &AtomicBool) -> Result<(), u32> {
+/// `done` grows while it runs. `goes_on` is asked again and again, and may take its time to pause the copy.
+/// When it says no, the copy ends early and leaves nothing.
+pub fn copy_file(from: &[u16], to: &[u16], done: &AtomicU64, goes_on: &dyn Fn() -> bool) -> Result<(), u32> {
     struct Told<'a> {
         done: &'a AtomicU64,
-        stop: &'a AtomicBool,
+        goes_on: &'a dyn Fn() -> bool,
         before: AtomicU64,
     }
     unsafe extern "system" fn on_progress(_: i64, copied: i64, _: i64, _: i64, _: u32, _: u32, _: Object, _: Object, told: *const c_void) -> u32 {
@@ -248,10 +259,10 @@ pub fn copy_file(from: &[u16], to: &[u16], done: &AtomicU64, stop: &AtomicBool) 
         let told = unsafe { &*told.cast::<Told>() };
         let before = told.before.swap(copied as u64, Relaxed);
         told.done.fetch_add((copied as u64).saturating_sub(before), Relaxed);
-        told.stop.load(Relaxed) as u32 // 1: stop, and take away what was written
+        !(told.goes_on)() as u32 // 1: stop, and take away what was written
     }
     let (from, to) = (ended(from), ended(to));
-    let told = Told { done, stop, before: AtomicU64::new(0) };
+    let told = Told { done, goes_on, before: AtomicU64::new(0) };
     // SAFETY: both texts end in 0, and `told` outlives the call. Flags: fail if it exists, copy links as links.
     answer(unsafe { CopyFileExW(from.as_ptr(), to.as_ptr(), Some(on_progress), (&raw const told).cast(), null_mut(), 0x1 | 0x800) })
 }
@@ -332,6 +343,93 @@ fn bin_setting(key: &str, value: &str) -> Option<u32> {
     // SAFETY: only reads one number (0x10) into four bytes that are ours. The handle means "this person's settings".
     let result = unsafe { RegGetValueW(0xFFFF_FFFF_8000_0001usize as Object, key.as_ptr(), value.as_ptr(), 0x10, null_mut(), (&raw mut found).cast(), &mut bytes) };
     (result == 0).then_some(found)
+}
+
+// ---------- What opens folders ----------
+
+/// "This person's settings", for the functions about them.
+const PERSON: Object = 0xFFFF_FFFF_8000_0001usize as Object;
+
+/// A text in the settings of Windows. The kind says whether names like %SystemRoot% in it stand for something.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Setting {
+    kind: u32,
+    text: Vec<u16>,
+}
+
+impl Setting {
+    pub fn text(text: &str) -> Setting {
+        Setting::with_kind(1, text)
+    }
+
+    pub fn with_kind(kind: u32, text: &str) -> Setting {
+        Setting { kind, text: with_end(text) }
+    }
+
+    pub fn is(&self, text: &str) -> bool {
+        self.text == with_end(text)
+    }
+}
+
+fn with_end(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain([0]).collect()
+}
+
+/// A text among this person's settings. An empty name is the value of the key itself.
+pub fn setting(key: &str, name: &str) -> Option<Setting> {
+    let (key, name) = (with_end(key), with_end(name));
+    let (mut kind, mut bytes) = (0u32, 0u32);
+    // Only texts, and as they are written (0x10000000).
+    let read = |into: *mut c_void, kind: &mut u32, bytes: &mut u32| unsafe {
+        // SAFETY: both texts end with a 0, and never more than `bytes` is written.
+        RegGetValueW(PERSON, key.as_ptr(), name.as_ptr(), 0x1000_0006, kind, into, bytes)
+    };
+    if read(null_mut(), &mut kind, &mut bytes) != 0 {
+        return None;
+    }
+    let mut text = vec![0u16; bytes as usize / 2 + 1];
+    bytes = text.len() as u32 * 2;
+    if read(text.as_mut_ptr().cast(), &mut kind, &mut bytes) != 0 {
+        return None;
+    }
+    text.truncate(bytes as usize / 2);
+    Some(Setting { kind, text })
+}
+
+/// Writes it, and makes the key if there is none.
+pub fn put_setting(key: &str, name: &str, to: &Setting) -> bool {
+    let (key, name) = (with_end(key), with_end(name));
+    // SAFETY: all three texts end with a 0, and the length is the real one.
+    unsafe { RegSetKeyValueW(PERSON, key.as_ptr(), name.as_ptr(), to.kind, to.text.as_ptr().cast(), to.text.len() as u32 * 2) == 0 }
+}
+
+/// Afterwards it is not there. That is also right if it never was.
+pub fn drop_setting(key: &str, name: &str) -> bool {
+    let (key, name) = (with_end(key), with_end(name));
+    // SAFETY: both texts end with a 0. 2 and 3 mean that there is no such value or key.
+    matches!(unsafe { RegDeleteKeyValueW(PERSON, key.as_ptr(), name.as_ptr()) }, 0 | 2 | 3)
+}
+
+/// Removes a key, but only if there is nothing in it.
+pub fn drop_key(key: &str) -> bool {
+    let key = with_end(key);
+    let mut open: Object = null_mut();
+    let (mut keys, mut values) = (1u32, 1u32);
+    // SAFETY: the text ends with a 0, everything that is not asked for is null, and what was opened is closed.
+    unsafe {
+        if RegOpenKeyExW(PERSON, key.as_ptr(), 0, 1, &mut open) != 0 {
+            return false;
+        }
+        let known = RegQueryInfoKeyW(open, null_mut(), null_mut(), null_mut(), &mut keys, null_mut(), null_mut(), &mut values, null_mut(), null_mut(), null_mut(), null_mut());
+        RegCloseKey(open);
+        known == 0 && keys == 0 && values == 0 && RegDeleteKeyW(PERSON, key.as_ptr()) == 0
+    }
+}
+
+/// Windows is told that something else opens some things now.
+pub fn tell_about_kinds() {
+    // SAFETY: this one takes nothing but its number.
+    unsafe { SHChangeNotify(0x0800_0000, 0, null(), null()) }
 }
 
 // ---------- The recycle bin ----------
@@ -500,6 +598,46 @@ fn copy_one(what: &[u16], into: &[u16]) -> Result<(), u32> {
         said(call!(operation.0, 22, (*mut i32) -> i32, &mut not_all))?;
         if not_all != 0 { Err(HELD_BACK) } else { Ok(()) }
     }
+}
+
+/// Writes a shortcut to a thing. A file with this name would be written over, so `to` has to be one that is free.
+/// `start` is the folder a program starts in.
+pub fn make_shortcut(what: &[u16], start: Option<&[u16]>, to: &[u16]) -> Result<(), u32> {
+    let said = |answer: i32| if answer < 0 { Err(answer as u32) } else { Ok(()) };
+    if what.len() >= 260 || to.len() >= 260 {
+        return Err(206); // "the name is too long": a shortcut has no room for more
+    }
+    let write = || -> Result<(), u32> {
+        let whole = |path: &[u16]| if path.last() == Some(&58) { ended(&[path, &[92]].concat()) } else { ended(path) };
+        let (what, start, to) = (whole(what), start.map(whole), ended(to));
+        // SAFETY: slots and forms as documented, all texts end in 0, and both objects are released at the end.
+        unsafe {
+            let (mut object, mut file) = (null_mut(), null_mut());
+            said(CoCreateInstance(&SHELL_LINK, null_mut(), 0x1, &I_SHELL_LINK, &mut object))?;
+            let link = Shared(object);
+            said(call!(link.0, 20, (*const u16) -> i32, what.as_ptr()))?;
+            if let Some(start) = &start {
+                said(call!(link.0, 9, (*const u16) -> i32, start.as_ptr()))?;
+            }
+            said(call!(link.0, 0, (*const Guid, *mut Object) -> i32, &I_PERSIST_FILE, &mut file))?;
+            let file = Shared(file);
+            said(call!(file.0, 6, (*const u16, i32) -> i32, to.as_ptr(), 0))
+        }
+    };
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            // SAFETY: once for this thread, and given back at its end if it worked.
+            let ready = unsafe { CoInitializeEx(null_mut(), 0x2 | 0x4) };
+            let result = write();
+            if ready >= 0 {
+                // SAFETY: belongs to the call above, and every object is gone by now.
+                unsafe { CoUninitialize() };
+            }
+            result
+        })
+        .join()
+        .unwrap_or(Err(HELD_BACK))
+    })
 }
 
 /// Puts things in the recycle bin. Gives back one answer for every path, in the same order.

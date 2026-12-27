@@ -15,6 +15,7 @@ type Handle = *mut c_void;
 unsafe extern "system" {
     fn CreateFileW(name: *const u16, access: u32, share: u32, security: *const c_void, how: u32, flags: u32, template: Handle) -> Handle;
     fn CloseHandle(handle: Handle) -> i32;
+    fn GetFileInformationByHandle(handle: Handle, about: *mut AboutFile) -> i32;
     fn GetFileInformationByHandleEx(handle: Handle, class: i32, buffer: *mut c_void, bytes: u32) -> i32;
     fn GetLastError() -> u32;
     fn SetThreadErrorMode(mode: u32, old: *mut u32) -> i32;
@@ -35,6 +36,9 @@ unsafe extern "system" {
     fn SystemTimeToTzSpecificLocalTime(zone: *const c_void, utc: *const [u16; 8], local: *mut [u16; 8]) -> i32;
     fn TzSpecificLocalTimeToSystemTime(zone: *const c_void, local: *const [u16; 8], utc: *mut [u16; 8]) -> i32;
     fn SystemTimeToFileTime(parts: *const [u16; 8], time: *mut u64) -> i32;
+    fn MultiByteToWideChar(page: u32, flags: u32, from: *const u8, from_len: i32, to: *mut u16, to_len: i32) -> i32;
+    fn LoadLibraryExW(name: *const u16, reserved: Handle, how: u32) -> Handle;
+    fn GetProcAddress(library: Handle, name: *const u8) -> *mut c_void;
 }
 
 #[link(name = "shell32")]
@@ -49,6 +53,18 @@ unsafe extern "system" {
 
 #[repr(C)]
 struct Guid(u32, u16, u16, [u8; 8]);
+
+/// BY_HANDLE_FILE_INFORMATION
+#[repr(C)]
+#[derive(Default)]
+struct AboutFile {
+    attributes: u32,
+    times: [u32; 6],
+    drive: u32,
+    size: [u32; 2],
+    names: u32,
+    number: [u32; 2],
+}
 
 const LIST_FOLDER: u32 = 0x1; // FILE_LIST_DIRECTORY, and nothing else
 const SHARE_ALL: u32 = 0x7; // others may read, write and delete while we look
@@ -426,6 +442,15 @@ pub fn date_of(path: &[u16]) -> u64 {
     std::fs::symlink_metadata(std::ffi::OsString::from_wide(path)).map_or(0, |about| about.last_write_time())
 }
 
+/// The drive a file is on and its number there. Two names with the same answer are one file.
+pub fn which_file(file: &std::fs::File) -> Option<(u32, u64)> {
+    use std::os::windows::io::AsRawHandle;
+    let mut about = AboutFile::default();
+    // SAFETY: the file is open for as long as we hold it, and the answer has the documented form.
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle().cast(), &mut about) };
+    (ok != 0).then(|| (about.drive, (about.number[0] as u64) << 32 | about.number[1] as u64))
+}
+
 /// Where a link leads, as a plain path. None if it leads nowhere.
 pub fn leads_to(link: &[u16]) -> Option<Vec<u16>> {
     let path: Vec<u16> = link.iter().copied().chain([0]).collect();
@@ -543,6 +568,300 @@ pub fn split_accents(name: &[u16]) -> Option<Vec<u16>> {
     let wrote = unsafe { FoldStringW(FLAGS, name.as_ptr(), name.len() as i32, out.as_mut_ptr(), need) };
     out.truncate(usize::try_from(wrote).ok()?);
     (wrote > 0).then_some(out)
+}
+
+/// Text in one of the older ways to write letters, by its number. As it is, where Windows does not know the way.
+pub fn old_letters(page: u32, bytes: &[u8]) -> String {
+    let mut out = vec![0u16; bytes.len()];
+    let len = i32::try_from(bytes.len()).unwrap_or(0);
+    // SAFETY: both have the length that is given, and no way needs more signs than there are bytes.
+    let wrote = unsafe { MultiByteToWideChar(page, 0, bytes.as_ptr(), len, out.as_mut_ptr(), len) };
+    if wrote <= 0 {
+        return bytes.iter().map(|&b| crate::pdf::windows_letter(b)).collect();
+    }
+    String::from_utf16_lossy(&out[..wrote as usize])
+}
+
+// ---------- Parts of Windows that are only fetched when they are needed ----------
+
+/// A library in Windows' own folder. It stays for as long as the app runs.
+struct Library(Handle);
+// SAFETY: it is only a number, and Windows lets every thread use it.
+unsafe impl Send for Library {}
+unsafe impl Sync for Library {}
+
+impl Library {
+    fn open(name: &str) -> Library {
+        let name: Vec<u16> = name.encode_utf16().chain([0]).collect();
+        // SAFETY: the name ends with a zero. 0x800 looks in Windows' own folder and nowhere else.
+        Library(unsafe { LoadLibraryExW(name.as_ptr(), null_mut(), 0x800) })
+    }
+
+    /// One of its functions. The name ends with a zero.
+    fn find(&self, name: &'static [u8]) -> Option<*mut c_void> {
+        assert_eq!(name.last(), Some(&0));
+        // SAFETY: the library is open and the name ends with a zero.
+        let it = if self.0.is_null() { null_mut() } else { unsafe { GetProcAddress(self.0, name.as_ptr()) } };
+        (!it.is_null()).then_some(it)
+    }
+}
+
+type OpenWay = unsafe extern "system" fn(*mut Handle, *const u16, *const u16, u32) -> i32;
+type HashAll = unsafe extern "system" fn(Handle, *const u8, u32, *const u8, u32, *mut u8, u32) -> i32;
+type SetValue = unsafe extern "system" fn(Handle, *const u16, *const u8, u32, u32) -> i32;
+type MakeKey = unsafe extern "system" fn(Handle, *mut Handle, *mut u8, u32, *const u8, u32, u32) -> i32;
+type Turn = unsafe extern "system" fn(Handle, *const u8, u32, *const c_void, *mut u8, u32, *mut u8, u32, *mut u32, u32) -> i32;
+type CloseKey = unsafe extern "system" fn(Handle) -> i32;
+
+/// What Windows can do with secrets.
+struct Secrets {
+    ways: [Handle; 5],
+    hash: HashAll,
+    key: MakeKey,
+    lock: Turn,
+    unlock: Turn,
+    close: CloseKey,
+}
+// SAFETY: the ways are never changed after they were made, and Windows lets every thread use them.
+unsafe impl Send for Secrets {}
+unsafe impl Sync for Secrets {}
+
+fn secrets() -> Option<&'static Secrets> {
+    static ALL: std::sync::OnceLock<Option<Secrets>> = std::sync::OnceLock::new();
+    ALL.get_or_init(|| {
+        let library = Library::open("bcrypt.dll");
+        // SAFETY: these are the shapes that Windows gives for these functions.
+        let (open, set, all) = unsafe {
+            let open: OpenWay = std::mem::transmute(library.find(b"BCryptOpenAlgorithmProvider\0")?);
+            let set: SetValue = std::mem::transmute(library.find(b"BCryptSetProperty\0")?);
+            let all = Secrets {
+                ways: [null_mut(); 5],
+                hash: std::mem::transmute::<*mut c_void, HashAll>(library.find(b"BCryptHash\0")?),
+                key: std::mem::transmute::<*mut c_void, MakeKey>(library.find(b"BCryptGenerateSymmetricKey\0")?),
+                lock: std::mem::transmute::<*mut c_void, Turn>(library.find(b"BCryptEncrypt\0")?),
+                unlock: std::mem::transmute::<*mut c_void, Turn>(library.find(b"BCryptDecrypt\0")?),
+                close: std::mem::transmute::<*mut c_void, CloseKey>(library.find(b"BCryptDestroyKey\0")?),
+            };
+            (open, set, all)
+        };
+        let mut all = all;
+        let wide = |text: &str| text.encode_utf16().chain([0]).collect::<Vec<u16>>();
+        for (way, name) in all.ways.iter_mut().zip(["MD5", "SHA256", "SHA384", "SHA512", "AES"]) {
+            // SAFETY: there is room for the handle, and the name ends with a zero.
+            if unsafe { open(way, wide(name).as_ptr(), null(), 0) } != 0 {
+                return None;
+            }
+        }
+        let (what, how) = (wide("ChainingMode"), wide("ChainingModeCBC"));
+        // SAFETY: both texts end with a zero, and the length is that of the second one in bytes.
+        (unsafe { set(all.ways[4], what.as_ptr(), how.as_ptr().cast(), how.len() as u32 * 2, 0) } == 0).then_some(all)
+    })
+    .as_ref()
+}
+
+/// A fingerprint of all the parts, one after the other. 5 is MD5, the others are SHA with so many bits.
+pub fn hash(kind: u32, parts: &[&[u8]]) -> Option<Vec<u8>> {
+    let all = secrets()?;
+    let (way, long) = match kind {
+        5 => (0, 16),
+        256 => (1, 32),
+        384 => (2, 48),
+        _ => (3, 64),
+    };
+    let (from, mut out) = (parts.concat(), vec![0; long]);
+    // SAFETY: both have the lengths that are given, and no key is used.
+    (unsafe { (all.hash)(all.ways[way], null(), 0, from.as_ptr(), u32::try_from(from.len()).ok()?, out.as_mut_ptr(), long as u32) } == 0).then_some(out)
+}
+
+/// AES in blocks that lead to each other. What comes in has to be a number of whole blocks.
+pub fn aes(key: &[u8], start: &[u8; 16], data: &[u8], lock: bool) -> Option<Vec<u8>> {
+    let all = secrets()?;
+    let len = u32::try_from(data.len()).ok().filter(|len| len.is_multiple_of(16))?;
+    let (mut start, mut out, mut own, mut wrote) = (*start, vec![0; data.len()], null_mut(), 0);
+    if data.is_empty() {
+        return Some(out);
+    }
+    // SAFETY: Windows makes the room for the key itself, everything has the lengths that are given, and the key is
+    // closed once.
+    unsafe {
+        if (all.key)(all.ways[4], &mut own, null_mut(), 0, key.as_ptr(), key.len() as u32, 0) != 0 {
+            return None;
+        }
+        let turn = if lock { all.lock } else { all.unlock };
+        let done = turn(own, data.as_ptr(), len, null(), start.as_mut_ptr(), 16, out.as_mut_ptr(), len, &mut wrote, 0);
+        (all.close)(own);
+        (done == 0 && wrote == len).then_some(out)
+    }
+}
+
+// ---------- Files with others in them, that Windows can read ----------
+
+type Make = unsafe extern "C" fn() -> Handle;
+type Tell = unsafe extern "C" fn(Handle) -> i32;
+type OpenFile = unsafe extern "C" fn(Handle, *const u16, usize) -> i32;
+type NextOne = unsafe extern "C" fn(Handle, *mut Handle) -> i32;
+type NextBytes = unsafe extern "C" fn(Handle, *mut *const u8, *mut usize, *mut i64) -> i32;
+type SayNumber = unsafe extern "C" fn(Handle) -> i64;
+type SayWide = unsafe extern "C" fn(Handle) -> *const u16;
+type SayBytes = unsafe extern "C" fn(Handle) -> *const u8;
+
+/// The part of Windows that its own "tar" uses. It came with Windows 10.
+struct Opener {
+    make: Make,
+    kinds: Vec<Tell>,
+    open: OpenFile,
+    next: NextOne,
+    bytes: NextBytes,
+    free: Tell,
+    kind: Tell,
+    size: SayNumber,
+    time: SayNumber,
+    wide: SayWide,
+    plain: SayBytes,
+    link: SayBytes,
+    locked: Tell,
+    any_locked: Tell,
+    error: Tell,
+}
+
+fn opener() -> Option<&'static Opener> {
+    static ALL: std::sync::OnceLock<Option<Opener>> = std::sync::OnceLock::new();
+    ALL.get_or_init(|| {
+        let library = Library::open("archiveint.dll");
+        let tell = |name: &'static [u8]| {
+            // SAFETY: all functions that are looked up with this take one handle and give one number.
+            library.find(name).map(|it| unsafe { std::mem::transmute::<*mut c_void, Tell>(it) })
+        };
+        // Only these are switched on. The library knows many more that nobody here asked for.
+        let kinds: [&'static [u8]; 8] = [b"archive_read_support_format_rar\0", b"archive_read_support_format_rar5\0", b"archive_read_support_format_tar\0", b"archive_read_support_format_cab\0", b"archive_read_support_filter_gzip\0", b"archive_read_support_filter_bzip2\0", b"archive_read_support_filter_none\0", b"archive_read_support_format_gnutar\0"];
+        // SAFETY: these are the shapes that the library gives for these functions.
+        unsafe {
+            Some(Opener {
+                make: std::mem::transmute::<*mut c_void, Make>(library.find(b"archive_read_new\0")?),
+                kinds: kinds.into_iter().filter_map(tell).collect(),
+                open: std::mem::transmute::<*mut c_void, OpenFile>(library.find(b"archive_read_open_filename_w\0")?),
+                next: std::mem::transmute::<*mut c_void, NextOne>(library.find(b"archive_read_next_header\0")?),
+                bytes: std::mem::transmute::<*mut c_void, NextBytes>(library.find(b"archive_read_data_block\0")?),
+                free: tell(b"archive_read_free\0")?,
+                kind: tell(b"archive_entry_filetype\0")?,
+                size: std::mem::transmute::<*mut c_void, SayNumber>(library.find(b"archive_entry_size\0")?),
+                time: std::mem::transmute::<*mut c_void, SayNumber>(library.find(b"archive_entry_mtime\0")?),
+                wide: std::mem::transmute::<*mut c_void, SayWide>(library.find(b"archive_entry_pathname_w\0")?),
+                plain: std::mem::transmute::<*mut c_void, SayBytes>(library.find(b"archive_entry_pathname\0")?),
+                link: std::mem::transmute::<*mut c_void, SayBytes>(library.find(b"archive_entry_hardlink\0")?),
+                locked: tell(b"archive_entry_is_encrypted\0")?,
+                any_locked: tell(b"archive_read_has_encrypted_entries\0")?,
+                error: tell(b"archive_errno\0")?,
+            })
+        }
+    })
+    .as_ref()
+}
+
+/// One thing in such a file.
+pub struct Inside {
+    pub name: String,
+    pub folder: bool,
+    pub link: bool,
+    pub size: u64,
+    pub time: u64,
+    pub locked: bool,
+}
+
+/// Goes through such a file from its start to its end.
+pub struct Archive {
+    with: &'static Opener,
+    it: Handle,
+}
+
+impl Drop for Archive {
+    fn drop(&mut self) {
+        // SAFETY: it was made by the library and is given back once, here.
+        unsafe { (self.with.free)(self.it) };
+    }
+}
+
+impl Archive {
+    pub fn open(path: &std::path::Path) -> Result<Archive, crate::zip::Trouble> {
+        use std::os::windows::ffi::OsStrExt;
+        let with = opener().ok_or(crate::zip::Trouble::Unknown(0))?;
+        let name: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        // SAFETY: the library makes the handle, which is checked, and the name ends with a zero.
+        unsafe {
+            let archive = Archive { with, it: (with.make)() };
+            if archive.it.is_null() {
+                return Err(crate::zip::Trouble::Drive(8));
+            }
+            for kind in &with.kinds {
+                kind(archive.it);
+            }
+            if (with.open)(archive.it, name.as_ptr(), 1 << 17) < -20 { Err(archive.trouble(false)) } else { Ok(archive) }
+        }
+    }
+
+    /// `known` is whether the library found out what kind of file it is. Asking for locked things before that crashes it.
+    fn trouble(&self, known: bool) -> crate::zip::Trouble {
+        // SAFETY: the handle is open.
+        let (locked, error) = unsafe { (if known { (self.with.any_locked)(self.it) } else { 0 }, (self.with.error)(self.it)) };
+        match error {
+            _ if locked > 0 => crate::zip::Trouble::Locked,
+            2 => crate::zip::Trouble::Drive(2),
+            13 => crate::zip::Trouble::Drive(5),
+            _ => crate::zip::Trouble::Damaged,
+        }
+    }
+
+    pub fn next(&mut self) -> Result<Option<Inside>, crate::zip::Trouble> {
+        let mut one = null_mut();
+        // SAFETY: the handle is open, and there is room for the answer. What it points to is good until the next call.
+        unsafe {
+            match (self.with.next)(self.it, &mut one) {
+                1 => return Ok(None),
+                n if n < -20 || one.is_null() => return Err(self.trouble(true)),
+                _ => {}
+            }
+            let (wide, plain) = ((self.with.wide)(one), (self.with.plain)(one));
+            // Newer programs write UTF-8 without saying so. By chance, other letters hardly ever look like it.
+            let bytes = if plain.is_null() { &[][..] } else { std::ffi::CStr::from_ptr(plain.cast()).to_bytes() };
+            let name = if let Some(name) = std::str::from_utf8(bytes).ok().filter(|n| !n.is_ascii()) {
+                name.to_string()
+            } else if !wide.is_null() {
+                let long = (0..32_768).take_while(|&n| *wide.add(n) != 0).count();
+                String::from_utf16_lossy(std::slice::from_raw_parts(wide, long))
+            } else {
+                old_letters(1252, bytes)
+            };
+            let kind = (self.with.kind)(one) & 0xF000;
+            let seconds = (self.with.time)(one);
+            let time = if seconds > 0 { (seconds.min(1 << 36) as u64 + 11_644_473_600) * 10_000_000 } else { 0 };
+            let (link, locked) = (!(self.with.link)(one).is_null(), (self.with.locked)(one) != 0);
+            Ok(Some(Inside { name, folder: kind == 0x4000, link: link || !matches!(kind, 0x4000 | 0x8000), size: (self.with.size)(one).max(0) as u64, time, locked }))
+        }
+    }
+
+    /// What is in the thing that came last. Holes in it are filled with nothing.
+    pub fn read(&mut self, to: &mut dyn FnMut(&[u8]) -> Result<(), crate::zip::Trouble>) -> Result<(), crate::zip::Trouble> {
+        let mut at = 0i64;
+        loop {
+            let (mut bytes, mut long, mut from) = (null(), 0usize, 0i64);
+            // SAFETY: the handle is open, and there is room for the three answers.
+            match unsafe { (self.with.bytes)(self.it, &mut bytes, &mut long, &mut from) } {
+                1 => return Ok(()),
+                n if n < -20 => return Err(self.trouble(true)),
+                _ => {}
+            }
+            while at < from {
+                let hole = (from - at).min(1 << 16);
+                to(&vec![0; hole as usize])?;
+                at += hole;
+            }
+            if long > 0 && !bytes.is_null() {
+                // SAFETY: the library says that so many bytes are there, until the next call.
+                to(unsafe { std::slice::from_raw_parts(bytes, long) })?;
+                at += long as i64;
+            }
+        }
+    }
 }
 
 #[cfg(test)]

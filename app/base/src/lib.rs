@@ -8,9 +8,13 @@ pub mod find;
 pub mod index;
 pub mod kept;
 pub mod names;
+mod office;
 pub mod order;
+pub mod packs;
+mod pdf;
 pub mod scan;
 pub mod shelf;
+mod seven;
 #[path = "shell/windows.rs"]
 pub mod shell;
 pub mod windows;

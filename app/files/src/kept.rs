@@ -4,6 +4,8 @@
 use std::fs;
 use std::path::PathBuf;
 
+use crate::kinds::LABELS;
+use crate::page::{Filter, SINCE, SIZES, SOUGHT, Search, Sort};
 use crate::shape::Shape;
 use speed_window::wide;
 
@@ -19,12 +21,43 @@ pub struct Wishes {
     pub pins: Vec<Vec<u16>>,
     /// The folders with a shape of their own, and those in them that have another one again.
     pub shapes: Vec<(Vec<u16>, Shape)>,
+    /// The things with a colour label, and searches to use again.
+    pub labels: Vec<(Vec<u16>, u8)>,
+    pub searches: Vec<Search>,
     /// The parts of the side panel that are closed.
     pub folded: [bool; 2],
 }
 
 /// More folders than this are not remembered. The oldest go first.
 const SHAPES: usize = 300;
+
+/// More labels than this are not remembered.
+pub const MOST_LABELS: usize = 5000;
+
+const SORTS: [(Sort, &str); 5] = [(Sort::Best, "best"), (Sort::Newest, "newest"), (Sort::Name, "name"), (Sort::Biggest, "biggest"), (Sort::Kind, "kind")];
+
+/// Everything about a search in one line. What was typed comes last.
+fn pack_search(s: &Search) -> Vec<u16> {
+    let f = s.filter;
+    let kind = SOUGHT.iter().find(|k| k.0 == f.kind).map_or("", |k| k.1);
+    let time = SINCE.iter().find(|t| t.0 == f.time).map_or("", |t| t.1);
+    let sort = SORTS.iter().find(|k| k.0 == s.sort).map_or("", |k| k.1);
+    let head = format!("search\t{sort}\t{kind}\t{time}\t{}\t{}\t", f.size, if f.inside { "inside" } else { "names" });
+    [&wide(&head)[..], &s.at, &[9], &s.typed].concat()
+}
+
+/// None if it is not whole. Then nothing is better than a search for something else.
+fn unpack_search(line: &[u16]) -> Option<Search> {
+    let words: Vec<&[u16]> = line.splitn(8, |&c| c == 9).collect();
+    let [_, sort, kind, time, size, inside, at, typed] = words[..] else { return None };
+    let is = |word: &[u16], text: &str| *word == wide(text);
+    let size = String::from_utf16(size).ok()?.parse().ok().filter(|n| SIZES.iter().any(|s| s.0 == *n))?;
+    if typed.is_empty() || typed.contains(&0) || !(at.is_empty() || matches!(at, [_, 58, ..]) && !at.contains(&0)) {
+        return None;
+    }
+    let filter = Filter { kind: SOUGHT.iter().find(|k| is(kind, k.1))?.0, time: SINCE.iter().find(|t| is(time, t.1))?.0, size, inside: is(inside, "inside"), here: !at.is_empty() };
+    Some(Search { at: at.to_vec(), typed: typed.to_vec(), filter, sort: SORTS.iter().find(|s| is(sort, s.1))?.0 })
+}
 
 const FOLDED: [&str; 2] = ["closed do", "closed go"];
 
@@ -52,6 +85,14 @@ impl Wishes {
             text.extend(wide("\r\nfolder\t"));
             text.extend(pin);
         }
+        for search in &self.searches {
+            text.extend(wide("\r\n"));
+            text.extend(pack_search(search));
+        }
+        for (path, label) in &self.labels[self.labels.len().saturating_sub(MOST_LABELS)..] {
+            text.extend(wide(&format!("\r\nlabel {}\t", LABELS[*label as usize].name.to_lowercase())));
+            text.extend(path);
+        }
         for (path, shape) in &self.shapes[self.shapes.len().saturating_sub(SHAPES)..] {
             text.extend(wide(&format!("\r\n{}\t", word(*shape))));
             text.extend(path);
@@ -75,6 +116,19 @@ impl Wishes {
                 && !pin.contains(&0)
             {
                 wishes.pins.push(pin.to_vec());
+            }
+            if line.starts_with(&wide("search\t")) {
+                wishes.searches.extend(unpack_search(line));
+            }
+            if line.starts_with(&wide("label ")) {
+                for (n, label) in LABELS.iter().enumerate() {
+                    if let Some(path) = line.strip_prefix(&wide(&format!("label {}\t", label.name.to_lowercase()))[..])
+                        && matches!(path, [_, 58, 92, _, ..])
+                        && !path.contains(&0)
+                    {
+                        wishes.labels.push((path.to_vec(), n as u8));
+                    }
+                }
             }
             for shape in Shape::ALL {
                 if let Some(path) = line.strip_prefix(&wide(&format!("{}\t", word(shape)))[..])
@@ -132,7 +186,18 @@ mod tests {
 
     #[test]
     fn wishes() {
-        let some = Wishes { hidden: true, pins: vec![wide(r"C:\Work\මගේ 😀"), wide(r"\\server\share")], shapes: vec![(wide("D:"), Shape::Big), (wide(r"D:\Old"), Shape::List), (wide("*found"), Shape::Tiles), (wide(r"D:\Old\Photos"), Shape::One)], folded: [false, true] };
+        let some = Wishes { hidden: true, pins: vec![wide(r"C:\Work\මගේ 😀"), wide(r"\\server\share")], shapes: vec![(wide("D:"), Shape::Big), (wide(r"D:\Old"), Shape::List), (wide("*found"), Shape::Tiles), (wide(r"D:\Old\Photos"), Shape::One)], folded: [false, true],
+            labels: vec![(wide(r"C:\Work\plan.txt"), 0), (wide(r"D:\Old"), 5)],
+            searches: vec![
+                Search { at: Vec::new(), typed: wide("tax\t2026"), filter: Filter { kind: Some(crate::page::Sought::Paper), time: Some(crate::page::Since::Year), size: 1_000_000, inside: false, here: false }, sort: Sort::Newest },
+                Search { at: wide(r"C:\Work"), typed: wide("මගේ"), filter: Filter { inside: true, here: true, ..Filter::default() }, sort: Sort::Best },
+            ],
+        };
+        assert_eq!(some.searches[0].name(), wide("\u{201c}tax\t2026\u{201d}, documents, last 12 months, over 1 MB"));
+        assert_eq!(some.searches[1].name(), wide("\u{201c}මගේ\u{201d}, inside files, in Work"));
+        for odd in ["search\tbest\tAny kind", "search\tbest\tCats\tAny time\t0\tnames\t\tx", "search\tbest\tAny kind\tAny time\t0\tnames\t\t", "label pink\tC:\\a", "label red\ta"] {
+            assert_eq!(Wishes::unpack(&wide(&format!("{HEAD}\r\n{odd}"))), Some(Wishes::default()), "{odd}");
+        }
         assert_eq!(Wishes::unpack(&some.pack()), Some(some));
         assert_eq!(Wishes::unpack(&wide(&format!("{HEAD}\r\nfolder\tC:relative\r\nfolder\t"))), Some(Wishes::default()));
         assert_eq!(Wishes::unpack(&[]), None);

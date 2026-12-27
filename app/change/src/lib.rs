@@ -13,11 +13,13 @@
 //! 7. If something does not work, what was there stays there, and the answer says why.
 
 mod deflate;
+mod folders;
 mod history;
 mod names;
 mod windows;
 mod zips;
 
+pub use folders::Folders;
 pub use history::History;
 pub use windows::take_out_drive;
 pub use names::{MARK, NameTrouble, ending_at, numbered, trouble_with_name};
@@ -50,6 +52,10 @@ pub enum Job {
     /// One name for all of them, with a number behind it. Endings stay.
     RenameMany { what: Vec<Path>, name: Vec<u16> },
     NewFolder { into: Path, name: Vec<u16> },
+    /// A new folder, with these things in it.
+    Gather { what: Vec<Path>, into: Path, name: Vec<u16> },
+    /// A shortcut to each of them.
+    Shortcut { what: Vec<Path>, into: Path },
     /// An empty one.
     NewFile { into: Path, name: Vec<u16> },
     /// Things that got a number take the name they wanted. What has that name goes to the recycle bin.
@@ -64,9 +70,32 @@ pub enum Job {
     Send { what: Vec<Path>, into: Path },
     /// So that nobody changes files by mistake, or the end of that.
     ReadOnly { what: Vec<Path>, on: bool },
+    /// Makes one folder like another: these are copied over, and take the place of what had their name.
+    /// Then these go away, if all went well. In the folders of `for_good` there is no recycle bin, and the person said
+    /// that what is there may be gone for good.
+    Match { take: Vec<Pair>, away: Vec<(Path, Had)>, for_good: Vec<Path> },
     Undo { steps: Vec<Step> },
     /// The same for the steps that an `Undo` left, so everything is done again.
     Redo { steps: Vec<Step> },
+}
+
+/// What was there when somebody decided what to do with it. If it is something else by now, it is left alone.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Had {
+    Nothing,
+    /// How much is in it.
+    Folder(u64),
+    /// Its size, and when it was changed.
+    File(u64, u64),
+}
+
+/// Something that is copied to a place of its own. Both have the same name.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Pair {
+    pub from: Path,
+    pub to: Path,
+    pub size: u64,
+    pub had: Had,
 }
 
 /// Something that got a number because its name was taken.
@@ -148,6 +177,9 @@ pub struct Done {
     pub taken: Vec<Taken>,
     /// For `DeleteForGood`, `Undo` and `Redo`: how many things it worked for.
     pub count: usize,
+    /// For `Match` where there is no recycle bin: what has a new one in its place. The old ones are gone, so there is
+    /// no step for these. Undoing one would only take the new one away too.
+    pub replaced: Vec<Path>,
     pub stopped: bool,
     /// For `Undo` and `Redo`: the steps that did not work now, but may the next time.
     pub left: Vec<Step>,
@@ -168,9 +200,21 @@ impl Done {
 #[derive(Default)]
 pub struct Progress {
     pub stop: AtomicBool,
+    /// As long as this is set, nothing more is copied. What was copied so far waits under its unfinished name.
+    pub pause: AtomicBool,
     /// In bytes, for what has to be copied. Zero if nothing has.
     pub done: AtomicU64,
     pub total: AtomicU64,
+}
+
+impl Progress {
+    /// Waits here for as long as the job is paused. False if it was stopped, which also ends a pause.
+    fn goes_on(&self) -> bool {
+        while self.pause.load(Relaxed) && !self.stop.load(Relaxed) {
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        !self.stop.load(Relaxed)
+    }
 }
 
 /// Places that must stay where they are, or Windows and the apps on it stop working.
@@ -238,6 +282,11 @@ pub fn is_in(path: &[u16], folder: &[u16]) -> bool {
     path.len() >= folder.len() && matches!(path.get(folder.len()), None | Some(&SLASH)) && win::same(&path[..folder.len()], folder)
 }
 
+/// Whether Windows takes these for the same name.
+pub fn same_name(a: &[u16], b: &[u16]) -> bool {
+    win::same(a, b)
+}
+
 /// Leaves out what is inside another one of them already.
 pub fn tops(mut paths: Vec<Path>) -> Vec<Path> {
     let all: std::collections::HashSet<Path> = paths.iter().cloned().collect();
@@ -288,7 +337,7 @@ fn why(error: u32) -> Why {
         32 | 33 | 1224 | 0x8027_0024 | 0x8027_0025 => Why::InUse,
         80 | 183 => Why::Taken,
         112 | 39 => Why::NoRoom(0, 0),
-        123 | 161 | 267 => Why::BadName,
+        123 | 161 | 206 | 267 => Why::BadName,
         145 => Why::NotEmpty,
         223 => Why::TooBigForDrive,
         1235 | win::HELD_BACK => Why::Stopped,
@@ -329,6 +378,22 @@ pub fn run(job: &Job, rules: &Rules, progress: &Progress) -> Done {
             }
             Err(why) => done.troubles.push(Trouble { path: into.clone(), why }),
         },
+        Job::Gather { what, into, name } => gather(what, into, name, rules, progress, &mut done),
+        Job::Shortcut { what, into } => {
+            for path in what {
+                if progress.stop.load(Relaxed) {
+                    done.stopped = true;
+                    break;
+                }
+                match shortcut(path, into) {
+                    Ok((to, numbered)) => {
+                        done.numbered += numbered as usize;
+                        done.steps.push(Step::Copied { to });
+                    }
+                    Err(why) => done.troubles.push(Trouble { path: path.clone(), why }),
+                }
+            }
+        }
         Job::NewFile { into, name } => {
             let make = |to: &Path| fs::File::options().write(true).create_new(true).open(file(to)).map(drop).map_err(|e| number(&e));
             let made = if names::trouble_with_name(name).is_some() { Err(Why::BadName) } else { with_free_name(into, name, false, make) };
@@ -371,6 +436,7 @@ pub fn run(job: &Job, rules: &Rules, progress: &Progress) -> Done {
                 }
             }
         }
+        Job::Match { take, away, for_good } => make_same(take, away, for_good, rules, progress, &mut done),
         Job::Undo { steps } | Job::Redo { steps } => undo(steps, rules, progress, &mut done),
     }
     done
@@ -472,6 +538,149 @@ fn replace(t: &Taken, rules: &Rules, progress: &Progress, done: &mut Done) -> Re
     }
 }
 
+/// Whether what is deleted there can be brought back.
+pub fn has_bin(path: &[u16]) -> bool {
+    win::bin_room(&long(path)).is_some_and(|room| room > 0)
+}
+
+fn still(at: &Path, had: Had) -> bool {
+    match (fs::symlink_metadata(file(at)), had) {
+        (Err(e), Had::Nothing) => matches!(why(number(&e)), Why::NotHere),
+        (Ok(m), Had::Folder(_)) => m.is_dir(),
+        (Ok(m), Had::File(size, time)) => m.is_file() && (m.file_size(), m.last_write_time()) == (size, time),
+        _ => false,
+    }
+}
+
+/// What is deleted for good must hold just what it held when the person said yes.
+fn still_all(at: &Path, had: Had) -> bool {
+    match had {
+        Had::Folder(size) => list(at, &Progress::default()).is_ok_and(|things| things.iter().map(|t| t.size).sum::<u64>() == size),
+        _ => still(at, had),
+    }
+}
+
+fn make_same(take: &[Pair], away: &[(Path, Had)], for_good: &[Path], rules: &Rules, progress: &Progress, done: &mut Done) {
+    progress.total.store(take.iter().map(|p| p.size).sum(), Relaxed);
+    let folder_of = |p: &Pair| parent(&p.to).unwrap_or_default().to_vec();
+    // All that goes into the same folder goes together.
+    for group in take.chunk_by(|a, b| folder_of(a) == folder_of(b)) {
+        if progress.stop.load(Relaxed) {
+            break;
+        }
+        let into = folder_of(&group[0]);
+        let gone_for_good = for_good.iter().any(|f| is_in(&into, f));
+        let mut good: Vec<&Pair> = Vec::new();
+        for pair in group {
+            let fine = match rules.allow(&pair.to) {
+                Err(why) => Err(why),
+                Ok(()) if !win::same(name_of(&pair.from), name_of(&pair.to)) => Err(Why::BadName),
+                Ok(()) if !still(&pair.to, pair.had) || gone_for_good && !still_all(&pair.to, pair.had) => Err(Why::Changed),
+                Ok(()) => Ok(()),
+            };
+            match fine {
+                Ok(()) => good.push(pair),
+                Err(why) => done.troubles.push(Trouble { path: pair.to.clone(), why }),
+            }
+        }
+        // The new ones come first, next to the old ones and with a number, so at no time is there none of them.
+        let what: Vec<Path> = good.iter().map(|p| p.from.clone()).collect();
+        let mut copied = Done::default();
+        place_all(&what, &into, false, rules, progress, &mut copied);
+        done.stopped |= copied.stopped;
+        done.troubles.append(&mut copied.troubles);
+        // Someone took a name just now, so nobody has decided about that one.
+        let (taken, late): (Vec<Taken>, Vec<Taken>) = copied.taken.drain(..).partition(|t| good.iter().any(|p| p.had != Had::Nothing && win::same(&p.to, &t.wanted) && still(&p.to, p.had)));
+        let ours = |at: &Path| {
+            let _ = delete_for_good(at);
+        };
+        for t in late {
+            ours(&t.now);
+            copied.steps.retain(|s| !matches!(s, Step::Copied { to } if *to == t.now));
+            done.troubles.push(Trouble { path: t.wanted, why: Why::Changed });
+        }
+        done.steps.append(&mut copied.steps);
+        let mut old = Done::default();
+        if !gone_for_good && !taken.is_empty() {
+            // What is still to be done here is short, and half of it would be worse than all of it.
+            delete(&taken.iter().map(|t| t.wanted.clone()).collect::<Vec<_>>(), rules, &Progress::default(), &mut old);
+        }
+        for t in taken {
+            let binned = old.steps.iter().position(|s| matches!(s, Step::Binned { from, .. } if *from == t.wanted)).map(|n| old.steps.remove(n));
+            let result = if gone_for_good {
+                // The old one steps aside, and only goes when the new one has its place.
+                let aside = half_name(&into, name_of(&t.wanted));
+                patiently(|| win::rename(&long(&t.wanted), &long(&aside))).map_err(why).and_then(|()| {
+                    patiently(|| win::rename(&long(&t.now), &long(&t.wanted))).map_err(|e| {
+                        let _ = patiently(|| win::rename(&long(&aside), &long(&t.wanted)));
+                        why(e)
+                    })?;
+                    let _ = delete_for_good(&aside);
+                    Ok(())
+                })
+            } else if let Some(step) = binned {
+                match patiently(|| win::rename(&long(&t.now), &long(&t.wanted))) {
+                    Ok(()) => {
+                        done.steps.push(step);
+                        Ok(())
+                    }
+                    Err(error) => {
+                        let mut back = Done::default();
+                        undo(std::slice::from_ref(&step), rules, &Progress::default(), &mut back);
+                        if !back.left.is_empty() || !back.troubles.is_empty() {
+                            done.steps.push(step);
+                        }
+                        Err(why(error))
+                    }
+                }
+            } else {
+                Err(old.troubles.iter().find(|o| o.path == t.wanted).map_or(Why::InUse, |o| o.why))
+            };
+            match result {
+                Ok(()) if gone_for_good => {
+                    done.steps.retain(|s| !matches!(s, Step::Copied { to } if *to == t.now));
+                    done.replaced.push(t.wanted);
+                }
+                Ok(()) => done.steps.push(Step::Moved { from: t.now, to: t.wanted }),
+                Err(why) => {
+                    ours(&t.now);
+                    done.steps.retain(|s| !matches!(s, Step::Copied { to } if *to == t.now));
+                    done.troubles.push(Trouble { path: t.wanted, why });
+                }
+            }
+        }
+    }
+    // If something was not copied, then nothing goes either: it may be the only one there is.
+    if progress.stop.load(Relaxed) || !done.troubles.is_empty() {
+        done.stopped |= progress.stop.load(Relaxed);
+        return;
+    }
+    let (mut to_bin, mut gone) = (Vec::new(), Vec::new());
+    for (path, had) in away {
+        let bin = !for_good.iter().any(|f| is_in(path, f));
+        if *had == Had::Nothing || !still(path, *had) || !bin && !still_all(path, *had) {
+            done.troubles.push(Trouble { path: path.clone(), why: Why::Changed });
+        } else if bin {
+            to_bin.push(path.clone());
+        } else {
+            gone.push(path.clone());
+        }
+    }
+    if !to_bin.is_empty() {
+        delete(&to_bin, rules, progress, done);
+    }
+    for path in gone {
+        if progress.stop.load(Relaxed) {
+            done.stopped = true;
+            break;
+        }
+        match rules.allow(&path).and_then(|()| delete_for_good(&path)) {
+            Ok(()) => done.count += 1,
+            Err(why) => done.troubles.push(Trouble { path, why }),
+        }
+    }
+}
+
 /// Phones can only be read through the shell, which asks nobody and replaces what it likes. So it copies into a new
 /// folder of ours, and from there the things get their names by our own rules.
 fn fetch(what: &[(Path, Vec<u16>)], into: &Path, progress: &Progress, done: &mut Done) {
@@ -524,6 +733,40 @@ fn new_folder(into: &[u16], name: &[u16]) -> Result<(Path, bool), Why> {
         return Err(Why::BadName);
     }
     with_free_name(into, name, true, |to| fs::create_dir(file(to)).map_err(|e| number(&e))).map_err(|w| if w == Why::NotHere { Why::NoPlace } else { w })
+}
+
+/// Makes a folder and moves things into it. If none of them can go, there is no folder either.
+fn gather(what: &[Path], into: &Path, name: &[u16], rules: &Rules, progress: &Progress, done: &mut Done) {
+    let (at, _) = match new_folder(into, name) {
+        Ok(made) => made,
+        Err(why) => return done.troubles.push(Trouble { path: into.clone(), why }),
+    };
+    place_all(what, &at, true, rules, progress, done);
+    // Windows itself only takes away a folder that is empty.
+    if done.steps.is_empty() && fs::remove_dir(file(&at)).is_ok() {
+        return;
+    }
+    done.steps.insert(0, Step::Made { at });
+}
+
+/// "plan.lnk" for "plan.txt". It leads to the thing, which stays where it is.
+fn shortcut(path: &Path, into: &Path) -> Result<(Path, bool), Why> {
+    let folder = fs::symlink_metadata(file(path)).map_err(|e| why(number(&e)))?.is_dir();
+    if !fs::metadata(file(into)).is_ok_and(|m| m.is_dir()) {
+        return Err(Why::NoPlace);
+    }
+    let old = name_of(path);
+    // A drive is called C:, and no name can have that.
+    let stem: Vec<u16> = if parent(path).is_none() { [&"Drive ".encode_utf16().collect::<Vec<_>>()[..], &path[..1]].concat() } else { old[..names::ending_at(old, folder)].to_vec() };
+    let name = [&stem[..], &".lnk".encode_utf16().collect::<Vec<_>>()].concat();
+    // Windows would write over whatever has the name. So it writes under one that is free, and the real name comes after.
+    let half = half_name(into, &name);
+    let made = win::make_shortcut(path, if folder { None } else { parent(path) }, &half).map_err(why);
+    let named = made.and_then(|()| with_free_name(into, &name, false, |to| patiently(|| win::rename(&long(&half), &long(to)))));
+    if named.is_err() {
+        let _ = fs::remove_file(file(&half));
+    }
+    named
 }
 
 /// Tries the name, then the name with 2, 3 and so on behind it, until one is free.
@@ -584,7 +827,8 @@ fn place_all(what: &[Path], into: &Path, moving: bool, rules: &Rules, progress: 
         }
     }
     let total: u64 = far.iter().flat_map(|f| &f.1).map(|t| t.size).sum();
-    progress.total.store(total, Relaxed);
+    // Who has many groups to copy has said how much it is in all.
+    let _ = progress.total.compare_exchange(0, total, Relaxed, Relaxed);
     if let Some(free) = win::room(&long(into)).filter(|&free| free < total) {
         done.troubles.extend(far.iter().map(|f| Trouble { path: f.0.clone(), why: Why::NoRoom(total, free) }));
         return;
@@ -592,7 +836,7 @@ fn place_all(what: &[Path], into: &Path, moving: bool, rules: &Rules, progress: 
     // Files picked one by one go together, a few at a time. A folder goes alone, because its files go together already.
     let alone = |f: &(&Path, Vec<Thing>)| matches!(f.1[0].kind, Kind::Folder | Kind::FolderLink);
     let mut from = 0;
-    while from < far.len() && !progress.stop.load(Relaxed) {
+    while from < far.len() && progress.goes_on() {
         let mut to = from + 1;
         // Of two with the same name, the first one has to be done before the second one gets its number.
         while !alone(&far[from]) && to < far.len() && to - from < TOGETHER && !alone(&far[to]) && !far[from..to].iter().any(|f| win::same(name_of(f.0), name_of(far[to].0))) {
@@ -856,7 +1100,7 @@ fn copy_all(path: &Path, things: &[Thing], half: &Path, moving: bool, progress: 
         let thing = &things[i];
         let (from, to) = (beside(path, &thing.way), beside(half, &thing.way));
         let (before, made) = seen(&from)?;
-        win::copy_file(&long(&from), &long(&to), &progress.done, &progress.stop).map_err(|e| match why(e) {
+        win::copy_file(&long(&from), &long(&to), &progress.done, &|| progress.goes_on()).map_err(|e| match why(e) {
             Why::Taken => Why::Other(e), // our own unfinished folder is ours alone, so something is odd here
             why => why,
         })?;
@@ -876,7 +1120,7 @@ fn copy_all(path: &Path, things: &[Thing], half: &Path, moving: bool, progress: 
     };
     let files = things.iter().enumerate().filter(|(_, t)| matches!(t.kind, Kind::File | Kind::FileLink)).map(|(i, t)| (i, t.size));
     side_by_side(files, |i| {
-        let result = if progress.stop.load(Relaxed) { Err(Why::Stopped) } else { one(i) };
+        let result = if progress.goes_on() { one(i) } else { Err(Why::Stopped) };
         if let Err(why) = result {
             trouble.lock().unwrap().get_or_insert(why);
             return false;
@@ -1010,12 +1254,18 @@ fn delete(what: &[Path], rules: &Rules, progress: &Progress, done: &mut Done) {
 /// Goes through the steps backwards. By the same rules: nothing is replaced, and nothing is deleted for good.
 /// It leaves steps of its own. Undoing those does everything again.
 fn undo(steps: &[Step], rules: &Rules, progress: &Progress, done: &mut Done) {
-    let mut copies = Vec::new();
+    let mut copies: Vec<Path> = Vec::new();
     for step in steps.iter().rev() {
         if progress.stop.load(Relaxed) {
             done.stopped = true;
             done.left.push(step.clone());
             continue;
+        }
+        // If a copy has the name that something gets back now, it has to go first.
+        if let Step::Moved { from: home, .. } | Step::Binned { from: home, .. } = step
+            && copies.iter().any(|c| win::same(c, home))
+        {
+            bin_copies(std::mem::take(&mut copies), progress, done);
         }
         // Each gives the step it was, where the thing should be now, and where it is.
         let (path, result) = match step {
@@ -1060,21 +1310,26 @@ fn undo(steps: &[Step], rules: &Rules, progress: &Progress, done: &mut Done) {
             }
         }
     }
-    if !copies.is_empty() {
-        let mut binned = Done::default();
-        delete(&copies, &Rules { keep: Vec::new(), windows: None, far: false }, progress, &mut binned);
-        for to in copies {
-            let gone = binned.steps.iter().any(|s| matches!(s, Step::Binned { from, .. } if *from == to));
-            if !gone && binned.troubles.iter().find(|t| t.path == to).is_none_or(|t| may_work_later(t.why)) {
-                done.left.push(Step::Copied { to });
-            }
-        }
-        done.stopped |= binned.stopped;
-        done.count += binned.steps.len();
-        done.steps.append(&mut binned.steps);
-        done.troubles.append(&mut binned.troubles);
-    }
+    bin_copies(copies, progress, done);
     done.left.reverse(); // in the order they were done, as always
+}
+
+fn bin_copies(copies: Vec<Path>, progress: &Progress, done: &mut Done) {
+    if copies.is_empty() {
+        return;
+    }
+    let mut binned = Done::default();
+    delete(&copies, &Rules { keep: Vec::new(), windows: None, far: false }, progress, &mut binned);
+    for to in copies {
+        let gone = binned.steps.iter().any(|s| matches!(s, Step::Binned { from, .. } if *from == to));
+        if !gone && binned.troubles.iter().find(|t| t.path == to).is_none_or(|t| may_work_later(t.why)) {
+            done.left.push(Step::Copied { to });
+        }
+    }
+    done.stopped |= binned.stopped;
+    done.count += binned.steps.len();
+    done.steps.append(&mut binned.steps);
+    done.troubles.append(&mut binned.troubles);
 }
 
 /// What is gone cannot be put back however often one asks, and it must not stand in the way of what was done before it.

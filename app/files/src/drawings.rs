@@ -48,6 +48,22 @@ pub const PHONE: Drawing = &[(DEEP, "M16 2h32v60H16z"), (SKY, "M20 8h24v42H20z")
 pub const USED: Drawing = &[(BLUE, "M4 32a28 28 0 1 1 56 0a28 28 0 1 1-56 0z"), (WHITE, "M11 32a21 21 0 1 1 42 0a21 21 0 1 1-42 0z"), (DEEP, "M29.5 16h5v15l10 6-2.5 4.3L29.5 34z")];
 pub const FOUND: Drawing = &[(PALE, "M6 26a20 20 0 1 1 40 0a20 20 0 1 1-40 0z"), (WHITE, "M13 26a13 13 0 1 1 26 0a13 13 0 1 1-26 0z"), (AMBER, "M39 45l6-6 16 16-6 6z")];
 pub const BIGGEST: Drawing = &[(LEAF, "M6 38h14v20H6z"), (GREEN, "M25 24h14v34H25z"), (BLUE, "M44 6h14v52H44z")];
+/// A folder one can look through, and two that are held next to each other.
+pub const HOLLOW: Drawing = &[(AMBER, "M4 9h20l6 7h30v41H4z"), (WHITE, "M10 27h44v24H10z")];
+pub const COMPARE: Drawing = &[(AMBER, "M2 6h13l4 5h21v20H2z"), (YELLOW, "M0 17h42l-2.500 18H2.500z"), (GREEN, "M26 31h13l4 5h21v20H26z"), (LEAF, "M22 42h42l-2.500 18H24.500z")];
+/// A paper label with a hole for the string, in every colour there is.
+pub const LABELS: [Drawing; 6] = [
+    &[(RED, TAG), (ROSE, TAG_LIGHT), (WHITE, HOLE)],
+    &[(ORANGE, TAG), (0xFFB05C, TAG_LIGHT), (WHITE, HOLE)],
+    &[(YELLOW, TAG), (LIGHT, TAG_LIGHT), (WHITE, HOLE)],
+    &[(GREEN, TAG), (LEAF, TAG_LIGHT), (WHITE, HOLE)],
+    &[(BLUE, TAG), (PALE, TAG_LIGHT), (WHITE, HOLE)],
+    &[(VIOLET, TAG), (0xA48BFF, TAG_LIGHT), (WHITE, HOLE)],
+];
+pub const TAG: &str = "M3 13h38l20 19-20 19H3z";
+const TAG_LIGHT: &str = "M3 13h38l7 6.500H3z";
+const HOLE: &str = "M37 32a5 5 0 1 1 10 0a5 5 0 1 1-10 0z";
+pub const TWICE: Drawing = &[(0x93B2E4, "M8 4h32v42H8z"), (BLUE, "M14 11h20v5H14z"), (0xD3E2FB, "M24 18h32v42H24z"), (BLUE, "M30 25h20v5H30zM30 35h20v4H30zM30 43h20v4H30z")];
 
 // ---------- Files ----------
 pub const DOCUMENT: Drawing = &[(0xD3E2FB, "M12 4h28l14 14v42H12z"), (0x93B2E4, "M40 4l14 14H40z"), (BLUE, "M18 23h22v6H18zM18 34h30v4H18zM18 42h30v4H18zM18 50h19v4H18z")];

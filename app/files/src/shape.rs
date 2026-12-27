@@ -45,6 +45,10 @@ pub fn key(pane: &Pane) -> Path {
         Place::Zip(zip, inside) if inside.is_empty() => zip.clone(),
         Place::Zip(zip, inside) => join(zip, inside),
         Place::Biggest(_) => wide("*biggest"),
+        Place::Twice(_) => wide("*twice"),
+        Place::Hollow(_) => wide("*empty"),
+        Place::Label(_) => wide("*label"),
+        Place::Compare(..) => wide("*compare"),
         Place::JustUsed => wide("*used"),
         Place::Home => wide("*home"),
     }

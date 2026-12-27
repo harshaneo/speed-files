@@ -1,18 +1,21 @@
 //! What a page shows: This PC, a folder, found things, or what was just used.
 
+use crate::compare::{self, Compare, Which};
 use crate::elsewhere::{self, Elsewhere, From, Key, Own};
 use crate::inside::{Asked, Inside, Look};
 use crate::kinds::Kind;
 use crate::{kinds, say};
 use crate::shape::Shape;
+use crate::twice::{self, Twice};
 use speed_base::find::{Sift, biggest_only, find_only, newest_only};
-use speed_base::index::{CLOSED, Entry, FOLDER, HIDDEN, Id, Index, LINK, PARTIAL, READ, TOP};
+use speed_base::index::{BURIED, CLOSED, Entry, FOLDER, GONE, HIDDEN, Id, Index, LINK, PARTIAL, QUIET, READ, TOP};
 use speed_base::order::{By, Near, numbers, sort, sort_again};
 use speed_base::shelf::Shelf;
 use speed_base::windows::{Drive, DriveKind, Known, local, now};
 use speed_base::names;
-use speed_change::{Path, join, name_of, parent};
+use speed_change::{Path, Rules, join, name_of, parent};
 use speed_window::wide;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 /// Fewer things than this stand in one group, whatever they are sorted by.
@@ -31,6 +34,14 @@ pub enum Place {
     JustUsed,
     /// The biggest files in a drive or folder, however deep. With no path, those of the whole PC.
     Biggest(Vec<u16>),
+    /// Files that are there twice or more, in the same way.
+    Twice(Vec<u16>),
+    /// Folders with nothing in them, in the same way.
+    Hollow(Vec<u16>),
+    /// Everything with this colour label. The number is its place in `kinds::LABELS`.
+    Label(u8),
+    /// What is different in two folders, and whether every byte is compared.
+    Compare(Vec<u16>, Vec<u16>, bool),
     /// A drive or folder, by its path. Paths stay right when everything else moves. A file becomes the folder it is in.
     /// Those that `elsewhere` calls far are on another PC or on a phone.
     At(Vec<u16>),
@@ -117,6 +128,39 @@ impl Filter {
     }
 }
 
+/// Something that is looked for again and again, kept on the side.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Search {
+    /// Only in this folder. If it is empty, on the whole PC.
+    pub at: Path,
+    pub typed: Vec<u16>,
+    pub filter: Filter,
+    pub sort: Sort,
+}
+
+impl Search {
+    /// Whether it finds the same things, in whatever order.
+    pub fn is_like(&self, other: &Search) -> bool {
+        (&self.at, &self.typed, self.filter) == (&other.at, &other.typed, other.filter)
+    }
+
+    pub fn place(&self) -> Place {
+        if self.at.is_empty() { Place::Home } else { Place::At(self.at.clone()) }
+    }
+
+    /// The words that were typed, and what else has to be true.
+    pub fn name(&self) -> Vec<u16> {
+        let f = self.filter;
+        let mut words = vec![format!("\u{201c}{}\u{201d}", String::from_utf16_lossy(&self.typed))];
+        words.extend(SOUGHT.iter().filter(|s| s.0.is_some() && s.0 == f.kind).map(|s| s.1.to_lowercase()));
+        words.extend(SINCE.iter().filter(|s| s.0.is_some() && s.0 == f.time).map(|s| s.1.to_lowercase()));
+        words.extend(SIZES.iter().filter(|s| s.0 > 0 && s.0 == f.size).map(|s| s.1.replace("Over", "over")));
+        words.extend(f.inside.then(|| "inside files".to_string()));
+        words.extend((!self.at.is_empty()).then(|| format!("in {}", String::from_utf16_lossy(speed_change::name_of(&self.at)))));
+        wide(&words.join(", "))
+    }
+}
+
 /// What the person set up, and the places outside of the list.
 pub struct View {
     pub hidden: bool,
@@ -124,8 +168,20 @@ pub struct View {
     pub pins: Vec<Path>,
     /// How the person wants to see folders. See `shape.rs`.
     pub shapes: Vec<(Path, Shape)>,
+    /// The things with a colour label. The one that got it last comes last.
+    pub labels: Vec<(Path, u8)>,
+    pub searches: Vec<Search>,
     pub elsewhere: Elsewhere,
     pub inside: Inside,
+    pub twice: Twice,
+    pub compare: Compare,
+}
+
+impl View {
+    pub fn new(wishes: crate::kept::Wishes, tell: impl Fn() + Copy + Send + Sync + 'static) -> View {
+        let crate::kept::Wishes { hidden, pins, shapes, labels, searches, .. } = wishes;
+        View { hidden, pins, shapes, labels, searches, elsewhere: Elsewhere::new(tell), inside: Inside::new(tell), twice: Twice::new(tell), compare: Compare::new(tell) }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -170,6 +226,8 @@ pub struct Spot {
     pub name: Vec<u16>,
     pub place: Place,
     pub icon: kinds::Icon,
+    /// What is looked for there.
+    pub search: Option<Search>,
 }
 
 pub struct Group {
@@ -212,6 +270,12 @@ pub struct Page {
     pub address: Option<Place>,
     /// Keeps the search inside files going for as long as this page is there.
     _look: Option<Arc<Look>>,
+    /// The same for the search for files that are there twice.
+    _pairs: Option<Arc<twice::Look>>,
+    /// The comparison it shows.
+    pub compared: Option<Arc<compare::Look>>,
+    /// The rows with a colour label.
+    pub labels: HashMap<Id, u8>,
 }
 
 impl Default for Page {
@@ -237,11 +301,30 @@ impl Default for Page {
             sifts: false,
             address: None,
             _look: None,
+            _pairs: None,
+            compared: None,
+            labels: HashMap::new(),
         }
     }
 }
 
 impl Page {
+    /// Finds out which of its rows have a colour label.
+    pub fn put_labels(&mut self, index: &Index, view: &View, place: &Place, finding: bool) {
+        self.labels.clear();
+        if view.labels.is_empty() || self.own.is_some() || self.rows.is_empty() {
+            return;
+        }
+        // A folder can hold very many things, and few of them have one. Anywhere else there are few rows.
+        if let Place::At(at) = place && !finding {
+            self.labels = view.labels.iter().filter(|l| parent(&l.0) == Some(at)).filter_map(|l| Some((index.lookup(&l.0)?, l.1))).collect();
+        } else {
+            let have: HashMap<&[u16], u8> = view.labels.iter().map(|l| (&l.0[..], l.1)).collect();
+            let rows = self.rows.iter().filter(|r| r.extra.is_none());
+            self.labels = rows.filter_map(|r| Some((r.id, *have.get(&path(index, r.id)[..])?))).collect();
+        }
+    }
+
     /// The list its rows are from.
     pub fn index<'a>(&'a self, main: &'a Index) -> &'a Index {
         self.own.as_ref().map_or(main, |own| &own.index)
@@ -311,6 +394,13 @@ impl Maker<'_> {
             (Place::Home, _) => wide("This PC"),
             (Place::JustUsed, _) => wide("Just used"),
             (Place::Biggest(_), _) => wide("Biggest files"),
+            (Place::Twice(_), _) => wide("Files you have twice"),
+            (Place::Hollow(_), _) => wide("Empty folders"),
+            (Place::Label(n), _) => wide(kinds::label(*n).name),
+            (Place::Compare(a, b, _), _) => {
+                let [a, b] = compare::names_of(&[a.clone(), b.clone()]);
+                wide(&format!("{a} and {b}"))
+            }
             (Place::At(_), Some(id)) => self.title(id),
             (Place::At(at), None) => name_of(at).to_vec(),
             (Place::Zip(zip, inside), _) => name_of(if inside.is_empty() { zip } else { inside }).to_vec(),
@@ -367,19 +457,22 @@ impl Maker<'_> {
 
     /// Every place in the side panel.
     fn spots(&self, view: &View) -> Vec<Spot> {
-        let at = |id: Id, icon: kinds::Icon| Spot { name: self.title(id), place: Place::At(path(self.index, id)), icon };
+        let at = |id: Id, icon: kinds::Icon| Spot { name: self.title(id), place: Place::At(path(self.index, id)), icon, search: None };
         let full = |id: Id| self.index.inside(id).len() > 0;
-        let mut spots = vec![Spot { name: wide("This PC"), place: Place::Home, icon: kinds::THIS_PC }];
+        let mut spots = vec![Spot { name: wide("This PC"), place: Place::Home, icon: kinds::THIS_PC, search: None }];
         spots.extend(self.known.iter().map(|k| at(k.1, kinds::folder(Some(k.0), false, false, full(k.1)))));
         spots.extend(self.pins(view).map(|id| at(id, kinds::folder(None, false, false, full(id)))));
         let (far, phones) = extras(view);
-        let extra = |e: Extra| Spot { name: e.name, place: e.place, icon: e.icon };
+        let extra = |e: Extra| Spot { name: e.name, place: e.place, icon: e.icon, search: None };
         spots.extend(far.into_iter().map(extra));
         spots.extend(self.index.inside(TOP).filter_map(|id| {
             let drive = &self.drives[self.drive(id)?];
             Some(at(id, kinds::drive(drive.kind, drive.can_leave)))
         }));
         spots.extend(phones.into_iter().map(extra));
+        // What the person made comes last, so that everything else keeps its place.
+        spots.extend(view.searches.iter().map(|s| Spot { name: s.name(), place: s.place(), icon: kinds::FOUND, search: Some(s.clone()) }));
+        spots.extend((0..kinds::LABELS.len()).filter(|&n| view.labels.iter().any(|l| l.1 as usize == n)).map(|n| Spot { name: wide(kinds::LABELS[n].name), place: Place::Label(n as u8), icon: kinds::LABELS[n].icon, search: None }));
         spots
     }
 
@@ -598,7 +691,7 @@ fn far_page(shelf: &Shelf, index: &Index, view: &View, place: &mut Place, key: &
     page.way = maker.way_far(place);
     let Some(own) = own else {
         page.body = Body::Empty(match key {
-            Key::Zip(_) => "Reading this zip.",
+            Key::Zip(_) => "Reading what is in it.",
             Key::Folder(at) if elsewhere::is_phone(at) => "Reading the phone.",
             Key::Folder(_) => "Asking the other PC. This can take a moment.",
         });
@@ -633,12 +726,12 @@ fn far_page(shelf: &Shelf, index: &Index, view: &View, place: &mut Place, key: &
     // Only in a zip did anybody add up what is in the folders.
     page.about = folder_about(ids.len(), hidden, e.size, folders && own.from != From::Zip, false);
     if own.odd > 0 {
-        page.about += &format!(". {} left out, because their names lead out of the zip", say::count(own.odd));
+        page.about += &format!(". {} left out, because their names lead out of it", say::count(own.odd));
     }
     if ids.is_empty() {
         page.body = Body::Empty(match own.from {
             _ if hidden > 0 => "Everything in here is hidden.",
-            From::Zip if at == own.at => "There is nothing in this zip.",
+            From::Zip if at == own.at => "There is nothing in it.",
             From::Net if matches!(key, Key::Folder(at) if !at[2..].contains(&92)) => "This PC shares no folders.",
             _ => "Nothing in here yet.",
         });
@@ -693,7 +786,7 @@ pub fn make(shelf: &Arc<Shelf>, index: &Index, view: &View, place: &mut Place, t
     }
     // Where to look, if not everywhere.
     let within = match &*place {
-        Place::Biggest(at) => index.lookup(at).filter(|_| !at.is_empty()),
+        Place::Biggest(at) | Place::Twice(at) | Place::Hollow(at) => index.lookup(at).filter(|_| !at.is_empty()),
         _ => id.filter(|_| filter.here && typed.is_some()),
     };
     let only = |id: Id, e: &Entry| e.time >= since && e.size >= filter.size && within.is_none_or(|folder| index.is_within(id, folder)) && filter.fits_kind(std::str::from_utf8(index.name(id)).unwrap_or(""), e.is(FOLDER));
@@ -704,10 +797,17 @@ pub fn make(shelf: &Arc<Shelf>, index: &Index, view: &View, place: &mut Place, t
         (Place::Home, _) => {}
         _ if far.is_some() => page.way = maker.way_far(place),
         (Place::Zip(..), _) => {}
-        (Place::JustUsed, _) => {
+        (Place::JustUsed | Place::Label(_), _) => {
             page.way = vec![home];
         }
-        (Place::Biggest(at), _) => {
+        (Place::Compare(at, ..), _) => {
+            page.way = index.lookup(at).map_or_else(|| vec![home], |id| {
+                let mut way = maker.way(id);
+                way.push((maker.title(id), Place::At(at.clone())));
+                way
+            });
+        }
+        (Place::Biggest(at) | Place::Twice(at) | Place::Hollow(at), _) => {
             page.way = within.map_or_else(Vec::new, |id| maker.way(id));
             page.way.push(within.map_or(home, |id| (maker.title(id), Place::At(at.clone()))));
         }
@@ -736,7 +836,7 @@ pub fn make(shelf: &Arc<Shelf>, index: &Index, view: &View, place: &mut Place, t
             let look = view.inside.get(shelf, Asked { typed: String::from_utf16_lossy(typed).trim().into(), filter, hidden: view.hidden, within: within.map(|id| path(index, id)) });
             let (read, all, over) = look.far();
             let mut ids: Vec<Id> = look.found().iter().filter_map(|path| index.lookup(path)).collect();
-            page.about = format!("{} found. ", say::many(ids.len(), "file")) + &if over { format!("{} read. PDFs, and files over 20 MB, are left out.", say::many(all, "file")) } else { format!("Read {} of {}.", say::count(read), say::many(all, "file")) };
+            page.about = format!("{} found. ", say::many(ids.len(), "file")) + &if over { format!("{} read. Locked and very big files are left out.", say::many(all, "file")) } else { format!("Read {} of {}.", say::count(read), say::many(all, "file")) };
             page._look = Some(look);
             if ids.is_empty() {
                 page.body = Body::Empty(if over { "No file says that." } else { "Reading files. Nothing so far." });
@@ -842,6 +942,59 @@ pub fn make(shelf: &Arc<Shelf>, index: &Index, view: &View, place: &mut Place, t
             maker.groups(&ids, list_by, 0, &mut page.groups);
             page.rows = ids.into_iter().map(|id| maker.row(id)).collect();
         }
+    } else if let Place::Twice(at) = &*place {
+        (page.spread, page.sifts) = (true, true);
+        if within.is_none() && !at.is_empty() {
+            page.body = Body::Empty(if counting || shelf.is_checking() { "Reading your drives." } else { "This folder is not there any more." });
+        } else {
+            let look = view.twice.get(shelf, twice::Asked { at: at.clone(), hidden: view.hidden });
+            twice_page(&maker, &mut page, &look, filter);
+            page._pairs = Some(look);
+        }
+    } else if let Place::Hollow(at) = &*place {
+        page.spread = true;
+        let gone = within.is_none() && !at.is_empty();
+        let early = counting || shelf.is_checking();
+        let ids = if gone || early { Vec::new() } else { maker.sorted(hollow(&maker, view, within), list_by) };
+        if ids.is_empty() {
+            page.body = Body::Empty(match () {
+                _ if early => "Reading your drives.",
+                _ if gone => "This folder is not there any more.",
+                _ => "No empty folders.",
+            });
+        } else {
+            page.body = Body::List;
+            page.about = format!("{} with nothing in {}, not even something hidden", say::many(ids.len(), "folder"), if ids.len() == 1 { "it" } else { "them" });
+            if ids.len() < FEW {
+                page.groups.push(Group { name: "Folders".into(), from: 0 });
+            } else {
+                maker.groups(&ids, list_by, 0, &mut page.groups);
+            }
+            page.rows = ids.into_iter().map(|id| maker.row(id)).collect();
+        }
+    } else if let Place::Label(n) = &*place {
+        page.spread = true;
+        let all: Vec<Id> = view.labels.iter().filter(|l| l.1 == *n).filter_map(|l| index.lookup(&l.0)).collect();
+        let seen: Vec<Id> = all.iter().copied().filter(|&id| view.hidden || !index.get(id).is(HIDDEN | BURIED)).collect();
+        page.unseen = all.len() - seen.len();
+        if seen.is_empty() {
+            page.body = Body::Empty(match () {
+                _ if counting || shelf.is_checking() => "Reading your drives.",
+                _ if page.unseen > 0 => "Everything with this colour is hidden.",
+                _ => "Nothing has this colour now.",
+            });
+        } else {
+            page.body = Body::List;
+            page.about = format!("{} with this colour label", say::many(seen.len(), "thing"));
+            let ids = maker.sorted(seen, list_by);
+            maker.groups(&ids, list_by, 0, &mut page.groups);
+            page.rows = ids.into_iter().map(|id| maker.row(id)).collect();
+        }
+    } else if let Place::Compare(a, b, every) = &*place {
+        page.spread = true;
+        let look = view.compare.get(shelf, index.changes(), compare::Asked { sides: [a.clone(), b.clone()], every: *every, hidden: view.hidden });
+        compare_page(&maker, &mut page, &look);
+        page.compared = Some(look);
     } else if let Some(id) = id {
         let e = index.get(id);
         let ids: Vec<Id> = if view.hidden { index.inside(id).collect() } else { index.shown(id).collect() };
@@ -865,6 +1018,135 @@ pub fn make(shelf: &Arc<Shelf>, index: &Index, view: &View, place: &mut Place, t
     }
     page.drives = maker.drives;
     page
+}
+
+/// Files that are there twice, each set in a group of its own.
+fn twice_page(maker: &Maker, page: &mut Page, look: &twice::Look, filter: Filter) {
+    let index = maker.index;
+    let far = look.far();
+    let over = far == twice::Far::Over;
+    let (mut spare, mut sets, mut left_out) = (0, 0, false);
+    for set in look.found() {
+        // It may be a while since they were read. What has changed since is not the same any more.
+        let ids: Vec<Id> = set.files.iter().filter_map(|one| index.lookup(&one.path).filter(|&id| (index.get(id).size, index.get(id).time) == (set.size, one.time))).collect();
+        let Some(&first) = ids.first().filter(|_| ids.len() > 1) else { continue };
+        let name = names::text(index.name(first));
+        if !filter.fits_kind(&name, false) {
+            continue;
+        }
+        spare += set.size * (ids.len() as u64 - 1);
+        sets += 1;
+        if page.rows.len() + ids.len() > MOST_FOUND && !page.rows.is_empty() {
+            left_out = true;
+            continue;
+        }
+        page.groups.push(Group { name: format!("{name}, {} each", say::size(set.size)), from: page.rows.len() });
+        page.rows.extend(ids.into_iter().map(|id| maker.row(id)));
+    }
+    let far = match far {
+        twice::Far::Looking(_, 0) | twice::Far::Over => "Reading your drives.".into(),
+        twice::Far::Looking(read, all) => format!("Looked at {} of {}.", say::count(read), say::many(all, "file")),
+        twice::Far::Comparing(done, total) => format!("Compared {} of {}.", say::size(done), say::size(total)),
+    };
+    if page.rows.is_empty() {
+        page.body = Body::Empty(match () {
+            _ if !over => "Comparing files. Nothing so far.",
+            _ if filter.is_picky() => "No files like that are there twice.",
+            _ => "Nothing is there twice.",
+        });
+        page.about = if over { String::new() } else { far };
+        return;
+    }
+    page.body = Body::List;
+    page.about = format!("{} there more than once. With one of each, {} would be free{}", if sets == 1 { "1 file is".into() } else { format!("{} files are", say::count(sets)) }, say::size(spare), if over { "." } else { ", so far. " });
+    if !over {
+        page.about += &far;
+    }
+    if left_out {
+        page.about += " These take the most room.";
+    }
+    if over && look.shut() > 0 {
+        page.about += &format!(" {} could not be read.", say::many(look.shut(), "file"));
+    }
+}
+
+/// Folders that hold no file, however deep. Of empty ones in each other only the outer one counts.
+/// What is not sure to be empty, or belongs to Windows, to an app or to a tool, is left out.
+fn hollow(maker: &Maker, view: &View, within: Option<Id>) -> Vec<Id> {
+    let index = maker.index;
+    let mut full = vec![false; index.entries().len()];
+    let mut fill = |mut id: Id| {
+        while id != TOP && !std::mem::replace(&mut full[id as usize], true) {
+            id = index.get(id).parent;
+        }
+    };
+    maker.known.iter().for_each(|k| fill(k.1));
+    maker.pins(view).for_each(&mut fill);
+    index.inside(TOP).for_each(&mut fill);
+    within.into_iter().for_each(&mut fill);
+    let kept = LINK | CLOSED | PARTIAL | QUIET | if view.hidden { 0 } else { HIDDEN | BURIED };
+    for (id, e) in index.entries().iter().enumerate().skip(1) {
+        if !e.is(GONE) && (!e.is(FOLDER) || !e.is(READ) || e.is(kept)) {
+            fill(id as Id);
+        }
+    }
+    let rules = Rules::of_this_pc();
+    let outer = |e: &Entry| e.parent == TOP || full[e.parent as usize];
+    let all = index.entries().iter().enumerate().skip(1).filter(|(id, e)| !e.is(GONE) && !full[*id] && outer(e)).map(|(id, _)| id as Id);
+    all.filter(|&id| within.is_none_or(|folder| index.is_within(id, folder)) && rules.allow(&path(index, id)).is_ok()).collect()
+}
+
+/// What is different in two folders. What is on both sides is shown from the newer one.
+fn compare_page(maker: &Maker, page: &mut Page, look: &compare::Look) {
+    let index = maker.index;
+    let (found, over) = (look.found(), look.is_over());
+    let names = compare::names_of(&look.asked.sides);
+    let mut last = None;
+    for diff in found.diffs.iter() {
+        if page.rows.len() == MOST_FOUND {
+            break;
+        }
+        let Some(id) = index.lookup(&join(&look.asked.sides[diff.side()], &diff.way)) else { continue };
+        if last != Some(diff.which) {
+            last = Some(diff.which);
+            let name = match diff.which {
+                Which::Only(side) => format!("Only in {}", names[side]),
+                Which::Newer(side) => format!("Newer in {}", names[side]),
+                Which::Other => "Different, with the same date".into(),
+            };
+            page.groups.push(Group { name, from: page.rows.len() });
+        }
+        page.rows.push(maker.row(id));
+    }
+    page.unseen = found.unseen;
+    let (done, total) = look.far();
+    let far = if total > 0 { format!("Compared {} of {}.", say::size(done), say::size(total)) } else { String::new() };
+    let shut = match found.shut {
+        0 => String::new(),
+        1 => " 1 thing is a link or closed to you, so nothing is known about it.".into(),
+        n => format!(" {} things are links or closed to you, so nothing is known about them.", say::count(n)),
+    };
+    if page.rows.is_empty() {
+        page.body = Body::Empty(match () {
+            _ if !over => "Comparing them.",
+            _ if found.gone => "One of the two is not there any more.",
+            _ if look.asked.every => "They are the same, to the last byte.",
+            _ => "They are the same, going by names, sizes and dates.",
+        });
+        page.about = match () {
+            _ if !over => far,
+            _ if found.gone => String::new(),
+            _ => format!("{} the same.{shut}", if found.same == 1 { "1 file is".into() } else { format!("{} files are", say::count(found.same)) }),
+        };
+        return;
+    }
+    page.body = Body::List;
+    let n = found.diffs.len();
+    page.about = format!("{} different, {} the same.", if n == 1 { "1 thing is".into() } else { format!("{} things are", say::count(n)) }, if found.same == 1 { "1 file is".into() } else { format!("{} files are", say::count(found.same)) });
+    if n > page.rows.len() && page.rows.len() == MOST_FOUND {
+        page.about += &format!(" These are the first {}.", say::count(MOST_FOUND));
+    }
+    page.about += &shut;
 }
 
 /// So that a guess does not look like a count: 41,768 becomes 41,000.

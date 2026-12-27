@@ -19,9 +19,10 @@ const SORTS: [(Sort, &str); 4] = [(Sort::Newest, "newest"), (Sort::Name, "name")
 pub fn pack(tabs: &[Tab], now: usize, stays: impl Fn(&[u16]) -> bool) -> Vec<u16> {
     let may = |pane: &Pane| match &pane.place {
         Place::At(at) => stays(at),
-        Place::Biggest(at) => at.is_empty() || stays(at),
+        Place::Compare(at, ..) => stays(at),
+        Place::Biggest(at) | Place::Twice(at) | Place::Hollow(at) => at.is_empty() || stays(at),
         Place::Zip(..) => false,
-        Place::Home | Place::JustUsed => true,
+        Place::Home | Place::JustUsed | Place::Label(_) => true,
     };
     let mut text = wide(HEAD);
     let mut line = |words: &[&[u16]]| {
@@ -40,7 +41,7 @@ pub fn pack(tabs: &[Tab], now: usize, stays: impl Fn(&[u16]) -> bool) -> Vec<u16
             let place = match &pane.place {
                 Place::At(at) if stays(at) => at.clone(),
                 // It opens as the folder it is about.
-                Place::Biggest(at) if !at.is_empty() && stays(at) => at.clone(),
+                Place::Biggest(at) | Place::Twice(at) | Place::Hollow(at) | Place::Compare(at, ..) if !at.is_empty() && stays(at) => at.clone(),
                 Place::JustUsed => wide("used"),
                 _ => wide("home"),
             };

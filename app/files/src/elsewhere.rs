@@ -6,7 +6,8 @@ use speed_base::index::{FOLDER, Id, Index, Listing, READ, TOP};
 use speed_base::scan::list;
 use speed_base::shell::{Seen, look_in, phones};
 use speed_base::windows::Reader;
-use speed_base::zip::{Trouble, Zip};
+use speed_base::packs::{Pack, can_look};
+use speed_base::zip::Trouble;
 use speed_change::{Path, join, name_of, parent};
 use speed_window::wide;
 use std::collections::HashMap;
@@ -94,9 +95,9 @@ pub fn key(place: &Place) -> Option<Key> {
     }
 }
 
-/// Whether a thing with this name can be looked into as a zip.
+/// Whether a thing with this name can be looked into: a zip, or anything else that is packed like one.
 pub fn is_zip(name: &[u16]) -> bool {
-    name.len() > 4 && String::from_utf16_lossy(&name[name.len() - 4..]).eq_ignore_ascii_case(".zip")
+    can_look(&String::from_utf16_lossy(name))
 }
 
 /// The zip a path goes through, and the way in it.
@@ -175,17 +176,19 @@ fn read(key: &Key, before: Option<&Own>, real: &Real) -> Option<Own> {
             if stamp.is_some() && before.is_some_and(|b| b.stamp == stamp) {
                 return None;
             }
-            Some(match Zip::open(&real_path(path)) {
+            Some(match Pack::open(&real_path(path)) {
                 Ok(zip) => Own { stamp, ..read_zip(path, &zip) },
                 Err(trouble) => nothing(
                     path,
                     From::Zip,
                     match trouble {
-                        Trouble::Drive(2 | 3) => "This zip is not there any more.",
+                        Trouble::Drive(2 | 3) => "This file is not there any more.",
                         Trouble::Drive(5) => "Windows does not let you look in here.",
-                        Trouble::Drive(32 | 33) => "Another app is still working on this zip.",
-                        Trouble::Drive(_) => "This zip could not be read.",
-                        _ => "This zip is damaged, or it is no zip at all.",
+                        Trouble::Drive(32 | 33) => "Another app is still working on this file.",
+                        Trouble::Drive(_) => "This file could not be read.",
+                        Trouble::Locked => "This needs a password, and Speed Files cannot ask for one yet.",
+                        Trouble::Unknown(_) => "This is packed in a way that Speed Files does not know.",
+                        _ => "This file is damaged, or it is not what its name says.",
                     },
                 ),
             })
@@ -207,7 +210,7 @@ struct Folder {
 }
 
 /// A zip only has a long list of whole ways, so the folders are put together first.
-fn read_zip(path: &[u16], zip: &Zip) -> Own {
+fn read_zip(path: &[u16], zip: &Pack) -> Own {
     let mut folders = vec![Folder::default()];
     for one in &zip.all {
         let mut at = 0;
@@ -337,7 +340,7 @@ mod tests {
     #[test]
     fn what_is_where() {
         assert!(is_far(&wide(r"\\server\share")) && is_far(&wide(r"Phones\Mine\DCIM")) && !is_far(&wide(r"C:\Phones")) && !is_far(&wide("Phonesque")));
-        assert!(is_zip(&wide("a.ZIP")) && !is_zip(&wide(".zip")) && !is_zip(&wide("a.zip.txt")));
+        assert!(is_zip(&wide("a.ZIP")) && is_zip(&wide("a.7z")) && is_zip(&wide("a.rar")) && !is_zip(&wide(".zip")) && !is_zip(&wide("a.zip.txt")));
         assert_eq!(key(&Place::At(wide(r"C:\a"))), None);
         assert_eq!(key(&Place::At(wide(r"\\a\b"))), Some(Key::Folder(wide(r"\\a\b"))));
     }

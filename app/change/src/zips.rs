@@ -2,21 +2,22 @@
 //! its real name before it is whole.
 
 use crate::{Done, HELPERS, Kind, NameTrouble, Path, Progress, Step, Thing, Trouble, Why, beside, deflate, file, join, kind as kind_of, list, long, name_of, names, number, patiently, remove_tree, set_dates, trouble_with_name, why, win, with_free_name};
+use speed_base::packs::{Pack, Taker};
 use speed_base::windows::local;
 use speed_base::zip::{self, Packed, Sum, Zip};
 use std::collections::VecDeque;
 use std::fs::{self, File};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::sync::Mutex;
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 /// Pieces of this size are packed at the same time, each on its own thread.
 const PIECE: usize = 1 << 20;
 const BIG: u64 = 0xFFFF_FFFF;
 
 /// A name that is ours alone until the thing is whole.
-fn half_way(into: &Path, name: &[u16]) -> Path {
-    (1..).map(|n| join(into, &names::unfinished(name, n))).find(|half| fs::symlink_metadata(file(half)).is_err()).unwrap_or_default()
+fn half_way(into: &Path, name: &[u16], taken: &[Order]) -> Path {
+    (1..).map(|n| join(into, &names::unfinished(name, n))).find(|half| !taken.iter().any(|o| o.half == *half) && fs::symlink_metadata(file(half)).is_err()).unwrap_or_default()
 }
 
 /// Gives what is whole its real name, or takes it away again if it did not become whole.
@@ -70,7 +71,7 @@ pub fn pack(what: &[Path], into: &Path, name: &[u16], progress: &Progress, done:
         tops.push(own);
     }
     progress.total.store(all.iter().map(|a| a.1.size).sum(), Relaxed);
-    let half = half_way(into, name);
+    let half = half_way(into, name, &[]);
     let made = write(&all, &half, progress);
     name_it(&half, into, name, false, made, done)
 }
@@ -123,7 +124,7 @@ fn write(all: &[(Path, Thing, Vec<u8>)], half: &Path, progress: &Progress) -> Re
             }
         }
         pieces.clear();
-        if progress.stop.load(Relaxed) { Err(Why::Stopped) } else { Ok(()) }
+        if progress.goes_on() { Ok(()) } else { Err(Why::Stopped) }
     };
     for (n, (path, thing, name)) in all.iter().enumerate() {
         let folder = thing.kind == Kind::Folder;
@@ -266,14 +267,29 @@ fn reason(trouble: zip::Trouble) -> Why {
     }
 }
 
-/// Takes things out of a zip. `what` are their paths in it. Without any, all of it comes out, in a folder of its own if
+/// One thing that is wanted, with everything in it.
+struct Order<'a> {
+    /// The way to it in the zip. Empty for all of it.
+    pick: Vec<String>,
+    things: Vec<&'a Packed>,
+    name: Vec<u16>,
+    folder: bool,
+    half: Path,
+    /// So many files are not out yet.
+    left: AtomicUsize,
+}
+
+/// Unpacking takes no more memory than this, whatever a file asks for.
+const MEMORY: usize = 2 << 30;
+
+/// Takes things out of a zip, or out of anything else that can be looked into. `what` are their paths in it. Without any, all of it comes out, in a folder of its own if
 /// there is more than one thing at the top.
 pub fn unpack(from: &Path, what: &[Path], into: &Path, progress: &Progress, done: &mut Done) {
     let blame = |why: Why| Trouble { path: from.clone(), why };
     if !fs::metadata(file(into)).is_ok_and(|m| m.is_dir()) {
         return done.troubles.push(blame(Why::NoPlace));
     }
-    let zip = match Zip::open(&file(from)) {
+    let zip = match Pack::open(&file(from)) {
         Ok(zip) => zip,
         Err(trouble) => return done.troubles.push(blame(reason(trouble))),
     };
@@ -293,26 +309,42 @@ pub fn unpack(from: &Path, what: &[Path], into: &Path, progress: &Progress, done
     }
     // Windows marks what came from the internet, and asks before such an app is started. The mark goes along.
     let mark = fs::read(file(&[from, &":Zone.Identifier".encode_utf16().collect::<Vec<_>>()[..]].concat())).ok();
+    let mut orders: Vec<Order> = Vec::new();
     for (pick, things) in found {
-        if progress.stop.load(Relaxed) {
-            done.stopped = true;
-            return;
-        }
         let name = match pick.last() {
             Some(name) => safe(name),
             None => {
                 let name = name_of(from);
                 let stem = &name[..names::ending_at(name, false)];
-                stem.to_vec()
+                // "plan.tar.gz" has two endings.
+                let tar: Vec<u16> = ".tar".encode_utf16().collect();
+                stem.strip_suffix(&tar[..]).filter(|s| !s.is_empty()).unwrap_or(stem).to_vec()
             }
         };
         let folder = pick.is_empty() || things.iter().any(|p| p.folder || p.path.len() > pick.len());
-        let half = half_way(into, &name);
-        let made = if things.is_empty() && !pick.is_empty() { Err(Why::NotHere) } else { take_out(from, &things, pick.len(), &half, folder, mark.as_deref(), progress) };
-        match name_it(&half, into, &name, folder, made, done) {
-            Ok(()) => {}
-            Err(Why::Stopped) => done.stopped = true,
-            Err(why) => done.troubles.push(Trouble { path: if pick.is_empty() { from.clone() } else { join(from, &pick.join("\\").encode_utf16().collect::<Vec<_>>()) }, why }),
+        let left = AtomicUsize::new(things.iter().filter(|p| !p.folder).count());
+        let half = half_way(into, &name, &orders);
+        orders.push(Order { pick, things, name, folder, half, left });
+    }
+    // Out of a zip, one thing comes after the other. Elsewhere files hang together, so all of them come out in one go.
+    let at_once = if zip.is_zip() { 1 } else { orders.len().max(1) };
+    for orders in orders.chunks(at_once) {
+        if !progress.goes_on() {
+            done.stopped = true;
+            return;
+        }
+        let trouble = take_out(from, &zip, orders, mark.as_deref(), progress).err();
+        for order in orders {
+            let made = match trouble {
+                _ if order.things.is_empty() && !order.pick.is_empty() => Err(Why::NotHere),
+                Some(why) if order.left.load(Relaxed) > 0 || fs::symlink_metadata(file(&order.half)).is_err() => Err(why),
+                _ => Ok(()),
+            };
+            match name_it(&order.half, into, &order.name, order.folder, made, done) {
+                Ok(()) => {}
+                Err(Why::Stopped) => done.stopped = true,
+                Err(why) => done.troubles.push(Trouble { path: if order.pick.is_empty() { from.clone() } else { join(from, &order.pick.join("\\").encode_utf16().collect::<Vec<_>>()) }, why }),
+            }
         }
     }
 }
@@ -326,28 +358,28 @@ fn safe(name: &str) -> Vec<u16> {
     wide
 }
 
-fn take_out(from: &Path, things: &[&Packed], skip: usize, half: &Path, folder: bool, mark: Option<&[u8]>, progress: &Progress) -> Result<(), Why> {
-    if things.iter().any(|p| p.locked) {
-        return Err(Why::Locked);
+/// A file on its way out.
+struct New {
+    at: Path,
+    out: BufWriter<File>,
+    time: u64,
+}
+
+/// Knows where each thing goes, and writes it there.
+struct Places<'a> {
+    orders: &'a [Order<'a>],
+    of: std::collections::HashMap<usize, &'a Order<'a>>,
+    mark: Option<&'a [u8]>,
+}
+
+impl Places<'_> {
+    fn place(&self, order: &Order, p: &Packed) -> Path {
+        p.path[order.pick.len()..].iter().fold(order.half.clone(), |at, part| join(&at, &safe(part)))
     }
-    let place = |p: &Packed| p.path[skip..].iter().fold(half.clone(), |at, part| join(&at, &safe(part)));
-    let make = |at: &Path| fs::create_dir_all(file(at)).map_err(|e| why(number(&e)));
-    if folder {
-        make(half)?;
-    }
-    // Folders first. A zip does not have to name them, so the ones above each file count too.
-    let mut made: std::collections::HashSet<Path> = std::collections::HashSet::new();
-    for p in things.iter().filter(|p| p.path.len() > skip) {
-        let at = place(p);
-        let up = if p.folder { &at[..] } else { crate::parent(&at).unwrap_or_default() };
-        if folder && made.insert(up.to_vec()) {
-            make(&up.to_vec())?;
-        }
-    }
-    let todo: Mutex<VecDeque<&Packed>> = Mutex::new(things.iter().filter(|p| !p.folder).copied().collect());
-    let trouble: Mutex<Option<Why>> = Mutex::new(None);
-    let one = |zip: &File, p: &Packed| -> Result<(), Why> {
-        let at = place(p);
+
+    fn start(&self, p: &Packed) -> Result<New, Why> {
+        let order = self.of.get(&std::ptr::from_ref(p).addr()).ok_or(Why::NotHere)?;
+        let at = self.place(order, p);
         // Two files in a zip may have the same name. The second gets a number, like everywhere.
         let mut new = None;
         with_free_name(crate::parent(&at).ok_or(Why::Drive)?, name_of(&at), false, |to| {
@@ -355,42 +387,139 @@ fn take_out(from: &Path, things: &[&Packed], skip: usize, half: &Path, folder: b
             Ok(())
         })?;
         let Some((at, out)) = new else { return Err(Why::NoPlace) };
-        let mut out = BufWriter::with_capacity(1 << 17, out);
-        Zip::unpack_from(zip, p, &mut out, &mut |bytes| {
-            progress.done.fetch_add(bytes, Relaxed);
-            !progress.stop.load(Relaxed)
-        })
-        .map_err(reason)?;
-        out.flush().map_err(|e| why(number(&e)))?;
-        drop(out);
-        if let Some(mark) = mark {
-            let _ = fs::write(file(&[&at[..], &":Zone.Identifier".encode_utf16().collect::<Vec<_>>()].concat()), mark);
+        Ok(New { at, out: BufWriter::with_capacity(1 << 17, out), time: p.time })
+    }
+
+    fn end(&self, p: usize, mut new: New) -> Result<(), Why> {
+        new.out.flush().map_err(|e| why(number(&e)))?;
+        drop(new.out);
+        if let Some(mark) = self.mark {
+            let _ = fs::write(file(&[&new.at[..], &":Zone.Identifier".encode_utf16().collect::<Vec<_>>()].concat()), mark);
         }
-        if p.time > 0 {
-            let _ = set_dates(&at, p.time, None);
+        if new.time > 0 {
+            let _ = set_dates(&new.at, new.time, None);
+        }
+        if let Some(order) = self.of.get(&p) {
+            order.left.fetch_sub(1, Relaxed);
         }
         Ok(())
+    }
+}
+
+/// Files that come out one after the other.
+struct Row<'a> {
+    places: &'a Places<'a>,
+    progress: &'a Progress,
+    now: Option<(usize, New)>,
+    /// What went wrong on this side.
+    why: Option<Why>,
+}
+
+impl Row<'_> {
+    fn said<T>(&mut self, it: Result<T, Why>) -> Result<T, zip::Trouble> {
+        it.map_err(|why| {
+            self.why = Some(why);
+            zip::Trouble::Stopped
+        })
+    }
+}
+
+impl Taker for Row<'_> {
+    fn start(&mut self, which: &Packed) -> Result<(), zip::Trouble> {
+        let new = self.places.start(which);
+        self.now = Some((std::ptr::from_ref(which).addr(), self.said(new)?));
+        Ok(())
+    }
+
+    fn bytes(&mut self, bytes: &[u8]) -> Result<(), zip::Trouble> {
+        if let Some((_, new)) = &mut self.now {
+            new.out.write_all(bytes)?;
+        }
+        self.progress.done.fetch_add(bytes.len() as u64, Relaxed);
+        if self.progress.goes_on() { Ok(()) } else { Err(zip::Trouble::Stopped) }
+    }
+
+    fn end(&mut self) -> Result<(), zip::Trouble> {
+        match self.now.take() {
+            Some((which, new)) => {
+                let ended = self.places.end(which, new);
+                self.said(ended)
+            }
+            None => Ok(()),
+        }
+    }
+}
+
+fn take_out(from: &Path, zip: &Pack, orders: &[Order], mark: Option<&[u8]>, progress: &Progress) -> Result<(), Why> {
+    if orders.iter().flat_map(|o| &o.things).any(|p| p.locked) {
+        return Err(Why::Locked);
+    }
+    let of = orders.iter().flat_map(|o| o.things.iter().map(move |p| (std::ptr::from_ref(*p).addr(), o))).collect();
+    let places = Places { orders, of, mark };
+    let make = |at: &Path| fs::create_dir_all(file(at)).map_err(|e| why(number(&e)));
+    // Folders first. A zip does not have to name them, so the ones above each file count too.
+    for order in places.orders.iter().filter(|o| o.folder) {
+        make(&order.half)?;
+        let mut made: std::collections::HashSet<Path> = std::collections::HashSet::new();
+        for p in order.things.iter().filter(|p| p.path.len() > order.pick.len()) {
+            let at = places.place(order, p);
+            let up = if p.folder { &at[..] } else { crate::parent(&at).unwrap_or_default() };
+            if made.insert(up.to_vec()) {
+                make(&up.to_vec())?;
+            }
+        }
+    }
+    let files = || orders.iter().flat_map(|o| &o.things).filter(|p| !p.folder).copied();
+    // What hangs together goes to one thread.
+    let mut lots: std::collections::BTreeMap<usize, Vec<&Packed>> = std::collections::BTreeMap::new();
+    if zip.is_zip() {
+        lots.extend(files().map(|p| vec![p]).enumerate());
+    } else {
+        files().for_each(|p| lots.entry(p.lot).or_default().push(p));
+    }
+    let most = lots.keys().map(|&lot| zip.memory(lot)).max().unwrap_or(0);
+    let threads = HELPERS.min(lots.len()).min((MEMORY / most.max(1)).max(1));
+    let todo: Mutex<VecDeque<(usize, Vec<&Packed>)>> = Mutex::new(lots.into_iter().collect());
+    let trouble: Mutex<Option<Why>> = Mutex::new(None);
+    let one = |file: &File, p: &Packed| -> Result<(), Why> {
+        let mut new = places.start(p)?;
+        Zip::unpack_from(file, p, &mut new.out, &mut |bytes| {
+            progress.done.fetch_add(bytes, Relaxed);
+            progress.goes_on()
+        })
+        .map_err(reason)?;
+        places.end(std::ptr::from_ref(p).addr(), new)
     };
-    let help = || {
-        let zip = match File::open(file(from)) {
-            Ok(zip) => zip,
+    // The places above are shared, but the ways to the things in them are only numbers to look up.
+    let help = |file: Option<&File>, lot: usize, things: &[&Packed]| match file {
+        Some(file) => things.iter().try_for_each(|p| one(file, p)),
+        None => {
+            let mut row = Row { places: &places, progress, now: None, why: None };
+            zip.take(lot, things, &mut row).map_err(|trouble| row.why.unwrap_or(reason(trouble)))
+        }
+    };
+    let work = || {
+        let file = match zip.is_zip().then(|| File::open(file(from))).transpose() {
+            Ok(file) => file,
             Err(e) => return *trouble.lock().unwrap() = Some(why(number(&e))),
         };
         while trouble.lock().unwrap().is_none() {
-            let Some(p) = ({ todo.lock().unwrap().pop_front() }) else { break };
-            if let Err(why) = one(&zip, p) {
+            let Some((lot, things)) = ({ todo.lock().unwrap().pop_front() }) else { break };
+            if let Err(why) = help(file.as_ref(), lot, &things) {
                 trouble.lock().unwrap().get_or_insert(why);
             }
         }
     };
-    let files = todo.lock().unwrap().len();
-    std::thread::scope(|s| (0..HELPERS.min(files)).for_each(|_| drop(s.spawn(help))));
-    if let Some(why) = trouble.into_inner().unwrap() {
-        return Err(why);
+    std::thread::scope(|s| (0..threads).for_each(|_| drop(s.spawn(work))));
+    for order in orders {
+        for p in order.things.iter().rev().filter(|p| p.folder && p.time > 0) {
+            let _ = set_dates(&places.place(order, p), p.time, None);
+        }
+        debug_assert!(!order.folder || kind_of(fs::symlink_metadata(file(&order.half)).unwrap().file_type()) == Kind::Folder);
     }
-    for p in things.iter().rev().filter(|p| p.folder && p.time > 0) {
-        let _ = set_dates(&place(p), p.time, None);
+    match trouble.into_inner().unwrap() {
+        Some(why) => Err(why),
+        None => Ok(()),
     }
-    debug_assert!(!folder || kind_of(fs::symlink_metadata(file(half)).unwrap().file_type()) == Kind::Folder);
-    Ok(())
 }
+

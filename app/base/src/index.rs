@@ -122,6 +122,8 @@ pub struct Index {
     /// Goes up when a folder is looked at again out of turn. Whoever was looking at the same time may have seen
     /// something older, and has to look once more.
     pub(crate) turns: u64,
+    /// Goes up whenever anything is different from before.
+    pub(crate) changes: u64,
 }
 
 /// What reading a folder again brought.
@@ -134,7 +136,7 @@ pub struct Change {
 impl Index {
     /// Starts with the places to look in: drives such as `C:`, or any full folder path.
     pub fn new(places: &[&str]) -> Index {
-        let mut index = Index { entries: Vec::new(), names: Vec::new(), plain: Vec::new(), gone: 0, ordered: true, turns: 0 };
+        let mut index = Index { entries: Vec::new(), names: Vec::new(), plain: Vec::new(), gone: 0, ordered: true, turns: 0, changes: 0 };
         let mut listing = Listing::default();
         listing.push(&[], 0, 0, FOLDER);
         index.entries.append(&mut listing.entries);
@@ -147,7 +149,13 @@ impl Index {
 
     /// Puts what was found into the folder it was found in. None if there is no room for it (over 4 billion bytes of names).
     pub fn add(&mut self, folder: Id, found: &Listing) -> Option<Range<Id>> {
+        self.changes += 1;
         self.put(folder, found, &[])
+    }
+
+    /// As long as this stays the same, everything on the drives does, as far as anybody knows.
+    pub fn changes(&self) -> u64 {
+        self.changes
     }
 
     /// The same. `stayed` gives the old numbers of what was there before: its name is kept already.
@@ -286,6 +294,7 @@ impl Index {
                 change.any = true;
             }
             if change.any {
+                self.changes += 1;
                 self.add_up_from(folder);
             }
             return Some(change);
@@ -332,6 +341,7 @@ impl Index {
             self.gone += 1;
         }
         change.any = true;
+        self.changes += 1;
         self.add_up_from(folder);
         Some(change)
     }
@@ -423,7 +433,7 @@ impl Index {
     pub fn tidied(&self) -> (Index, Vec<Option<Id>>) {
         let alive = self.entries.len() - self.gone;
         let mut to: Vec<Option<Id>> = vec![None; self.entries.len()];
-        let mut fresh = Index { entries: Vec::with_capacity(alive), names: Vec::new(), plain: Vec::new(), gone: 0, ordered: true, turns: self.turns };
+        let mut fresh = Index { entries: Vec::with_capacity(alive), names: Vec::new(), plain: Vec::new(), gone: 0, ordered: true, turns: self.turns, changes: self.changes };
         let mut from = Vec::with_capacity(alive);
         fresh.entries.push(*self.get(TOP));
         from.push(TOP);

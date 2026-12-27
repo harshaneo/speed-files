@@ -1,21 +1,26 @@
 //! Picking things, and moving, copying, renaming and deleting them. What really changes files is in the part called
 //! `change`; here is what the person does and what they are told.
 
+use crate::compare::{Plan, Wish, names_of};
 use crate::elsewhere::{From, in_zip, is_far, is_phone, is_zip};
 use crate::field::Field;
 use crate::page::{Body, HOW_FAR, Place, SINCE, SIZES, SOUGHT, Since, Sought, WHERE};
 use crate::kinds::{self, Icon, Kind};
 use crate::say;
 use crate::{Act, Files, Look, Pane, page};
-use speed_base::index::{FOLDER, Id, Index, TOP};
+use speed_base::index::{FOLDER, Id, Index, READ, TOP};
 use speed_base::shelf::Shelf;
+use speed_base::windows::{Known, known_folder};
 use crate::more::More;
-use speed_change::{Done, History, Job, NameTrouble, Path, Progress, Rules, Step, Taken, Trouble, Why, ending_at, is_in, join, name_of, parent, run, take_out_drive, tops, trouble_with_name};
+use speed_change::{Done, Folders, Had, History, Job, NameTrouble, Path, Progress, Rules, Step, Taken, Trouble, Why, ending_at, has_bin, is_in, join, name_of, parent, run, take_out_drive, tops, trouble_with_name};
 use speed_window::{Event, Fate, Held, Load, Rect, Words, copy_files, copy_text, forget_files, has_files, key, open_with, run_as_admin, paste_files, wide};
-use std::collections::{HashSet, VecDeque};
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::ffi::OsString;
+use std::os::windows::{ffi::OsStringExt, process::CommandExt};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Things that can be done, from a button, the menu or the keys.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -51,6 +56,12 @@ pub enum Do {
     Hidden(bool),
     Pack,
     Unpack,
+    /// Puts them in a new folder, right where they are.
+    Gather,
+    /// A shortcut on the desktop, or on the other side.
+    Shortcut,
+    /// A window for typing commands, in the folder on the screen.
+    Terminal,
     /// Goes to the folder a thing is in.
     Show,
     /// Every press picks one more, until that is ended again.
@@ -71,6 +82,32 @@ pub enum Do {
     Here(bool),
     /// The biggest files in it, however deep.
     Biggest,
+    /// Files that are there twice, in the same way, and picking all but one of each.
+    Twice,
+    PickExtra,
+    /// Folders with nothing in them, in the same way.
+    Hollow,
+    /// The colours to choose from, and the one that was chosen.
+    Labels,
+    Label(Option<u8>),
+    /// What is looked for now goes on the side, or off it. Or the one on this place there goes.
+    KeepSearch,
+    DropSearch(usize),
+    /// What is different in two folders, whether every byte is compared, and what to do about it.
+    Compare,
+    Every,
+    Same(Wish),
+    /// Yes to that.
+    DoSame,
+    /// Folders that other apps open: asks whether they are to open here, does it, or puts it back.
+    Folders,
+    FoldersOn,
+    FoldersOff,
+    /// Picks what the other side does not have.
+    PickMissing,
+    NewTab,
+    /// The tab that was closed last.
+    Reopen,
     /// Put what is being carried into the folder on the screen.
     Put,
     Undo,
@@ -79,6 +116,8 @@ pub enum Do {
     Clear,
     Cancel,
     Stop,
+    /// Holds a job, or lets it go on.
+    Pause,
     ForGood,
     Keep,
     StopAndClose,
@@ -144,11 +183,86 @@ pub struct Busy {
     pub progress: Arc<Progress>,
     pub words: String,
     pub since: Instant,
+    /// How wide the words about it were at most, so that the buttons next to them stand still.
+    pub wide: Cell<f32>,
+    pace: RefCell<Pace>,
+}
+
+impl Busy {
+    pub fn is_paused(&self) -> bool {
+        self.progress.pause.load(Relaxed) && !self.progress.stop.load(Relaxed)
+    }
+
+    /// Only a job that says how far it is can wait in the middle.
+    fn can_pause(&self) -> bool {
+        let (done, total) = (self.progress.done.load(Relaxed), self.progress.total.load(Relaxed));
+        self.is_paused() || done < total
+    }
+
+    /// "Copying plan.txt to Old. 1.2 GB of 4 GB, about 2 minutes left."
+    fn says(&self) -> String {
+        let (done, total) = (self.progress.done.load(Relaxed), self.progress.total.load(Relaxed));
+        if self.progress.stop.load(Relaxed) {
+            return "Stopping.".into();
+        }
+        if total == 0 {
+            return format!("{}{}.", if self.is_paused() { "Paused. " } else { "" }, self.words);
+        }
+        let far = format!("{}. {} of {}", self.words, say::size(done.clamp(1, total)), say::size(total));
+        if self.is_paused() {
+            return format!("Paused. {far}.");
+        }
+        let mut pace = self.pace.borrow_mut();
+        pace.mark(self.since.elapsed(), done);
+        match pace.left(total) {
+            Some(left) if done < total => format!("{far}, {}.", say::left(left)),
+            _ => format!("{far}."),
+        }
+    }
+}
+
+/// How fast a job is, to say how long it still takes. Time in which it was paused does not count.
+#[derive(Default)]
+struct Pace {
+    /// How far it was, by the time it had worked until then. Only the last few seconds are kept.
+    marks: VecDeque<(f64, u64)>,
+    rested: Duration,
+    resting: Option<Instant>,
+}
+
+impl Pace {
+    fn mark(&mut self, since: Duration, done: u64) {
+        let at = since.saturating_sub(self.rested).as_secs_f64();
+        if done > 0 && self.marks.back().is_none_or(|m| at - m.0 >= 0.2) {
+            self.marks.push_back((at, done));
+            while self.marks.get(1).is_some_and(|m| at - m.0 >= 10.0) {
+                self.marks.pop_front();
+            }
+        }
+    }
+
+    /// In seconds. None as long as it would be a wild guess.
+    fn left(&self, total: u64) -> Option<f64> {
+        let (from, to) = (*self.marks.front()?, *self.marks.back()?);
+        (to.0 - from.0 >= 2.5 && to.1 > from.1).then(|| total.saturating_sub(to.1) as f64 * (to.0 - from.0) / (to.1 - from.1) as f64)
+    }
+
+    fn rest(&mut self, on: bool) {
+        if on {
+            self.resting.get_or_insert_with(Instant::now);
+        } else if let Some(since) = self.resting.take() {
+            self.rested += since.elapsed();
+        }
+    }
 }
 
 /// Something only the person can decide.
 pub enum Ask {
     ForGood(Vec<Path>, String),
+    /// Making two folders the same, and the words of the button that does it.
+    Same(Job, String, &'static str),
+    /// Whether folders from other apps are to open here.
+    Folders,
     Close,
 }
 
@@ -243,7 +357,7 @@ fn reason(why: Why) -> String {
         Why::NotEmpty => "there is something in it now".into(),
         Why::Drive => "it is a whole drive".into(),
         Why::Stopped => "you stopped it".into(),
-        Why::Damaged => "the zip is damaged".into(),
+        Why::Damaged => "it is damaged".into(),
         Why::Locked => "it needs a password, and Speed Files cannot ask for one yet".into(),
         Why::OtherZip => "it is packed in a way that Speed Files does not know".into(),
         Why::Other(n) => format!("Windows says no, with number {n}"),
@@ -262,6 +376,48 @@ fn trouble(all: &[Trouble]) -> String {
         n if all.iter().all(|t| t.why == first.why) => format!("{} stayed where they were. For each: {}.", say::many(n, "thing"), reason(first.why)),
         n => format!("{} stayed where they were. The first is {name}: {}.", say::many(n, "thing"), reason(first.why)),
     }
+}
+
+/// What Windows opens folders with, and this app as it is running now.
+fn folders() -> Option<Folders> {
+    Some(Folders::of_windows(std::env::current_exe().ok()?.to_str()?))
+}
+
+/// The line in a menu that turns it on, or off again.
+fn folders_line() -> Option<(String, &'static str, Do)> {
+    let folders = folders()?;
+    Some(if folders.is_on() { ("Folders from other apps open here".into(), "✓", Do::FoldersOff) } else { ("Open folders from other apps here".into(), "", Do::Folders) })
+}
+
+/// What was moved or renamed keeps its colour label, also if the folder around it was. Says whether any did.
+/// There can be very many of both, so every step is only looked up.
+fn labels_go_along(labels: &mut [(Path, u8)], steps: &[Step]) -> bool {
+    let mut moves: HashMap<&[u16], Vec<(usize, &Path)>> = HashMap::new();
+    if !labels.is_empty() {
+        for (n, step) in steps.iter().enumerate() {
+            if let Step::Moved { from, to } = step {
+                moves.entry(from).or_default().push((n, to));
+            }
+        }
+    }
+    let mut any = false;
+    for (path, _) in labels.iter_mut().filter(|_| !moves.is_empty()) {
+        // One after the other, as it happened. A thing can have been moved more than once.
+        let mut next = 0;
+        loop {
+            let ways = std::iter::successors(Some(&path[..]), |p| parent(p));
+            let first = ways.filter_map(|way| Some((moves.get(way)?.iter().find(|m| m.0 >= next)?, way.len()))).min_by_key(|m| m.0.0);
+            let Some((&(n, to), len)) = first else { break };
+            *path = [&to[..], &path[len..]].concat();
+            (next, any) = (n + 1, true);
+        }
+    }
+    any
+}
+
+/// Two folders on the drives, and not one in the other.
+fn can_compare(a: &[u16], b: &[u16]) -> bool {
+    !is_far(a) && !is_far(b) && !is_in(a, b) && !is_in(b, a)
 }
 
 fn place_name(path: &[u16]) -> String {
@@ -302,10 +458,19 @@ fn doing(job: &Job) -> String {
         Job::DeleteForGood { what } => format!("Deleting {}", called(what)),
         Job::Rename { .. } => "Changing the name".into(),
         Job::NewFolder { .. } => "Making a folder".into(),
+        Job::Gather { what, .. } => format!("Putting {} in a new folder", called(what)),
+        Job::Shortcut { what, .. } => format!("Making {}", say::many(what.len(), "shortcut")),
         Job::ReadOnly { .. } => "Changing it".into(),
+        Job::Match { .. } => "Making them the same".into(),
         Job::Undo { .. } => "Putting it back".into(),
         Job::Redo { .. } => "Doing it again".into(),
     }
+}
+
+/// "2 things copied, 1 replaced". What is 0 is left out.
+fn numbers(all: &[(usize, &str)]) -> String {
+    let some: Vec<String> = all.iter().filter(|a| a.0 > 0).enumerate().map(|(n, (many, what))| if n == 0 { format!("{} {what}", say::many(*many, "thing")) } else { format!("{} {what}", say::count(*many)) }).collect();
+    some.join(", ")
 }
 
 /// What can be run as an administrator.
@@ -326,6 +491,15 @@ fn outcome(job: &Job, done: &Done) -> String {
     match job {
         Job::Move { into, .. } if n > 0 => words.push(format!("{names} {are} now in {}.", place_name(into))),
         Job::Copy { into, .. } if n > 0 => words.push(if n == 1 { format!("A copy of {names} is now in {}.", place_name(into)) } else { format!("Copies of {names} are now in {}.", place_name(into)) }),
+        Job::Gather { .. } if n > 1 => {
+            let (n, folder) = (n - 1, text(name_of(news[0])));
+            words.push(format!("{} {} now in {folder}.", if n == 1 { text(name_of(news[1])) } else { say::many(n, "thing") }, if n == 1 { "is" } else { "are" }));
+        }
+        Job::Shortcut { what, into } if n > 0 => {
+            let desktop = known_folder(Known::Desktop).is_some_and(|d| d == *into);
+            let place = if desktop { "on the desktop".into() } else { format!("in {}", place_name(into)) };
+            words.push(if what.len() == 1 { format!("A shortcut to {} is now {place}.", called(what)) } else { format!("{} {are} now {place}.", say::many(n, "shortcut")) });
+        }
         Job::Delete { .. } if n > 0 => words.push(format!("{names} {are} in the recycle bin.")),
         Job::DeleteForGood { .. } if done.count > 0 => words.push(format!("{} {} gone.", say::many(done.count, "thing"), if done.count == 1 { "is" } else { "are" })),
         Job::RenameMany { .. } if n > 0 => words.push(format!("{} {} a new name.", say::many(n, "thing"), if n == 1 { "has" } else { "have" })),
@@ -342,6 +516,20 @@ fn outcome(job: &Job, done: &Done) -> String {
         Job::Rename { what, .. } if n > 0 => words.push(format!("{} is now called {names}.", text(name_of(what)))),
         Job::ReadOnly { on: true, .. } if n > 0 => words.push(format!("{names} {are} read only now, so nobody changes {} by mistake.", if n == 1 { "it" } else { "them" })),
         Job::ReadOnly { .. } if n > 0 => words.push(format!("{names} can be changed again.")),
+        Job::Match { away, for_good, .. } => {
+            let count = |fits: &dyn Fn(&Step) -> bool| done.steps.iter().filter(|s| fits(s)).count();
+            // What replaces something is copied first and then gets the name, so it is there as both.
+            let moved = count(&|s| matches!(s, Step::Moved { .. }));
+            let copied = count(&|s| matches!(s, Step::Copied { .. })).saturating_sub(moved);
+            let replaced = moved + done.replaced.len();
+            let binned: HashSet<&Path> = away.iter().map(|a| &a.0).collect();
+            let deleted = count(&|s| matches!(s, Step::Binned { from, .. } if binned.contains(from))) + done.count;
+            let parts = numbers(&[(copied, "copied"), (replaced, "replaced"), (deleted, "deleted")]);
+            if !parts.is_empty() {
+                let lost = done.replaced.len() + done.count > 0;
+                words.push(format!("{parts}.{}", if replaced + deleted > 0 && for_good.is_empty() { " The old ones are in the recycle bin." } else if lost && !done.steps.is_empty() { " Undo cannot bring back the old ones." } else { "" }));
+            }
+        }
         Job::Undo { .. } if done.count > 0 => words.push("Back as it was.".into()),
         Job::Redo { .. } if done.count > 0 => words.push("Done again.".into()),
         _ => {}
@@ -353,7 +541,7 @@ fn outcome(job: &Job, done: &Done) -> String {
         words.push(match job {
             Job::Pack { .. } => "Stopped. No zip was made.".into(),
             Job::Unpack { .. } | Job::Fetch { .. } | Job::Send { .. } => "Stopped. The rest was left out.".into(),
-            _ if n == 0 => "Stopped. Everything is where it was.".into(),
+            _ if n == 0 && done.count == 0 && done.replaced.is_empty() => "Stopped. Everything is where it was.".into(),
             _ => "Stopped. The rest is where it was.".into(),
         });
     }
@@ -361,6 +549,9 @@ fn outcome(job: &Job, done: &Done) -> String {
         words.push(match job {
             Job::Rename { .. } if done.troubles[0].why == Why::Taken => "Something else here has that name already.".into(),
             Job::NewFolder { .. } => format!("No folder was made: {}.", reason(done.troubles[0].why)),
+            Job::Gather { into, .. } if done.troubles[0].path == *into => format!("No folder was made: {}.", reason(done.troubles[0].why)),
+            Job::Shortcut { .. } if done.troubles.len() == 1 => format!("{} got no shortcut: {}.", text(name_of(&done.troubles[0].path)), reason(done.troubles[0].why)),
+            Job::Shortcut { .. } => format!("{} got no shortcut. The first is {}: {}.", say::many(done.troubles.len(), "thing"), text(name_of(&done.troubles[0].path)), reason(done.troubles[0].why)),
             Job::NewFile { .. } => format!("No file was made: {}.", reason(done.troubles[0].why)),
             Job::RenameMany { .. } => not_done(&done.troubles, "renamed"),
             Job::Replace { .. } => not_done(&done.troubles, "replaced"),
@@ -368,6 +559,16 @@ fn outcome(job: &Job, done: &Done) -> String {
             Job::Unpack { .. } => not_done(&done.troubles, "unpacked"),
             Job::Fetch { .. } | Job::Send { .. } => not_done(&done.troubles, "copied"),
             Job::DeleteForGood { .. } => not_done(&done.troubles, "deleted"),
+            Job::Match { away, .. } => {
+                let why = match done.troubles[0].why {
+                    Why::Changed => "it is not as it was when they were compared".into(),
+                    why => reason(why),
+                };
+                let first = text(name_of(&done.troubles[0].path));
+                let all = if done.troubles.len() == 1 { format!("{first} stayed as it was: {why}.") } else { format!("{} stayed as they were. The first is {first}: {why}.", say::many(done.troubles.len(), "thing")) };
+                // It may be that they got as far as deleting, and only something there did not work.
+                if done.troubles.iter().all(|t| away.iter().any(|a| a.0 == t.path)) || away.is_empty() { all } else { all + " So nothing was deleted." }
+            }
             Job::Undo { .. } | Job::Redo { .. } if done.troubles[0].why == Why::OldOneStays => trouble(&done.troubles),
             Job::Undo { .. } => format!("{} could not go back: {}.", text(name_of(&done.troubles[0].path)), reason(done.troubles[0].why)),
             Job::Redo { .. } => format!("It did not work again for {}: {}.", text(name_of(&done.troubles[0].path)), reason(done.troubles[0].why)),
@@ -395,8 +596,10 @@ fn touched(job: &Job, done: &Done) -> Vec<Path> {
         }
     }
     done.troubles.iter().for_each(|t| add(&t.path));
-    if let Job::DeleteForGood { what } = job {
-        what.iter().for_each(|p| add(p));
+    match job {
+        Job::DeleteForGood { what } => what.iter().for_each(|p| add(p)),
+        Job::Match { away, .. } => away.iter().map(|a| &a.0).chain(&done.replaced).for_each(|p| add(p)),
+        _ => {}
     }
     folders
 }
@@ -596,6 +799,135 @@ impl Files {
         self.window.redraw();
     }
 
+    /// Picks what is here and not on the other side, going by the names.
+    fn pick_missing(&mut self) {
+        let shelf = self.shelf.clone();
+        let index = shelf.index.read().unwrap();
+        let (tab, age) = (&self.tabs[self.tab], shelf.age());
+        let (me, Some(other)) = (&tab.panes[tab.active], tab.panes.get(1 - tab.active)) else { return };
+        // The page is about to be worked out again, or the other folder was never read. Then nobody can say.
+        let fits = |pane: &Pane| pane.page.own.is_some() || pane.page.age == age;
+        let its = other.page.index(&index);
+        let there = other.folder().and_then(|at| its.lookup(&at)).filter(|&id| other.page.own.is_some() || its.get(id).is(READ));
+        let Some(there) = there.filter(|_| fits(me) && fits(other)) else {
+            drop(index);
+            return self.tell("The other side is still being read. Try again in a moment.");
+        };
+        let name = place_name(&other.folder().unwrap_or_default());
+        let have: HashMap<&[u8], Id> = its.inside(there).map(|id| (its.plain(id), id)).collect();
+        let mine = me.page.index(&index);
+        let (mut missing, mut differ) = (BTreeSet::new(), 0);
+        for n in (0..me.page.rows.len()).filter(|&n| me.can_pick(n)) {
+            let id = me.page.rows[n].id;
+            match have.get(mine.plain(id)) {
+                None => missing.extend(me.row_path(&index, n)),
+                Some(&twin) => {
+                    let (a, b) = (mine.get(id), its.get(twin));
+                    differ += (!a.is(FOLDER) && !b.is(FOLDER) && a.size != b.size) as usize;
+                }
+            }
+        }
+        let also = match differ {
+            0 => String::new(),
+            1 => format!(" One file with the same name has another size in {name}."),
+            n => format!(" {} files with the same name have another size in {name}.", say::count(n)),
+        };
+        let words = if missing.is_empty() { format!("{name} has everything that is here, by name.{also}") } else { format!("{} missing in {name}.{also}", if missing.len() == 1 { "1 thing is".into() } else { format!("{} things are", say::count(missing.len())) }) };
+        let me = self.me();
+        me.picked = missing;
+        me.anchor = None;
+        me.recount(&index);
+        drop(index);
+        self.tell(words);
+    }
+
+    /// Of everything that is there twice: all but the first one.
+    fn pick_extra(&mut self) {
+        let shelf = self.shelf.clone();
+        let index = shelf.index.read().unwrap();
+        if self.me().page.age != shelf.age() || !matches!(self.me().place, Place::Twice(_)) || self.me().finding() {
+            return;
+        }
+        let me = self.me();
+        let first: HashSet<usize> = me.page.groups.iter().map(|g| g.from).collect();
+        me.picked = (0..me.page.rows.len()).filter(|n| !first.contains(n) && me.can_pick(*n)).filter_map(|n| me.row_path(&index, n)).collect();
+        me.anchor = None;
+        me.recount(&index);
+        let (many, size) = (me.picked.len(), me.picked_size);
+        drop(index);
+        self.tell(format!("The first of each stays. The other {} {} picked, {} together.", if many == 1 { "one".into() } else { say::count(many) }, if many == 1 { "is" } else { "are" }, say::size(size)));
+    }
+
+    /// These two, or the folders on the two sides.
+    fn compare(&mut self, what: &[Path]) {
+        let at = self.at();
+        let both = match what {
+            [a, b] => Some((a.clone(), b.clone())),
+            _ => self.pane().folder().zip(self.other_folder_of(at)).map(|(here, there)| if at == 0 { (here, there) } else { (there, here) }),
+        };
+        match both.filter(|(a, b)| can_compare(a, b)) {
+            Some((a, b)) => self.go(Place::Compare(a, b, false)),
+            None => {
+                if self.tabs[self.tab].panes.len() == 1 {
+                    self.sides();
+                }
+                self.tell("Open the other folder on the other side. Then right-click an empty spot and choose Compare.");
+            }
+        }
+    }
+
+    /// Says what would be done, and asks.
+    fn ask_same(&mut self, wish: Wish) {
+        let Some(look) = self.pane().page.compared.clone().filter(|l| l.is_over()) else {
+            return self.tell("They are still being compared. Try again in a moment.");
+        };
+        let picked: Vec<Path> = self.pane().picked.iter().cloned().collect();
+        let plan = Plan::new(&look.asked, &look.found(), wish, &picked);
+        if plan.is_empty() {
+            return self.tell(if plan.left > 0 { "These have the same date on both sides, so nobody can say which one is newer. Make one folder like the other." } else { "There is nothing to do for that." });
+        }
+        let names = names_of(&look.asked.sides);
+        // What it does, in the order in which it is done.
+        let mut does: Vec<String> = Vec::new();
+        for (many, verb) in [(plan.copied, "copies"), (plan.replaced, "replaces"), (plan.deleted, "deletes")].into_iter().filter(|d| d.0 > 0) {
+            does.push(format!("{verb} {}", if does.is_empty() { say::many(many, "thing") } else { say::count(many) }));
+        }
+        let last = does.pop().unwrap_or_default();
+        let does = if does.is_empty() { last } else { format!("{} and {last}", does.join(", ")) };
+        let mut words = match wish {
+            Wish::Like(side) => format!("In {}, this {does}.", names[side]),
+            Wish::Both => format!("This {does}, so that both have the newest of everything."),
+        };
+        if plan.newer > 0 {
+            words += &format!(" {} newer than what comes in {} place.", if plan.newer == 1 { "One of the replaced ones is".into() } else { format!("{} of the replaced ones are", say::count(plan.newer)) }, if plan.newer == 1 { "its" } else { "their" });
+        }
+        if plan.left > 0 {
+            words += &format!(" {} the same date on both sides and {}.", if plan.left == 1 { "1 has".into() } else { format!("{} have", say::count(plan.left)) }, if plan.left == 1 { "stays as it is" } else { "stay as they are" });
+        }
+        // Only the sides where something has to go.
+        let goes = |side: &Path| plan.away.iter().map(|a| &a.0).chain(plan.take.iter().filter(|p| p.had != Had::Nothing).map(|p| &p.to)).any(|p| is_in(p, side));
+        let some: Vec<usize> = [0, 1].into_iter().filter(|&n| goes(&look.asked.sides[n])).collect();
+        let for_good: Vec<Path> = some.iter().map(|&n| look.asked.sides[n].clone()).filter(|side| !has_bin(side)).collect();
+        let button = if for_good.is_empty() { "Do it" } else { "Do it for good" };
+        words += match (some.len(), for_good.len()) {
+            (0, _) => "",
+            (_, 0) => " The old ones go to the recycle bin.",
+            (a, b) if a == b => " There is no recycle bin there, so the old ones are gone for good.",
+            _ => " One of the two has no recycle bin, so the old ones there are gone for good.",
+        };
+        self.said.clear();
+        self.hands.ask = Some(Ask::Same(plan.job(for_good), words, button));
+        self.window.redraw();
+    }
+
+    /// Where a shortcut goes: to the other side if there is one, or else on the desktop.
+    fn shortcuts_into(&self, pane: usize) -> Option<Path> {
+        match self.other_folder_of(pane) {
+            Some(other) => Some(other).filter(|o| !is_phone(o)),
+            None => known_folder(Known::Desktop),
+        }
+    }
+
     // ---------- The menu ----------
 
     /// Everything that can be done with these things. Without any, it is about the page.
@@ -635,13 +967,33 @@ impl Files {
             if (0..pane.page.rows.len()).any(|n| pane.can_pick(n)) {
                 add("Pick all", "Ctrl A", Do::PickAll);
             }
+            if let Some(other) = self.other_folder_of(i).filter(|o| pane.folder().is_some_and(|f| f != *o)) {
+                add(&format!("Pick what {} does not have", place_name(&other)), "", Do::PickMissing);
+            }
+            if from.is_none() && !pane.finding() && let Place::At(at) = &pane.place && parent(at).is_some() {
+                match self.other_folder_of(i).filter(|o| can_compare(at, o)) {
+                    Some(other) => add(&format!("Compare with {}", place_name(&other)), "", Do::Compare),
+                    None => add("Compare with another folder", "", Do::Compare),
+                }
+            }
+            if matches!(pane.place, Place::Twice(_)) && !pane.finding() && !pane.page.rows.is_empty() {
+                add("Pick the extra ones", "", Do::PickExtra);
+            }
             if from.is_none() && !pane.finding() && matches!(pane.place, Place::Home | Place::At(_)) {
                 add("Biggest files", "", Do::Biggest);
+                add("Files you have twice", "", Do::Twice);
+                add("Empty folders", "", Do::Hollow);
+            }
+            if from.is_none() && pane.folder().is_some() {
+                add("Open a terminal here", "", Do::Terminal);
             }
             if matches!(pane.place, Place::At(_) | Place::Zip(..)) {
                 add("Copy the address", "Ctrl Shift C", Do::CopyPath);
             }
             add(if self.view.hidden { "Leave hidden things out" } else { "Show hidden things" }, "Ctrl H", Do::Hidden(!self.view.hidden));
+            if pane.place == Place::Home && !pane.finding() {
+                items.extend(folders_line());
+            }
             return items;
         }
         let rules = Rules::of_this_pc();
@@ -661,6 +1013,13 @@ impl Files {
         }
         if folder && from.is_none() {
             add("Biggest files", "", Do::Biggest);
+        }
+        if let [a, b] = what
+            && from.is_none()
+            && can_compare(a, b)
+            && [a, b].iter().all(|p| self.is_folder_in(index, i, p))
+        {
+            add("Compare these two", "", Do::Compare);
         }
         if one.is_some() && !folder && may {
             add("Open with", "", Do::OpenWith);
@@ -682,6 +1041,22 @@ impl Files {
             if !zip {
                 add("Make a zip", "", Do::Pack);
             }
+            if pane.made_in().is_some() {
+                add("Put in a new folder", "", Do::Gather);
+            }
+        }
+        let is_shortcut = |p: &Path| text(name_of(p)).to_lowercase().ends_with(".lnk");
+        if matches!(from, None | Some(From::Net))
+            && what.iter().all(|p| parent(p).is_some() && !is_shortcut(p))
+            && self.shortcuts_into(i).is_some()
+        {
+            add(&match self.other_folder_of(i) {
+                Some(other) => format!("Shortcut in {}", place_name(&other)),
+                None => "Shortcut on the desktop".into(),
+            }, "", Do::Shortcut);
+        }
+        if from.is_none() && what.iter().all(|p| parent(p).is_some()) {
+            add("Colour label", "more", Do::Labels);
         }
         if what.iter().all(|p| parent(p).is_some()) {
             add("Copy the address", "Ctrl Shift C", Do::CopyPath);
@@ -748,14 +1123,28 @@ impl Files {
         let pane = self.pane();
         let groups = &pane.page.groups;
         let now = groups.partition_point(|g| g.from <= pane.held).saturating_sub(1);
-        let items = groups.iter().enumerate().map(|(n, g)| (g.name.clone(), if n == now { "✓" } else { "" }, Do::Jump(g.from))).collect();
+        // Hundreds of lines fit in no menu. Then it is those around this one.
+        const MOST: usize = 20;
+        let first = now.saturating_sub(MOST / 2).min(groups.len().saturating_sub(MOST));
+        let items = groups.iter().enumerate().skip(first).take(MOST).map(|(n, g)| (g.name.clone(), if n == now { "✓" } else { "" }, Do::Jump(g.from))).collect();
         self.open_list(items, at);
+    }
+
+    /// The menu of the tabs.
+    pub fn open_tab_menu(&mut self, at: (f32, f32)) {
+        let mut items = vec![("Open another tab".to_string(), "Ctrl T", Do::NewTab)];
+        if !self.shut.is_empty() {
+            items.push(("Open the closed tab again".into(), "Ctrl Shift T", Do::Reopen));
+        }
+        self.hands.menu = Some(Menu { what: Vec::new(), items, at, on: self.by_keys.then_some(0), since: Instant::now() });
+        self.window.redraw();
     }
 
     /// How the window looks, and whether hidden things show.
     pub fn open_looks(&mut self, at: (f32, f32)) {
         let mut items: Vec<(String, &'static str, Do)> = [("Same as Windows", Look::Windows), ("Blue sky", Look::Sky), ("Green field", Look::Field), ("Red evening", Look::Evening), ("Night", Look::Night)].map(|(text, look)| (text.to_string(), if look == self.look { "✓" } else { "" }, Do::Look(look))).into();
         items.push((if self.view.hidden { "Leave hidden things out" } else { "Show hidden things" }.into(), "", Do::Hidden(!self.view.hidden)));
+        items.extend(folders_line());
         self.open_list(items, at);
     }
 
@@ -764,11 +1153,18 @@ impl Files {
         self.keep_name();
         self.turn_to(pane);
         let Some(spot) = self.pane().page.spots.get(n) else { return };
+        if let Some(search) = &spot.search {
+            if let Some(n) = self.view.searches.iter().position(|s| s == search) {
+                let items = vec![(UNPIN.to_string(), "", Do::DropSearch(n))];
+                self.hands.menu = Some(Menu { what: Vec::new(), items, at, on: self.by_keys.then_some(0), since: Instant::now() });
+            }
+            return self.window.redraw();
+        }
         let path = match spot.place.clone() {
             Place::At(path) => path,
             Place::Home => {
                 // An empty address is the whole PC.
-                let items = vec![("Biggest files".to_string(), "", Do::Biggest)];
+                let items = vec![("Biggest files".to_string(), "", Do::Biggest), ("Files you have twice".into(), "", Do::Twice), ("Empty folders".into(), "", Do::Hollow)];
                 self.hands.menu = Some(Menu { what: vec![Vec::new()], items, at, on: self.by_keys.then_some(0), since: Instant::now() });
                 return self.window.redraw();
             }
@@ -777,6 +1173,8 @@ impl Files {
         let mut items = vec![("Open".to_string(), "", Do::Open), ("Open in a tab".into(), "", Do::InTab)];
         if self.shelf.index.read().unwrap().lookup(&path).is_some() {
             items.push(("Biggest files".into(), "", Do::Biggest));
+            items.push(("Files you have twice".into(), "", Do::Twice));
+            items.push(("Empty folders".into(), "", Do::Hollow));
         }
         if !is_phone(&path) {
             items.push(("Copy the address".into(), "", Do::CopyPath));
@@ -868,6 +1266,14 @@ impl Files {
         {
             match item.2 {
                 Do::Others => self.open_others(menu.what, menu.at),
+                Do::Labels => {
+                    let have: Vec<Option<u8>> = menu.what.iter().map(|p| self.view.labels.iter().find(|l| l.0 == *p).map(|l| l.1)).collect();
+                    let on = |label: Option<u8>| if have.iter().all(|h| *h == label) { "✓" } else { "" };
+                    let mut items: Vec<_> = (0..kinds::LABELS.len() as u8).map(|n| (kinds::label(n).name.to_string(), on(Some(n)), Do::Label(Some(n)))).collect();
+                    items.push(("No label".into(), on(None), Do::Label(None)));
+                    self.hands.menu = Some(Menu { items, on: self.by_keys.then_some(0), since: Instant::now(), ..menu });
+                    self.window.redraw();
+                }
                 Do::Wait => self.hands.menu = Some(menu),
                 Do::Other(n) if self.hands.more.found().is_some_and(|all| all.get(n).is_some_and(|e| e.opens)) => {
                     self.hands.menu = Some(menu);
@@ -944,7 +1350,7 @@ impl Files {
                 }
             },
             Do::Rename | Do::Delete if !what.is_empty() && self.only_copies() => {
-                self.tell(if self.pane().page.from() == Some(From::Zip) { "What is in a zip stays as it is. Copy it out first, then change it." } else { "Speed Files only looks and copies on a phone. It changes nothing there." });
+                self.tell(if self.pane().page.from() == Some(From::Zip) { "What is packed in there stays as it is. Copy it out first, then change it." } else { "Speed Files only looks and copies on a phone. It changes nothing there." });
             }
             Do::Rename => {
                 if let [path] = &what[..] {
@@ -1008,7 +1414,58 @@ impl Files {
                     self.tell("That did not work. Try it once more.");
                 }
             }
-            Do::Others | Do::Wait => {}
+            Do::Folders => {
+                self.said.clear();
+                self.hands.ask = Some(Ask::Folders);
+                self.window.redraw();
+            }
+            Do::FoldersOn => {
+                self.hands.ask = None;
+                let done = folders().is_some_and(|f| f.put_on());
+                self.tell(if done { "Folders from other apps open here now. You can turn it off in the same menu." } else { "Windows did not let us change that. Everything is as it was." });
+            }
+            Do::FoldersOff => {
+                let done = folders().is_some_and(|f| f.put_off());
+                self.tell(if done { "Folders from other apps open as they did before." } else { "Windows did not let us put all of it back. Try it once more." });
+            }
+            Do::Others | Do::Wait | Do::Labels => {}
+            Do::Label(label) => {
+                let some: HashSet<&Path> = what.iter().collect();
+                self.view.labels.retain(|l| !some.contains(&l.0));
+                if let Some(n) = label {
+                    self.view.labels.extend(what.iter().map(|p| (p.clone(), n)));
+                }
+                let over = self.view.labels.len().saturating_sub(crate::kept::MOST_LABELS);
+                self.view.labels.drain(..over);
+                self.keep_wishes();
+                self.stale = true;
+                self.tell(match label {
+                    _ if over > 0 => format!("Only {} things can have a label, so the oldest lost theirs.", say::count(crate::kept::MOST_LABELS)),
+                    Some(n) => format!("{} {} the {} label now. All of them are under {} on the side.", called(&what), if what.len() == 1 { "has" } else { "have" }, kinds::label(n).name.to_lowercase(), kinds::label(n).name),
+                    None => format!("{} {} no label any more.", called(&what), if what.len() == 1 { "has" } else { "have" }),
+                });
+            }
+            Do::KeepSearch => {
+                if let Some(asked) = self.pane().asked() {
+                    let had = self.view.searches.len();
+                    self.view.searches.retain(|s| !s.is_like(&asked));
+                    let new = self.view.searches.len() == had;
+                    if new {
+                        self.view.searches.push(asked);
+                    }
+                    self.keep_wishes();
+                    self.stale = true;
+                    self.tell(if new { "This search is on the side now." } else { "This search is off the side." });
+                }
+            }
+            Do::DropSearch(n) => {
+                if n < self.view.searches.len() {
+                    self.view.searches.remove(n);
+                    self.keep_wishes();
+                    self.stale = true;
+                    self.tell("This search is off the side.");
+                }
+            }
             Do::NewFolder | Do::NewFile => match self.pane().made_in() {
                 Some(into) if act == Do::NewFile => self.order(Job::NewFile { into, name: wide("New file.txt") }),
                 Some(into) => self.order(Job::NewFolder { into, name: wide("New folder") }),
@@ -1047,6 +1504,24 @@ impl Files {
                 };
                 self.me().let_go();
                 self.order(Job::Pack { what, into, name: [name, wide(".zip")].concat() });
+            }
+            Do::Gather => {
+                if let Some(into) = self.pane().made_in().filter(|_| !what.is_empty()) {
+                    self.me().let_go();
+                    self.order(Job::Gather { what, into, name: wide("New folder") });
+                }
+            }
+            Do::Shortcut => {
+                if let Some(into) = self.shortcuts_into(self.at()).filter(|_| !what.is_empty()) {
+                    self.order(Job::Shortcut { what, into });
+                }
+            }
+            Do::Terminal => {
+                if let Some(at) = self.pane().folder()
+                    && !open_terminal(&at)
+                {
+                    self.tell("Windows could not open a terminal here.");
+                }
             }
             Do::Unpack => {
                 let zip = match &self.pane().place {
@@ -1129,6 +1604,39 @@ impl Files {
                 };
                 self.go(Place::Biggest(at));
             }
+            Do::Twice => {
+                let at = match (&what[..], &self.pane().place) {
+                    ([one], _) => one.clone(),
+                    (_, Place::At(at)) => at.clone(),
+                    _ => Vec::new(),
+                };
+                self.go(Place::Twice(at));
+            }
+            Do::Hollow => {
+                let at = match (&what[..], &self.pane().place) {
+                    ([one], _) => one.clone(),
+                    (_, Place::At(at)) => at.clone(),
+                    _ => Vec::new(),
+                };
+                self.go(Place::Hollow(at));
+            }
+            Do::Compare => self.compare(&what),
+            Do::Every => {
+                if let Place::Compare(_, _, every) = &mut self.me().place {
+                    *every = !*every;
+                    self.sifted();
+                }
+            }
+            Do::Same(wish) => self.ask_same(wish),
+            Do::DoSame => {
+                if let Some(Ask::Same(job, ..)) = self.hands.ask.take() {
+                    self.order(job);
+                }
+            }
+            Do::PickExtra => self.pick_extra(),
+            Do::PickMissing => self.pick_missing(),
+            Do::NewTab => self.open_tab(Place::Home),
+            Do::Reopen => self.reopen_tab(),
             Do::Put => self.put(),
             Do::Undo => self.begin(Next::Undo),
             Do::Redo => self.begin(Next::Redo),
@@ -1139,6 +1647,13 @@ impl Files {
                 self.hands.line.clear();
                 if let Some(busy) = &self.hands.busy {
                     busy.progress.stop.store(true, Relaxed);
+                }
+            }
+            Do::Pause => {
+                if let Some(busy) = &self.hands.busy {
+                    let on = !busy.progress.pause.load(Relaxed);
+                    busy.pace.borrow_mut().rest(on);
+                    busy.progress.pause.store(on, Relaxed);
                 }
             }
             Do::ForGood => {
@@ -1165,7 +1680,7 @@ impl Files {
     }
 
     pub fn keep_wishes(&self) {
-        crate::kept::Wishes { hidden: self.view.hidden, pins: self.view.pins.clone(), shapes: self.view.shapes.clone(), folded: self.folded }.keep();
+        crate::kept::Wishes { hidden: self.view.hidden, pins: self.view.pins.clone(), shapes: self.view.shapes.clone(), labels: self.view.labels.clone(), searches: self.view.searches.clone(), folded: self.folded }.keep();
     }
 
     fn take_out(&mut self, letter: char) {
@@ -1173,13 +1688,21 @@ impl Files {
             return self.tell("Something is still being done. Wait for it, then try again.");
         }
         // Nobody may be in there, and least of all we.
-        let there = |place: &Place| matches!(place, Place::At(at) | Place::Biggest(at) | Place::Zip(at, _) if at.starts_with(&[letter as u16, 58]));
+        let on_it = |at: &Path| at.starts_with(&[letter as u16, 58]);
+        let there = |place: &Place| match place {
+            Place::At(at) | Place::Biggest(at) | Place::Twice(at) | Place::Hollow(at) | Place::Zip(at, _) => on_it(at),
+            Place::Compare(a, b, _) => on_it(a) || on_it(b),
+            Place::Home | Place::JustUsed | Place::Label(_) => false,
+        };
         for pane in self.tabs.iter_mut().flat_map(|t| t.panes.iter_mut().chain(t.spare.iter_mut())) {
             if there(&pane.place) {
                 pane.place = Place::Home;
+                pane.page.compared = None;
                 pane.let_go();
             }
         }
+        // A search may be reading files on it.
+        self.view.twice.forget();
         self.arrived();
         let (heard, bell) = (self.heard.clone(), self.window.bell());
         std::thread::spawn(move || {
@@ -1278,7 +1801,7 @@ impl Files {
             },
         };
         let progress = Arc::new(Progress::default());
-        self.hands.busy = Some(Busy { progress: progress.clone(), words: doing(&job), since: Instant::now() });
+        self.hands.busy = Some(Busy { progress: progress.clone(), words: doing(&job), since: Instant::now(), wide: Cell::new(0.0), pace: RefCell::default() });
         let (shelf, results, bell): (Arc<Shelf>, _, _) = (self.shelf.clone(), self.hands.results.clone(), self.window.bell());
         std::thread::spawn(move || {
             let done = run(&job, &Rules::of_this_pc(), &progress);
@@ -1315,24 +1838,32 @@ impl Files {
         // Tabs that were somewhere in what moved go along with it.
         let moved = done.steps.iter().filter_map(|s| if let Step::Moved { from, to } = s { Some((from, to)) } else { None });
         for (from, to) in moved.take(200) {
-            for pane in self.tabs.iter_mut().flat_map(|t| t.panes.iter_mut().chain(t.spare.iter_mut())) {
+            for pane in self.tabs.iter_mut().chain(self.shut.iter_mut().map(|s| &mut s.1)).flat_map(|t| t.panes.iter_mut().chain(t.spare.iter_mut())) {
                 for place in [&mut pane.place].into_iter().chain(pane.back.iter_mut().chain(pane.ahead.iter_mut()).map(|s| &mut s.place)) {
-                    if let Place::At(at) | Place::Biggest(at) | Place::Zip(at, _) = place
-                        && is_in(at, from)
-                    {
-                        *at = [&to[..], &at[from.len()..]].concat();
+                    let ways = match place {
+                        Place::At(at) | Place::Biggest(at) | Place::Twice(at) | Place::Hollow(at) | Place::Zip(at, _) => vec![at],
+                        Place::Compare(a, b, _) => vec![a, b],
+                        Place::Home | Place::JustUsed | Place::Label(_) => vec![],
+                    };
+                    for at in ways {
+                        if is_in(at, from) {
+                            *at = [&to[..], &at[from.len()..]].concat();
+                        }
                     }
                 }
             }
             // And so do the folders on This PC.
             let mut any = false;
-            for pin in self.view.pins.iter_mut().chain(self.view.shapes.iter_mut().map(|t| &mut t.0)).filter(|p| is_in(p, from)) {
+            for pin in self.view.pins.iter_mut().chain(self.view.shapes.iter_mut().map(|t| &mut t.0)).chain(self.view.searches.iter_mut().map(|s| &mut s.at)).filter(|p| is_in(p, from)) {
                 *pin = [&to[..], &pin[from.len()..]].concat();
                 any = true;
             }
             if any {
                 self.keep_wishes();
             }
+        }
+        if labels_go_along(&mut self.view.labels, &done.steps) {
+            self.keep_wishes();
         }
         self.view.elsewhere.refresh();
         // What the bin cannot take is asked about, never just deleted.
@@ -1347,7 +1878,8 @@ impl Files {
         }
         let arrived: Vec<Path> = done.steps.iter().filter_map(|s| match s { Step::Moved { to: at, .. } | Step::Copied { to: at } | Step::Made { at } => Some(at.clone()), Step::Binned { .. } | Step::Removed { .. } | Step::ReadOnly { .. } => None }).collect();
         if let Some(first) = arrived.first() {
-            self.hands.wish = Some((first.clone(), matches!(job, Job::NewFolder { .. } | Job::NewFile { .. }) && self.hands.naming.is_none()));
+            let name_it = matches!(job, Job::NewFolder { .. } | Job::NewFile { .. }) || matches!(job, Job::Gather { .. }) && done.troubles.is_empty() && !done.stopped;
+            self.hands.wish = Some((first.clone(), name_it && self.hands.naming.is_none()));
             self.hands.fresh = arrived.into_iter().collect();
             self.hands.fresh_since = Some(Instant::now());
         }
@@ -1361,7 +1893,7 @@ impl Files {
             _ => (!done.steps.is_empty() || !done.left.is_empty()).then_some(Do::Undo),
         };
         self.hands.history.keep(job, &done);
-        if matches!(job, Job::Copy { .. } | Job::Unpack { .. } | Job::Fetch { .. } | Job::Send { .. }) {
+        if matches!(job, Job::Copy { .. } | Job::Unpack { .. } | Job::Fetch { .. } | Job::Send { .. } | Job::Match { .. }) {
             self.me().let_go();
         }
         self.look_again(); // the folder on the screen may have a new name itself
@@ -1585,7 +2117,7 @@ impl Files {
         };
         let whole = |pane: usize| panes.get(pane).and_then(Pane::folder).map(|f| (f, Act::Pane(pane)));
         let to = match spot {
-            Some(Act::Place(pane, n)) => match panes[pane].page.spots.get(n).map(|s| &s.place) {
+            Some(Act::Place(pane, n)) => match panes[pane].page.spots.get(n).filter(|s| s.search.is_none()).map(|s| &s.place) {
                 Some(Place::At(at)) if !(is_far(at) && !at[2..].contains(&92)) && !drag.what.contains(at) => Some((at.clone(), Act::Place(pane, n))),
                 _ => None,
             },
@@ -1726,6 +2258,9 @@ impl Files {
         }
         match &hands.ask {
             Some(Ask::ForGood(_, words)) => return strip(words.clone(), &[("Keep", act(Do::Keep)), ("Delete for good", act(Do::ForGood))]),
+            Some(Ask::Folders) => return strip("Folders that you open on the desktop, in Windows' own file window or from other apps then open here. You can turn it off again at any time. Do that before you delete Speed Files, or folders would open nowhere.".into(), &[("Leave it", act(Do::Keep)), ("Open them here", act(Do::FoldersOn))]),
+            Some(Ask::Same(_, words, button)) => return strip(words.clone(), &[("Leave them", act(Do::Keep)), (button, act(Do::DoSame))]),
+            Some(Ask::Close) if hands.busy.as_ref().is_some_and(Busy::is_paused) => return strip("This is paused. If you close now it stops, and nothing is lost.".into(), &[("Keep it", act(Do::Keep)), ("Stop and close", act(Do::StopAndClose))]),
             Some(Ask::Close) if hands.busy.is_some() => return strip("Still working. If you close now it stops, and nothing is lost.".into(), &[("Keep going", act(Do::Keep)), ("Stop and close", act(Do::StopAndClose))]),
             _ => {}
         }
@@ -1734,14 +2269,13 @@ impl Files {
         {
             let (done, total) = (busy.progress.done.load(Relaxed), busy.progress.total.load(Relaxed));
             let stopping = busy.progress.stop.load(Relaxed);
-            let words = match () {
-                _ if stopping => "Stopping.".into(),
-                _ if total > 0 => format!("{}. {} of {}.", busy.words, say::size(done.clamp(1, total)), say::size(total)),
-                _ => format!("{}.", busy.words),
-            };
+            let mut words = busy.says();
+            if !stopping && !hands.line.is_empty() {
+                words += &format!(" {} after it.", if hands.line.len() == 1 { "1 more thing waits".into() } else { format!("{} more things wait", say::count(hands.line.len())) });
+            }
             let part = (total > 0).then(|| (done as f64 / total as f64).min(1.0) as f32);
-            let stop = [("Stop", act(Do::Stop))];
-            return Some(Strip { part, ..strip(words, if stopping { &[] } else { &stop })? });
+            let buttons = [("Stop", act(Do::Stop)), (if busy.is_paused() { "Go on" } else { "Pause" }, act(Do::Pause))];
+            return Some(Strip { part, ..strip(words, if stopping { &[] } else { &buttons[..1 + busy.can_pause() as usize] })? });
         }
         if hands.naming.is_some() {
             return strip(self.naming_fact(), &[]);
@@ -1797,6 +2331,20 @@ impl Files {
     }
 }
 
+/// A window for typing commands, in this folder. False if Windows has none for us.
+fn open_terminal(at: &[u16]) -> bool {
+    let mut at = at.to_vec();
+    if at.last() == Some(&58) {
+        at.push(92);
+    }
+    let at = OsString::from_wide(&at);
+    let from = |variable: &str, way: &str| std::env::var_os(variable).map(|v| std::path::PathBuf::from(v).join(way));
+    // It is told to start where it is, because a name with a semicolon in it would mean something else to it.
+    let new = from("LOCALAPPDATA", r"Microsoft\WindowsApps\wt.exe").is_some_and(|app| std::process::Command::new(app).args(["-d", "."]).current_dir(&at).spawn().is_ok());
+    const WINDOW_OF_ITS_OWN: u32 = 0x10;
+    new || from("SystemRoot", r"System32\WindowsPowerShell\v1.0\powershell.exe").is_some_and(|app| std::process::Command::new(app).creation_flags(WINDOW_OF_ITS_OWN).current_dir(&at).spawn().is_ok())
+}
+
 impl Naming {
     pub fn is_for(&self, path: &[u16]) -> bool {
         self.path == path
@@ -1813,6 +2361,59 @@ mod tests {
     use super::*;
 
     #[test]
+    fn labels_follow() {
+        let step = |from: &str, to: &str| Step::Moved { from: wide(from), to: wide(to) };
+        let after = |path: &str, steps: &[Step]| {
+            let mut labels = [(wide(path), 1)];
+            let any = labels_go_along(&mut labels, steps);
+            (String::from_utf16_lossy(&labels[0].0), any)
+        };
+        let same = |path: &str, any: bool| (path.to_string(), any);
+        assert_eq!(after(r"C:\a\b.txt", &[step(r"C:\a", r"C:\z")]), same(r"C:\z\b.txt", true));
+        assert_eq!(after(r"C:\ab.txt", &[step(r"C:\a", r"C:\z")]), same(r"C:\ab.txt", false));
+        // Two that change names with each other, by way of a third.
+        let swap = [step(r"C:\a", r"C:\t"), step(r"C:\b", r"C:\a"), step(r"C:\t", r"C:\b")];
+        assert_eq!((after(r"C:\a", &swap), after(r"C:\b", &swap)), (same(r"C:\b", true), same(r"C:\a", true)));
+        assert_eq!(after(r"C:\a\x", &[step(r"C:\a\x", r"C:\a\y"), step(r"C:\a", r"D:\a")]), same(r"D:\a\y", true));
+        // There and back again.
+        assert_eq!(after(r"C:\a", &[step(r"C:\a", r"C:\b"), step(r"C:\b", r"C:\a")]), same(r"C:\a", true));
+    }
+
+    #[test]
+    fn how_long_it_still_takes() {
+        let at = |s: f64| Duration::from_secs_f64(s);
+        let mut pace = Pace::default();
+        (0..=4).for_each(|n| pace.mark(at(n as f64 / 2.0), 1 + n * 50));
+        assert_eq!(pace.left(1000), None); // too early to say
+        (5..=8).for_each(|n| pace.mark(at(n as f64 / 2.0), 1 + n * 50));
+        assert_eq!(pace.left(1001).map(f64::round), Some(6.0));
+        // Only the last seconds count: now it is ten times as slow.
+        (9..=60).for_each(|n| pace.mark(at(n as f64 / 2.0), 401 + (n - 8) * 5));
+        assert_eq!(pace.left(1661).map(f64::round), Some(100.0));
+        // It stands still, so nobody knows.
+        (61..=90).for_each(|n| pace.mark(at(n as f64 / 2.0), 661));
+        assert_eq!(pace.left(1661), None);
+        // A rest is not slowness.
+        pace.rested = at(1000.0);
+        (91..=120).for_each(|n| pace.mark(at(1000.0 + n as f64 / 2.0), 661 + (n - 90) * 5));
+        assert_eq!(pace.left(1811).map(f64::round), Some(100.0));
+        assert_eq!([3.0, 8.0, 21.0, 56.0, 89.0, 100.0, 1500.0, 5400.0, 7300.0].map(say::left), ["a few seconds left", "about 10 seconds left", "about 25 seconds left", "about 1 minute left", "about 1 minute left", "about 2 minutes left", "about 25 minutes left", "about 2 hours left", "about 2 hours left"]);
+    }
+
+    #[test]
+    fn a_job_says_how_far_it_is() {
+        let busy = Busy { progress: Arc::default(), words: "Copying plan.txt to Old".into(), since: Instant::now(), wide: Cell::new(0.0), pace: RefCell::default() };
+        assert_eq!((busy.says(), busy.can_pause()), ("Copying plan.txt to Old.".into(), false));
+        busy.progress.total.store(4_000_000_000, Relaxed);
+        busy.progress.done.store(1_200_000_000, Relaxed);
+        assert_eq!((busy.says(), busy.can_pause()), ("Copying plan.txt to Old. 1.2 GB of 4.0 GB.".into(), true));
+        busy.progress.pause.store(true, Relaxed);
+        assert_eq!(busy.says(), "Paused. Copying plan.txt to Old. 1.2 GB of 4.0 GB.");
+        busy.progress.stop.store(true, Relaxed);
+        assert_eq!((busy.says(), busy.is_paused()), ("Stopping.".into(), false));
+    }
+
+    #[test]
     fn what_people_are_told() {
         let (from, to) = (wide(r"C:\Work\plan.txt"), wide(r"D:\Old\plan.txt"));
         let into = wide(r"D:\Old");
@@ -1826,14 +2427,29 @@ mod tests {
         assert_eq!(outcome(&Job::Delete { what: vec![from.clone()] }, &Done { steps: vec![Step::Binned { from: from.clone(), bin: to.clone() }; 2], ..Done::default() }), "2 things are in the recycle bin.");
         assert_eq!(outcome(&Job::Undo { steps: Vec::new() }, &Done { count: 1, ..Done::default() }), "Back as it was.");
         assert_eq!(outcome(&Job::Redo { steps: Vec::new() }, &Done { count: 1, ..Done::default() }), "Done again.");
+        let same = |for_good| Job::Match { take: Vec::new(), away: Vec::new(), for_good };
+        let copy = Step::Copied { to: wide(r"C:\Old\new.txt") };
+        let both = vec![copy.clone(), copy.clone(), Step::Binned { from: to.clone(), bin: from.clone() }, Step::Moved { from: from.clone(), to: to.clone() }];
+        assert_eq!(outcome(&same(Vec::new()), &Done { steps: both, ..Done::default() }), "1 thing copied, 1 replaced. The old ones are in the recycle bin.");
+        assert_eq!(outcome(&same(vec![wide(r"C:\Old")]), &Done { steps: vec![copy], replaced: vec![to.clone()], ..Done::default() }), "1 thing copied, 1 replaced. Undo cannot bring back the old ones.");
+        assert_eq!(outcome(&same(vec![wide(r"C:\Old")]), &Done { replaced: vec![to.clone()], ..Done::default() }), "1 thing replaced.");
         assert_eq!(outcome(&Job::Redo { steps: Vec::new() }, &Done { troubles: one(Why::NotHere), ..Done::default() }), "It did not work again for plan.txt: it is not there any more.");
-        assert_eq!(touched(&job, &done), [wide(r"C:\Work"), into]);
+        assert_eq!(touched(&job, &done), [wide(r"C:\Work"), into.clone()]);
         assert_eq!(join(&wide("C:"), &wide("a")), wide(r"C:\a"));
         let zip = Job::Pack { what: vec![from.clone()], into: wide(r"C:\Work"), name: wide("plan.zip") };
         assert_eq!(outcome(&zip, &Done { steps: vec![Step::Copied { to: wide(r"C:\Work\plan.zip") }], ..Done::default() }), "plan.zip is ready.");
         assert_eq!(outcome(&zip, &Done { stopped: true, ..Done::default() }), "Stopped. No zip was made.");
         let swap = Job::Replace { what: Vec::new() };
         assert_eq!(outcome(&swap, &Done { steps: vec![Step::Binned { from: to.clone(), bin: from.clone() }, Step::Moved { from: from.clone(), to: to.clone() }], ..Done::default() }), "The new plan.txt has the name now. The old one is in the recycle bin.");
+        let gather = Job::Gather { what: vec![from.clone()], into: into.clone(), name: wide("New folder") };
+        let made = Step::Made { at: wide(r"D:\Old\New folder") };
+        let went = Step::Moved { from: from.clone(), to: wide(r"D:\Old\New folder\plan.txt") };
+        assert_eq!(outcome(&gather, &Done { steps: vec![made.clone(), went.clone()], ..Done::default() }), "plan.txt is now in New folder.");
+        assert_eq!(outcome(&gather, &Done { steps: vec![made, went.clone(), went], troubles: one(Why::InUse), ..Done::default() }), "2 things are now in New folder. plan.txt stayed where it was: it is open in another app.");
+        assert_eq!(outcome(&gather, &Done { troubles: vec![Trouble { path: into.clone(), why: Why::NotAllowed }], ..Done::default() }), "No folder was made: Windows does not allow it.");
+        let link = Job::Shortcut { what: vec![from.clone()], into: into.clone() };
+        assert_eq!(outcome(&link, &Done { steps: vec![Step::Copied { to: wide(r"D:\Old\plan.lnk") }], ..Done::default() }), "A shortcut to plan.txt is now in Old.");
+        assert_eq!(outcome(&link, &Done { troubles: one(Why::NotHere), ..Done::default() }), "plan.txt got no shortcut: it is not there any more.");
         assert_eq!(outcome(&Job::DeleteForGood { what: Vec::new() }, &Done { troubles: one(Why::InUse), ..Done::default() }), "plan.txt was not deleted: it is open in another app.");
     }
 }

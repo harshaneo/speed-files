@@ -16,10 +16,11 @@ const NAMES: [&str; 2] = ["What do you want to do?", "Where to?"];
 
 /// The place you are in, or the nearest one on the way to it.
 fn here(pane: &Pane) -> Option<usize> {
-    let is = |place: &Place| pane.page.spots.iter().position(|spot| spot.place == *place);
     if pane.finding() {
-        return None;
+        let asked = pane.asked()?;
+        return pane.page.spots.iter().position(|spot| spot.search.as_ref().is_some_and(|s| s.is_like(&asked)));
     }
+    let is = |place: &Place| pane.page.spots.iter().position(|spot| spot.search.is_none() && spot.place == *place);
     is(&pane.place).or_else(|| pane.page.way.iter().rev().filter(|w| w.1 != Place::Home).find_map(|w| is(&w.1)))
 }
 
