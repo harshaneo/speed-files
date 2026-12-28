@@ -75,7 +75,7 @@ fn small(path: &[u16]) -> Path {
 }
 
 /// The folder where the app keeps its things.
-fn own() -> Option<Path> {
+pub fn own() -> Option<Path> {
     Some(std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("speed.exe").as_os_str().encode_wide().collect())
 }
 
@@ -187,7 +187,7 @@ impl Net {
                 }
                 // With two windows open, one of them looks after it, and the other reads what that one wrote.
                 if mine.is_none() {
-                    mine = lock();
+                    mine = lock("Speed Files net.lock");
                     if mine.is_some() || done.is_none() {
                         shared.put(kept::read(FILE).and_then(|b| unpack(&b)).unwrap_or_default());
                     }
@@ -211,10 +211,7 @@ impl Net {
                     if wish.is_none() && done == Some(changes) {
                         continue;
                     }
-                    let known = shelf.known(&index).into_iter().map(|k| k.1);
-                    let stays = |p: &Path| shelf.drives().iter().any(|d| !d.can_leave && d.system == "NTFS" && p.first() == Some(&(d.letter as u16)));
-                    let folders: Vec<Id> = known.chain(pins.iter().filter_map(|p| index.lookup(p))).filter(|&id| stays(&crate::page::path(&index, id))).collect();
-                    (changes, if on && wish != Some(Wish::Off) { wanted(&index, &folders) } else { Vec::new() })
+                    (changes, if on && wish != Some(Wish::Off) { wanted(&index, &homes(&shelf, &index, &pins), &|_, size| size <= BIGGEST) } else { Vec::new() })
                 };
                 let before = shared.ones.read().unwrap().clone();
                 let after = match wish {
@@ -255,15 +252,22 @@ impl Shared {
     }
 }
 
-/// Only one window may look after the net. It is held open until the program ends.
-fn lock() -> Option<std::fs::File> {
+/// Only one window may look after the net, and one after the versions. It is held open until the program ends.
+pub fn lock(name: &str) -> Option<std::fs::File> {
     use std::os::windows::fs::OpenOptionsExt;
-    let at = kept::list_file()?.with_file_name("Speed Files net.lock");
+    let at = kept::list_file()?.with_file_name(name);
     std::fs::OpenOptions::new().write(true).create(true).truncate(false).share_mode(0).open(at).ok()
 }
 
-/// The files in these folders that are worth holding, with their size and date.
-fn wanted(index: &Index, folders: &[Id]) -> Vec<(Path, u64, u64)> {
+/// The person's own folders and those they marked, on the drives that always stay.
+pub fn homes(shelf: &Shelf, index: &Index, pins: &[Path]) -> Vec<Id> {
+    let known = shelf.known(index).into_iter().map(|k| k.1);
+    let stays = |p: &Path| shelf.drives().iter().any(|d| !d.can_leave && d.system == "NTFS" && p.first() == Some(&(d.letter as u16)));
+    known.chain(pins.iter().filter_map(|p| index.lookup(p))).filter(|&id| stays(&crate::page::path(index, id))).collect()
+}
+
+/// The files in these folders that are worth keeping, with their size and date. `may` is asked by name and size.
+pub fn wanted(index: &Index, folders: &[Id], may: &dyn Fn(&str, u64) -> bool) -> Vec<(Path, u64, u64)> {
     let mut found = Vec::new();
     let mut seen = HashSet::new();
     let mut line: Vec<Id> = folders.to_vec();
@@ -278,7 +282,7 @@ fn wanted(index: &Index, folders: &[Id]) -> Vec<(Path, u64, u64)> {
             }
             if e.is(FOLDER) {
                 line.push(id);
-            } else if e.size > 0 && e.size <= BIGGEST {
+            } else if e.size > 0 && may(std::str::from_utf8(index.name(id)).unwrap_or(""), e.size) {
                 let path = crate::page::path(index, id);
                 if !is_passing(name_of(&path)) {
                     found.push((path, e.size, e.time));

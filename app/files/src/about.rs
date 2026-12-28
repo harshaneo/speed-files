@@ -99,7 +99,7 @@ pub fn look_inside(s: &mut Scene, pane: &Pane, i: usize, r: Rect, (pictures, gla
     if !big && card.held {
         s.spot(r, Act::Big(i));
     }
-    if let Some(want) = card.photo.and_then(|id| s.photo(id, r.w)) {
+    if let Some(want) = card.photo.and_then(|id| s.photo(id, r.w)).or_else(|| card.picture.clone().map(|(path, time)| s.picture(path, time, r.w))) {
         photo(s, r, want, pictures);
         return;
     }

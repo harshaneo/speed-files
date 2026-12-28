@@ -422,6 +422,7 @@ impl Files {
             None => lock::forget_all(),
         }
         panes.iter().for_each(|at| self.view.elsewhere.drop(at));
+        self.pictures.forget(|path| crate::elsewhere::goes_through(path, which));
         if self.hands.carry.as_ref().is_some_and(|c| c.what.iter().any(|p| panes.iter().any(|at| p.starts_with(at)))) {
             self.hands.carry = None;
         }

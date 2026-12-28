@@ -23,7 +23,9 @@ use speed_base::shelf::Shelf;
 use speed_base::windows::{Known, known_folder, who_has_open};
 use crate::more::More;
 use crate::number::Number;
+use crate::older::{ABOUT, OLDER, Older};
 use crate::origin::{How, Origin};
+use crate::versions::is_kept;
 use crate::virus::{self, Check};
 use crate::auto::can_start_from;
 use crate::automate::{AUTOMATE, AUTOMATIONS};
@@ -223,6 +225,14 @@ pub enum Do {
     FoldersOff,
     /// Picks what the other side does not have.
     PickMissing,
+    /// All versions of a document, and what can be done with one of them: it takes the place of the document, or goes next
+    /// to it, or goes for good.
+    Older,
+    GoBackTo,
+    CopyOut,
+    DropVersion,
+    /// Keeping versions, on or off.
+    AboutVersions,
     NewTab,
     /// The tab that was closed last.
     Reopen,
@@ -684,6 +694,7 @@ fn doing(job: &Job) -> String {
         }
         Job::Bring { from, into } => format!("Copying what is new from {} to {}", place_name(from), place_name(into)),
         Job::Make { what, .. } => format!("Making {}", if let [one] = &what[..] { text(&one.name) } else { say::many(what.len(), "file") }),
+        Job::GoBack { what, .. } => format!("Bringing back a version of {}", place_name(what)),
         Job::PutBack { .. } | Job::Undo { .. } => "Putting it back".into(),
         Job::Redo { .. } => "Doing it again".into(),
     }
@@ -877,6 +888,12 @@ fn outcome(job: &Job, done: &Done) -> String {
             let place = if folder.is_some() { text(name_of(news[0])) } else { place_name(&what[0].into) };
             words.push(if files == 1 && folder.is_none() { format!("{names} is ready. {} as it was.", if what[0].from.is_empty() { "The rest is" } else { "What it was made of is" }) } else { format!("{} are now in {place}. The old ones are as they were.", say::many(files, "new file")).replace("1 new file are", "1 new file is") });
         }
+        Job::GoBack { beside: Some(_), .. } if n > 0 => words.push(format!("That version is next to the document now. It is called {names}.")),
+        Job::GoBack { what, .. } if n > 0 || !done.replaced.is_empty() => {
+            let binned = done.steps.iter().any(|s| matches!(s, Step::Binned { .. }));
+            let then = if binned { " How it was until now is in the recycle bin, and kept as a version." } else if !done.replaced.is_empty() { " How it was until now is kept as a version." } else { "" };
+            words.push(format!("{} is back as it was then.{then}", text(name_of(what))));
+        }
         Job::Undo { .. } if done.count > 0 => words.push("Back as it was.".into()),
         Job::Redo { .. } if done.count > 0 => words.push("Done again.".into()),
         _ => {}
@@ -923,6 +940,7 @@ fn outcome(job: &Job, done: &Done) -> String {
                 if done.troubles.iter().all(|t| away.iter().any(|a| a.0 == t.path)) || away.is_empty() { all } else { all + " So nothing was deleted." }
             }
             Job::Make { .. } => not_done(&done.troubles, "done"),
+            Job::GoBack { .. } => not_done(&done.troubles, "changed"),
             Job::Undo { .. } | Job::Redo { .. } if done.troubles[0].why == Why::OldOneStays => trouble(&done.troubles),
             Job::Undo { .. } => format!("{} could not go back: {}.", text(name_of(&done.troubles[0].path)), reason(done.troubles[0].why)),
             Job::Redo { .. } => format!("It did not work again for {}: {}.", text(name_of(&done.troubles[0].path)), reason(done.troubles[0].why)),
@@ -956,6 +974,7 @@ fn touched(job: &Job, done: &Done) -> Vec<Path> {
         Job::PutBack { what } => what.iter().for_each(|(_, bin)| add(bin)),
         Job::Sort { what, .. } => what.iter().flat_map(|w| w.1.first()).for_each(|p| add(p)),
         Job::Bring { .. } | Job::Flow { .. } => done.replaced.iter().for_each(|p| add(p)),
+        Job::GoBack { what, .. } => add(what),
         _ => {}
     }
     folders
@@ -980,6 +999,11 @@ impl Pane {
             [path] => self.page.extras.iter().filter_map(|e| e.gone.as_deref()).find(|g| g.path == *path),
             _ => None,
         }
+    }
+
+    /// The version of a document that is in the hand.
+    pub fn version(&self) -> Option<&Older> {
+        self.page.extra(self.held).filter(|_| self.holds() && self.picked.is_empty())?.version.as_deref()
     }
 
     pub fn let_go(&mut self) {
@@ -1082,7 +1106,7 @@ impl Files {
             return Vec::new();
         }
         match pane.page.extra(pane.held).map(|e| &e.place) {
-            Some(_) if pane.gone(&[]).is_some() => Vec::new(), // there is nothing to take
+            Some(_) if pane.gone(&[]).is_some() || pane.version().is_some() => Vec::new(), // there is nothing to take
             Some(Place::At(at)) => vec![at.clone()],
             Some(_) => Vec::new(),
             None if pane.page.age != self.shelf.age() && pane.page.own.is_none() => pane.card_path().into_iter().collect(),
@@ -1337,7 +1361,17 @@ impl Files {
                 Now::Net(_) => Some(("Put it back".into(), "Enter", Do::PutBack)),
                 Now::Lost => None,
             };
-            return first.into_iter().chain([("Go to where it was".into(), "", Do::WasIn), ("Copy its old address".into(), "", Do::CopyWas)]).collect();
+            let older = (!gone.folder && !self.view.versions.of(&gone.path).is_empty()).then(|| (OLDER.to_string(), "", Do::Older));
+            return first.into_iter().chain(older).chain([("Go to where it was".into(), "", Do::WasIn), ("Copy its old address".into(), "", Do::CopyWas)]).collect();
+        }
+        if let Some(older) = pane.version().filter(|_| on_row) {
+            let mut items = vec![(if older.now { "Open" } else { "Open a copy" }.to_string(), "Enter", Do::Open), ("Show it big".into(), "Space", Do::Big)];
+            if older.now {
+                items.push(("Show its folder".into(), "", Do::Show));
+            } else {
+                items.extend([("Go back to this one".into(), "", Do::GoBackTo), ("Save it as a new file".into(), "", Do::CopyOut), ("Delete this version".into(), "Del", Do::DropVersion)]);
+            }
+            return items;
         }
         if on_row && (what.is_empty() || (pane.picked.is_empty() && pane.page.extra(pane.held).is_some())) {
             // A place that is not on the drives: a phone, another PC, or a folder that is not there right now.
@@ -1426,6 +1460,9 @@ impl Files {
                 if self.view.diary.is_on() {
                     add("Look further back", "", Do::Further);
                 }
+            }
+            if matches!(pane.place, Place::Versions(_) | Place::Home) && !pane.finding() {
+                add(ABOUT, "", Do::AboutVersions);
             }
             if from.is_none() && pane.folder().is_some() {
                 add("Open a terminal here", "", Do::Terminal);
@@ -1576,6 +1613,9 @@ impl Files {
                 add(if locked { "Let it be changed" } else { "Make it read only" }, "", Do::ReadOnly(!locked));
             }
         }
+        if one.is_some_and(|p| !folder && from.is_none() && !is_far(p) && is_kept(&text(name_of(p)))) {
+            add(OLDER, "", Do::Older);
+        }
         if one.is_some_and(|p| parent(p).is_some()) && ours {
             add("Where is this from?", "", Do::Origin);
         }
@@ -1678,6 +1718,7 @@ impl Files {
         let mut items: Vec<(String, &'static str, Do)> = [("Same as Windows", Look::Windows), ("Blue sky", Look::Sky), ("Green field", Look::Field), ("Red evening", Look::Evening), ("Night", Look::Night)].map(|(text, look)| (text.to_string(), if look == self.look { "✓" } else { "" }, Do::Look(look))).into();
         items.push((if self.view.hidden { "Leave hidden things out" } else { "Show hidden things" }.into(), "", Do::Hidden(!self.view.hidden)));
         items.extend(folders_line());
+        items.push((ABOUT.into(), "", Do::AboutVersions));
         items.push((KNOWS.into(), "", Do::Known));
         self.open_list(items, at);
     }
@@ -2014,6 +2055,7 @@ impl Files {
                 let at = self.at();
                 self.act(Act::Big(at), Held::default());
             }
+            Do::Open if what.is_empty() && let Some(older) = self.pane().version().cloned() => self.open_version(older),
             Do::Open | Do::InTab => {
                 if let Some(path) = what.into_iter().next() {
                     self.open_path(path, act == Do::InTab);
@@ -2029,6 +2071,7 @@ impl Files {
                     self.hands.carry = Some(Carry { what, copy });
                 }
             },
+            Do::Delete if what.is_empty() && self.pane().version().is_some() => self.do_to(Do::DropVersion, what),
             Do::Delete if !what.is_empty() && self.pane().page.own.as_ref().is_some_and(|o| o.vault) => self.delete_in_vault(&what),
             Do::Rename | Do::Delete if !what.is_empty() && self.only_copies() => {
                 self.tell(if self.pane().page.from() == Some(From::Zip) { "What is packed in there stays as it is. Copy it out first, then change it." } else { "Speed Files only looks and copies on a phone. It changes nothing there." });
@@ -2429,7 +2472,8 @@ impl Files {
                 }
             }
             Do::Show => {
-                if let Some(path) = what.into_iter().next() {
+                let of = self.pane().version().map(|v| v.of.clone());
+                if let Some(path) = what.into_iter().next().or(of) {
                     self.show_folder(path, false);
                 }
             }
@@ -2533,6 +2577,18 @@ impl Files {
                 self.go(Place::Gone(at));
             }
             Do::AllGone => self.go(Place::Gone(Vec::new())),
+            Do::Older => {
+                let gone = self.pane().gone(&what).map(|g| g.path.clone());
+                if let Some(at) = gone.or(what.into_iter().next()) {
+                    self.show_older(at);
+                }
+            }
+            Do::GoBackTo | Do::CopyOut | Do::DropVersion => {
+                if let Some(older) = self.pane().version().filter(|v| !v.now).cloned() {
+                    if act == Do::DropVersion { self.ask_drop(older) } else { self.bring_back(older, act == Do::CopyOut) }
+                }
+            }
+            Do::AboutVersions => self.ask_versions(None),
             Do::PutBack => {
                 if let Some(gone) = self.pane().gone(&what).cloned() {
                     // With it comes more than was asked for.
@@ -2705,6 +2761,7 @@ impl Files {
     pub fn keep_wishes(&self) {
         crate::kept::Wishes { hidden: self.view.hidden, pins: self.view.pins.clone(), shapes: self.view.shapes.clone(), labels: self.view.labels.clone(), searches: self.view.searches.clone(), folded: self.folded, forgets: !self.view.diary.is_on(), net: self.view.net.is_on() }.keep();
         self.view.net.pins(&self.view.pins);
+        self.view.versions.pins(&self.view.pins);
     }
 
     pub fn ask_put_back(&mut self, gone: Gone) {
@@ -2729,6 +2786,7 @@ impl Files {
         let there = |place: &Place| match place {
             Place::At(at) | Place::Biggest(at) | Place::Twice(at) | Place::Hollow(at) | Place::Gone(at) | Place::Grown(at) | Place::Zip(at, _) => on_it(at),
             Place::Compare(a, b, _) => on_it(a) || on_it(b),
+            Place::Versions(at) => on_it(at),
             Place::Home | Place::JustUsed | Place::Label(_) => false,
         };
         for pane in self.tabs.iter_mut().flat_map(|t| t.panes.iter_mut().chain(t.spare.iter_mut())) {
@@ -2872,7 +2930,7 @@ impl Files {
         let watching = Watching::start(self.goes_through(&job), move || Far { bytes: of.done.load(Relaxed), files: of.files.load(Relaxed), paused: of.pause.load(Relaxed) });
         self.hands.busy = Some(Busy { progress: progress.clone(), words: doing(&job), since: Instant::now(), wide: Cell::new(0.0), pace: RefCell::default(), watching });
         let (shelf, results, bell): (Arc<Shelf>, _, _) = (self.shelf.clone(), self.hands.results.clone(), self.window.bell());
-        let net = self.view.net.clone();
+        let (net, versions) = (self.view.net.clone(), self.view.versions.clone());
         std::thread::spawn(move || {
             // Whoever wants the old ones gone for good means the safety net too.
             let gone = match &job {
@@ -2882,6 +2940,10 @@ impl Files {
             let done = run(&job, &Rules::of_this_pc(), &progress);
             if !gone.is_empty() {
                 net.let_go_of(&gone);
+            }
+            // The older versions of what is locked now would still lie open.
+            if let Job::Lock { what, old: Old::Gone, .. } | Job::Keep { what, old: Old::Gone, .. } = &job {
+                versions.forget(&what.iter().filter(|p| !crate::versions::is_there(p)).cloned().collect::<Vec<_>>());
             }
             // The list knows before the person is told, so both change in the same moment.
             shelf.look_now(&touched(&job, &done));
@@ -2917,6 +2979,7 @@ impl Files {
             Job::Flow { what, .. } => places.extend(what.iter().flat_map(|w| [&w.0[..], &w.1]).filter(|p| !p.is_empty())),
             Job::Make { what, .. } => places.extend(what.iter().flat_map(|n| [&n.from[..], &n.into])),
             Job::PutBack { what } => places.extend(what.iter().map(|p| &p.0[..])),
+            Job::GoBack { what, from, .. } => places.extend([&from[..], what]),
             Job::NewFolder { .. } | Job::NewFile { .. } | Job::Rename { .. } | Job::RenameMany { .. } | Job::Replace { .. } | Job::ReadOnly { .. } | Job::Hide { .. } => {}
         }
         // There can be very many, and mostly they are all in one place.
@@ -2948,6 +3011,7 @@ impl Files {
             Job::DeleteForGood { .. } => Some(Job::DeleteForGood { what }),
             Job::Pack { .. } => Some(job.clone()),
             Job::Turn { way, .. } => Some(Job::Turn { what, way: *way }),
+            Job::GoBack { .. } => Some(job.clone()),
             _ => None,
         };
         let who: Arc<Mutex<Vec<String>>> = Arc::default();
@@ -2975,6 +3039,7 @@ impl Files {
             Job::RenameMany { .. } => "renamed",
             Job::Turn { way, .. } => if way.is_flip() { "flipped" } else { "turned" },
             Job::Cut { .. } => "cropped",
+            Job::GoBack { .. } => "changed",
             Job::Undo { .. } => "put back",
             _ => "done",
         };
@@ -3050,7 +3115,7 @@ impl Files {
             for pane in self.tabs.iter_mut().chain(self.shut.iter_mut().map(|s| &mut s.1)).flat_map(|t| t.panes.iter_mut().chain(t.spare.iter_mut())) {
                 for place in [&mut pane.place].into_iter().chain(pane.back.iter_mut().chain(pane.ahead.iter_mut()).map(|s| &mut s.place)) {
                     let ways = match place {
-                        Place::At(at) | Place::Biggest(at) | Place::Twice(at) | Place::Hollow(at) | Place::Gone(at) | Place::Grown(at) | Place::Zip(at, _) => vec![at],
+                        Place::At(at) | Place::Biggest(at) | Place::Twice(at) | Place::Hollow(at) | Place::Gone(at) | Place::Grown(at) | Place::Versions(at) | Place::Zip(at, _) => vec![at],
                         Place::Compare(a, b, _) => vec![a, b],
                         Place::Home | Place::JustUsed | Place::Label(_) => vec![],
                     };
@@ -3076,6 +3141,7 @@ impl Files {
             self.keep_wishes();
         }
         self.view.elsewhere.refresh();
+        self.view.versions.look();
         // What the bin cannot take is asked about, never just deleted.
         let no_bin = |t: &Trouble| matches!(t.why, Why::NoBin | Why::TooBigForBin | Why::BinCannot);
         if matches!(job, Job::Delete { .. }) && done.troubles.iter().any(no_bin) {
@@ -3089,6 +3155,7 @@ impl Files {
                 (_, true) => format!("They are still here: {why}. Deleted for good, only the safety net can bring them back, for {} days.", crate::net::DAYS),
                 _ => format!("They are still here: {why}. Deleted for good, nothing can bring them back."),
             };
+            let words = if what.iter().any(|w| !self.view.versions.of(w).is_empty()) { format!("{words} Its older versions stay for {} days.", crate::net::DAYS).replace("Its", if what.len() == 1 { "Its" } else { "Their" }) } else { words };
             let mut counted = Counted::new(&self.shelf.index.read().unwrap(), what.iter().cloned());
             if let Some(names) = self.names_in_vault(&what) {
                 counted.call(|file| names.iter().find(|n| n.0 == file).map(|n| n.1.clone()));

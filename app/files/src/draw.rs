@@ -6,7 +6,7 @@
 use crate::Look;
 use crate::crop::{self, Crop};
 use crate::drawings::Drawing;
-use crate::elsewhere::From;
+use crate::elsewhere::{From, MOST_HELD, Own};
 use crate::field::Field;
 use crate::hands::{Do, Flight, Hands, Menu, Strip};
 use crate::kinds::{self, Icon, Kind};
@@ -151,7 +151,7 @@ pub struct Scene<'a, 'p> {
     /// The list that the rows of this side are from.
     pub index: &'a Index,
     /// What is in it are files that small pictures can be made of.
-    pub photos: bool,
+    pub photos: Photos,
     pub today: Local,
     spots: Vec<(Rect, Act)>,
     /// The same for people who hear the screen, and the words between.
@@ -425,8 +425,40 @@ impl Scene<'_, '_> {
     /// What a photo, a video or a PDF needs to be shown. What is only kept online is left there.
     pub fn photo(&self, id: speed_base::index::Id, size: f32) -> Option<Want> {
         let e = self.index.get(id);
-        let is = self.photos && !e.is(FOLDER | ONLINE) && e.size > 0 && matches!(kinds::kind(&names::text(self.index.name(id))), Kind::Photo | Kind::Video | Kind::Pdf);
-        is.then(|| Want { path: page::path(self.index, id), time: e.time, page: None, size: if size * self.p.scale() <= 96.0 { 96 } else if size * self.p.scale() <= 256.0 { 256 } else if size * self.p.scale() <= 1100.0 { 1024 } else { 2048 } })
+        let is = !e.is(FOLDER | ONLINE) && e.size > 0 && self.photos.may(kinds::kind(&names::text(self.index.name(id))), e.size);
+        is.then(|| self.picture(page::path(self.index, id), e.time, size))
+    }
+
+    /// The same for a file that is in no list.
+    pub fn picture(&self, path: speed_change::Path, time: u64, size: f32) -> Want {
+        Want { path, time, page: None, size: if size * self.p.scale() <= 96.0 { 96 } else if size * self.p.scale() <= 256.0 { 256 } else if size * self.p.scale() <= 1100.0 { 1024 } else { 2048 } }
+    }
+}
+
+/// Which files of a place can get small pictures.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Photos {
+    All,
+    /// Only what can be made from memory, because it lies in an open vault.
+    Held,
+    None,
+}
+
+impl Photos {
+    pub fn of(own: &Own) -> Photos {
+        match own.from {
+            From::Net => Photos::All,
+            From::Zip if own.vault && own.unlocked => Photos::Held,
+            _ => Photos::None,
+        }
+    }
+
+    pub fn may(self, kind: Kind, size: u64) -> bool {
+        match self {
+            Photos::All => matches!(kind, Kind::Photo | Kind::Video | Kind::Pdf),
+            Photos::Held => matches!(kind, Kind::Photo | Kind::Pdf) && size <= MOST_HELD,
+            Photos::None => false,
+        }
     }
 }
 
@@ -516,7 +548,7 @@ impl Files {
             c,
             pen: c.ink,
             index: &index,
-            photos: true,
+            photos: Photos::All,
             today: local(now()),
             spots: Vec::new(),
             heard: Vec::new(),
@@ -548,7 +580,7 @@ impl Files {
         let split = two && w - left >= 640.0;
         let active = tabs[self.tab].active;
         // The two sides may have lists of their own.
-        let list = |i: usize| -> (&Index, bool) { owns.get(i).and_then(|o| o.as_ref()).map_or((&*index, true), |own| (&own.index, own.from == From::Net)) };
+        let list = |i: usize| -> (&Index, Photos) { owns.get(i).and_then(|o| o.as_ref()).map_or((&*index, Photos::All), |own| (&own.index, Photos::of(own))) };
 
         self.header = tools::draw(&mut s, &tabs, self.tab, w, two && !split);
         let strip = strip_plan(&mut s, says, w);
@@ -770,7 +802,7 @@ fn status(s: &mut Scene, pane: &Pane, i: usize, y: f32, w: f32, narrow: bool, re
 /// The drive this page is on, or else the one Windows is on.
 fn drive_of(pane: &Pane) -> Option<&Drive> {
     let at = match &pane.place {
-        Place::At(at) | Place::Biggest(at) | Place::Twice(at) | Place::Hollow(at) | Place::Gone(at) | Place::Grown(at) | Place::Compare(at, ..) | Place::Zip(at, _) => at.first().copied().filter(|_| at.get(1) == Some(&58)),
+        Place::At(at) | Place::Biggest(at) | Place::Twice(at) | Place::Hollow(at) | Place::Gone(at) | Place::Grown(at) | Place::Versions(at) | Place::Compare(at, ..) | Place::Zip(at, _) => at.first().copied().filter(|_| at.get(1) == Some(&58)),
         _ => None,
     };
     let own = || std::env::var("SystemDrive").ok().and_then(|d| d.encode_utf16().next());

@@ -28,6 +28,7 @@ pub mod notes;
 pub mod paper;
 pub mod photos;
 pub mod png;
+pub mod versions;
 mod windows;
 mod zips;
 
@@ -83,6 +84,9 @@ pub enum Job {
     Pack { what: Vec<Path>, into: Path, name: Vec<u16> },
     /// Out of a zip. `what` are the ways to them in it, and none means all of it.
     Unpack { zip: Path, what: Vec<Path>, into: Path },
+    /// An older version of a document, `from`, takes its place. With a name it goes next to it instead. `own` is where
+    /// this app keeps its things.
+    GoBack { what: Path, from: Path, beside: Option<Vec<u16>>, own: Path },
     /// Into a new file that only opens with the password.
     Lock { what: Vec<Path>, into: Path, name: Vec<u16>, password: Arc<Password>, old: Old },
     /// Into a vault, at this place in it. If there is none yet, it is made first. `over`: a file with the same name in
@@ -486,7 +490,7 @@ fn why(error: u32) -> Why {
         2 | 3 | 67 => Why::NotHere,
         5 | 1314 | 0x8027_0008 | 0x8027_0021 | 0x8027_0022 => Why::NotAllowed,
         19 => Why::ReadOnlyDrive,
-        32 | 33 | 1224 | 0x8027_0024 | 0x8027_0025 => Why::InUse,
+        32 | 33 | 1224 | 0x8027_0024 | 0x8027_0025 | 0x8027_0027 | 0x8027_0028 => Why::InUse,
         80 | 183 => Why::Taken,
         112 | 39 => Why::NoRoom(0, 0),
         123 | 161 | 206 | 267 => Why::BadName,
@@ -669,6 +673,7 @@ pub fn run(job: &Job, rules: &Rules, progress: &Progress) -> Done {
                 }
             }
         }
+        Job::GoBack { what, from, beside, own } => versions::go_back(what, from, beside.as_deref(), own, rules, progress, &mut done),
         Job::Match { take, away, for_good } => make_same(take, away, for_good, rules, progress, &mut done),
         Job::Undo { steps } | Job::Redo { steps } => undo(steps, rules, progress, &mut done),
     }

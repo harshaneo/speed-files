@@ -11,7 +11,7 @@ pub fn can_draw(path: &str) -> bool {
     shape::read(path).is_some()
 }
 
-pub use windows::{film_about, film_made_up, film_make, film_start, picture_about, picture_as, picture_small, Bell, Contrast, Paint, Picture, Pictures, Pointer, Want, Window, Words, contrast_wanted, extras_of, facts_of, seal_of, Shield, guards, unlisted_guard, virus_list_date, let_in_front, Copied, print_file, ask_admin, run_as_admin, run_with_right, copy_files, copy_text, dark_wanted, fonts_from, forget_files, has_files, has_picture, has_text, motion_wanted, open_window, leave, open_with, paste_files, paste_picture, paste_text, put_on_desktop, run_file, start_of_text, when_it_breaks};
+pub use windows::{film_about, film_made_up, film_make, film_start, picture_about, picture_as, picture_small, Bell, Contrast, Paint, Picture, Pictures, Pointer, Want, Window, Words, contrast_wanted, extras_of, facts_of, seal_of, Shield, guards, unlisted_guard, virus_list_date, let_in_front, Copied, print_file, ask_admin, run_as_admin, run_with_right, copy_files, copy_text, dark_wanted, fonts_from, forget_files, has_files, has_picture, has_text, motion_wanted, open_window, Lies, Reach, leave, open_with, paste_files, paste_picture, paste_text, put_on_desktop, run_file, start_of_text, when_it_breaks};
 
 /// What a picture is turned into.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

@@ -77,6 +77,7 @@ pub const BIGGEST: Icon = icon(drawings::BIGGEST);
 pub const TWICE: Icon = icon(drawings::TWICE);
 pub const HOLLOW: Icon = icon(drawings::HOLLOW);
 pub const GONE: Icon = icon(drawings::GONE);
+pub const OLDER: Icon = icon(drawings::OLDER);
 pub const COMPARE: Icon = icon(drawings::COMPARE);
 
 /// A colour that things can be marked with.

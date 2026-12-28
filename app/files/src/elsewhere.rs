@@ -7,10 +7,11 @@ use speed_base::scan::list;
 use speed_base::shell::{Seen, look_in, phones};
 use speed_base::windows::Reader;
 use speed_base::lock::{forget, is_vault, is_vault_at, password_of};
-use speed_base::packs::{Pack, can_look};
-use speed_base::zip::Trouble;
+use speed_base::packs::{Pack, Taker, can_look};
+use speed_base::zip::{Packed, Trouble};
+use speed_change::notes::up_of;
 use speed_change::{Path, join, name_of, parent};
-use speed_window::wide;
+use speed_window::{Lies, Reach, wide};
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs;
@@ -40,6 +41,9 @@ pub enum From {
     Net,
     Phone,
 }
+
+/// So big a file in a vault still gets a picture. It is in memory as a whole for that.
+pub const MOST_HELD: u64 = 100_000_000;
 
 /// What such a place holds, in a list of its own.
 pub struct Own {
@@ -128,6 +132,47 @@ pub fn in_zip(path: &[u16]) -> Option<(Path, Path)> {
     cuts.filter(|&i| is_zip(name_of(&path[..i])) && fs::metadata(real_path(&path[..i])).is_ok_and(|m| m.is_file()) || is_vault_here(&path[..i])).next().map(|i| (path[..i].to_vec(), path[i + 1..].to_vec()))
 }
 
+/// Whether a path goes through something that is called like a vault, or right into this one.
+pub fn goes_through(path: &[u16], vault: Option<&[u16]>) -> bool {
+    match vault {
+        Some(vault) => path.strip_prefix(vault).is_some_and(|rest| rest.first() == Some(&92)),
+        None => (1..path.len()).any(|i| path[i] == 92 && is_vault(&OsString::from_wide(name_of(&path[..i])))),
+    }
+}
+
+/// One file out of a vault, only in memory.
+struct Held {
+    bytes: Vec<u8>,
+    whole: bool,
+}
+
+impl Taker for Held {
+    fn start(&mut self, _: &Packed) -> Result<(), Trouble> {
+        Ok(())
+    }
+    fn bytes(&mut self, bytes: &[u8]) -> Result<(), Trouble> {
+        if self.bytes.len() + bytes.len() > self.bytes.capacity() {
+            return Err(Trouble::Damaged);
+        }
+        self.bytes.extend_from_slice(bytes);
+        Ok(())
+    }
+    fn end(&mut self) -> Result<(), Trouble> {
+        self.whole = true;
+        Ok(())
+    }
+}
+
+/// What is in a file of an open vault. `file` is the locked file it is in, and `inside` is the way to it in the vault.
+fn unlocked(vault: &[u16], file: &std::path::Path, inside: &[u16]) -> Option<Vec<u8>> {
+    let pack = Pack::open_with(file, Some(password_of(&real_path(vault))?)).ok()?;
+    let one = pack.all.iter().find(|p| !p.folder && p.size <= MOST_HELD && wide(&p.path.join("\\")) == inside)?;
+    // All of the room at once, so that no part of it is left behind where it was before.
+    let mut held = Held { bytes: Vec::with_capacity(one.size as usize), whole: false };
+    pack.take(one.lot, &[one], &mut held).ok()?;
+    held.whole.then_some(held.bytes)
+}
+
 /// The form Windows takes for names of any length.
 fn long(path: &[u16]) -> Path {
     match path.strip_prefix(&[92, 92]) {
@@ -178,6 +223,22 @@ impl Elsewhere {
             });
         }
         one.own.clone()
+    }
+
+    /// Says where files are that pictures are wanted of. What is in an open vault is unlocked into memory for that, and
+    /// never written to a drive.
+    pub fn reach(&self) -> Reach {
+        let all = self.kept.clone();
+        Box::new(move |path| {
+            if !goes_through(path, None) {
+                return Lies::OnDrive;
+            }
+            let Some((vault, inside)) = in_vault(path) else { return Lies::OnDrive };
+            let file = all.lock().unwrap().iter().find(|k| matches!(&k.key, Key::Zip(at) if *at == vault)).and_then(|k| k.own.as_ref()?.holds.get(&inside).cloned());
+            let Some(bytes) = file.and_then(|file| unlocked(&vault, &file, &inside)) else { return Lies::Nowhere };
+            let up = up_of(&bytes);
+            Lies::Here(bytes, up)
+        })
     }
 
     /// Everything here may have changed.
@@ -454,7 +515,19 @@ mod tests {
         assert!(open.vault && !open.asks && open.unlocked && open.trouble.is_none());
         assert_eq!((open.loose, open.odd, open.index.lookup(&file).is_some()), (1, 0, true));
         assert_eq!(open.holds.keys().collect::<Vec<_>>(), [&wide(r"Letters\one.txt")]);
+        // What pictures are made of comes out of it into memory, only as long as it is open.
+        let places = Elsewhere::new(|| {});
+        let begun = Instant::now();
+        while places.get(&key).is_none() && begun.elapsed().as_secs() < 20 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let reach = places.reach();
+        assert!(matches!(reach(&file), Lies::Here(bytes, 1) if bytes == b"hello"));
+        assert!(matches!(reach(&join(&vault, &wide("photo.jpg"))), Lies::Nowhere), "it is in there, but not locked");
+        assert!(matches!(reach(&join(&here, &wide(r"Letters\one.txt"))), Lies::OnDrive));
+        assert!(goes_through(&file, None) && goes_through(&file, Some(&vault)) && !goes_through(&vault, Some(&vault)) && !goes_through(&file, Some(&wide(r"C:\Mine.vault"))));
         assert!(forget(&real_path(&vault)));
+        assert!(matches!(reach(&file), Lies::Nowhere), "locked again");
         assert!(read(&key, Some(&open), &real).unwrap().holds.is_empty());
         fs::remove_dir_all(&place).unwrap();
     }

@@ -1684,3 +1684,72 @@ fn into_a_vault_and_out_again() {
     }
     lock::forget(&at);
 }
+
+#[test]
+fn back_to_an_older_version() {
+    use speed_change::versions::{Is, all, follow, id_of, keep, let_go, of, tidy};
+    let room = Room::new("versions");
+    let (plan, own) = (room.at("Work/plan.txt"), room.at("own"));
+    let first = |text: &str, date: u64| {
+        room.put("Work/plan.txt", text);
+        fs::File::options().write(true).open(room.file("Work/plan.txt")).unwrap().set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(date)).unwrap();
+    };
+    let now = || speed_base::windows::now();
+    let hold = || keep(&plan, &of(id_of(&plan), &own), &own, now(), &Progress::default()).unwrap();
+    let says = || of(id_of(&plan), &own).iter().map(|k| fs::read_to_string(OsString::from_wide(&k.at)).unwrap()).collect::<Vec<_>>();
+    first("one", 1_700_000_000);
+    assert!(matches!(hold(), Is::New(k) if k.saved == k.time && k.size == 3));
+    assert_eq!(hold(), Is::There);
+    // Written again with nothing new in it, it only gets the new date.
+    first("one", 1_700_000_500);
+    assert!(matches!(hold(), Is::Same(_)));
+    assert_eq!((hold(), says()), (Is::There, vec!["one".to_string()]));
+    first("two and more", 1_700_001_000);
+    assert!(matches!(hold(), Is::New(_)));
+    // One with an older date came from elsewhere, and is still the newest one here.
+    first("old", 1_600_000_000);
+    assert!(matches!(hold(), Is::New(_)));
+    assert_eq!(says(), ["old", "two and more", "one"]);
+    first("not kept yet", 1_700_002_000);
+    let kept = of(id_of(&plan), &own);
+    // Back to the first. How it was is a version now as well, and it can be undone.
+    let back = |from: &Path, beside: Option<&str>| Job::GoBack { what: plan.clone(), from: from.clone(), beside: beside.map(wide), own: own.clone() };
+    let done = well(&back(&kept[2].at, None), false);
+    assert_eq!((room.text("Work/plan.txt"), date(&room, "Work/plan.txt")), ("one".into(), kept[2].time));
+    assert_eq!(says(), ["not kept yet", "old", "two and more", "one"]);
+    assert_eq!(hold(), Is::There);
+    assert_eq!(done.steps.len(), 2);
+    well(&Job::Undo { steps: done.steps }, false);
+    assert_eq!(room.text("Work/plan.txt"), "not kept yet");
+    // Next to it, with a name of its own.
+    let done = well(&back(&kept[1].at, Some("plan from before.txt")), false);
+    assert_eq!((room.text("Work/plan from before.txt"), room.text("Work/plan.txt")), ("two and more".into(), "not kept yet".into()));
+    well(&Job::Undo { steps: done.steps }, false);
+    // It comes back when the document itself is gone, and stays read only if it was.
+    fs::remove_file(room.file("Work/plan.txt")).unwrap();
+    well(&back(&kept[0].at, None), false);
+    assert_eq!(room.text("Work/plan.txt"), "old");
+    well(&Job::ReadOnly { what: vec![plan.clone()], on: true }, false);
+    well(&back(&kept[1].at, None), false);
+    assert!(fs::metadata(room.file("Work/plan.txt")).unwrap().permissions().readonly());
+    well(&Job::ReadOnly { what: vec![plan.clone()], on: false }, false);
+    // While an app has it open and shares it with nobody, everything stays as it is.
+    let before = room.all();
+    let open = fs::File::options().read(true).share_mode(0).open(room.file("Work/plan.txt")).unwrap();
+    let done = go(&back(&kept[2].at, None), false);
+    drop(open);
+    assert_eq!((whys(&done), done.steps.len()), (vec![Why::InUse], 0));
+    assert_eq!(room.all(), before);
+    // What is no version is never taken for one.
+    assert_eq!(whys(&go(&back(&plan, None), false)), [Why::NotHere]);
+    // The document moves, and they move with it.
+    fs::rename(room.file("Work/plan.txt"), room.file("Work/idea.txt")).unwrap();
+    let idea = room.at("Work/idea.txt");
+    let moved: Vec<_> = of(id_of(&plan), &own).iter().map(|k| follow(k, &idea, &own).unwrap()).collect();
+    assert_eq!((of(id_of(&plan), &own).len(), of(id_of(&idea), &own)), (0, moved.clone()));
+    assert_eq!(all(&own).len(), moved.len());
+    assert!(moved.iter().all(|k| let_go(&k.at)));
+    tidy(&own);
+    assert!(!room.file("own/Speed Files net/versions").exists());
+    assert_eq!(room.text("Work/idea.txt"), "two and more");
+}

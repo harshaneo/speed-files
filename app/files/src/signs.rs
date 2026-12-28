@@ -3,7 +3,7 @@
 
 use crate::drawings::{Drawing, sign::*};
 use crate::hands::Do;
-use crate::{Act, automate, book, clean, secret, stick, tidy, trim};
+use crate::{Act, automate, book, clean, older, secret, stick, tidy, trim};
 use speed_change::Way;
 
 /// None for what is only a choice, like a colour or a time. It is known by its words, or has its own colour.
@@ -78,6 +78,10 @@ pub fn of(what: Do) -> Option<Drawing> {
         Do::LookFurther | Do::KeepSearch => FIND,
         Do::Labels => LABEL,
         Do::Compare | Do::Every => SIDE,
+        Do::Older | Do::AboutVersions => USED,
+        Do::GoBackTo => BACK,
+        Do::CopyOut => SAVE,
+        Do::DropVersion => DELETE,
         Do::Undo => UNDO,
         Do::Redo => REDO,
         Do::Slow | Do::Bad => ASK,
@@ -131,6 +135,9 @@ pub fn in_dialog(which: u8, act: Act) -> Option<Drawing> {
     let Act::Do(Do::Tick(n)) = act else { return on(act) };
     Some(match (which, n) {
         (23, book::JOIN) => JOIN,
+        (16, older::GO) => START,
+        (16, older::OFF) => STOP,
+        (17, older::DROP) => DELETE,
         (20, tidy::NOW) => TIDY,
         (20, tidy::KEEP) | (21, stick::KEEP) => START,
         (20, tidy::STOP) | (21, stick::STOP) | (24, clean::STOP) => STOP,

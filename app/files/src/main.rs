@@ -17,6 +17,7 @@ mod crash;
 mod details;
 mod diary;
 mod net;
+mod older;
 mod draw;
 mod drawings;
 mod elsewhere;
@@ -55,6 +56,7 @@ mod trim;
 mod turn;
 mod tools;
 mod twice;
+mod versions;
 mod virus;
 
 use field::Field;
@@ -326,6 +328,8 @@ impl Pane {
         let was = self.held;
         // Something that is gone is in no list, so it is known by where it was.
         let gone = self.gone(&[]).filter(|_| self.wish.is_none()).map(|g| (g.path.clone(), g.seen));
+        // A version is known by when it was kept.
+        let version = self.version().filter(|_| self.wish.is_none()).map(|v| (v.now, v.kept.saved));
         let before_this = std::mem::take(&mut self.page);
         self.page = page::make(shelf, index, view, &mut self.place, typed, by, self.filter, Some(&before_this));
         self.page.put_labels(index, view, &self.place, typed.is_some());
@@ -358,6 +362,11 @@ impl Pane {
             if let Some(row) = all().find(|(_, g)| g.seen == seen).or_else(|| all().next()).map(|(n, _)| n) {
                 self.held = row;
             }
+        }
+        if let Some(was) = version
+            && let Some(row) = self.page.rows.iter().position(|r| r.extra.and_then(|n| self.page.extras[n].version.as_ref()).is_some_and(|v| (v.now, v.kept.saved) == was || v.now && was.0))
+        {
+            self.held = row;
         }
         if same && self.wish.is_none() && !around.is_empty() {
             let places: HashMap<Id, usize> = self.page.rows.iter().enumerate().map(|(n, r)| (r.id, n)).collect();
@@ -602,12 +611,14 @@ impl Files {
         let wishes = kept::Wishes::load();
         let (folded, heed) = (wishes.folded, !wishes.forgets);
         let first = wishes.pins.iter().filter(|p| !elsewhere::is_far(p)).cloned().collect();
+        let view = View::new(wishes, move || bell.ring());
+        let reach = view.elsewhere.reach();
         let mut files = Files {
             window,
-            view: View::new(wishes, move || bell.ring()),
+            view,
             shelf: Shelf::open(None, Some(Keeping { load: kept::load, save: kept::save, first, heed, sticks: Some(Sticks { load: kept::load_stick, save: kept::save_stick }) }), move || bell.ring()),
             glance: glance::Glance::new(move || bell.ring()),
-            pictures: Pictures::new(bell),
+            pictures: Pictures::new(bell, reach),
             tabs,
             tab,
             shut: Vec::new(),
@@ -658,6 +669,8 @@ impl Files {
         files.view.diary.open(files.shelf.clone(), files.view.net.clone(), move || bell.ring());
         let bell = files.window.bell();
         files.view.net.open(files.shelf.clone(), move || bell.ring());
+        let bell = files.window.bell();
+        files.view.versions.open(files.shelf.clone(), move || bell.ring());
         if !guest {
             secret::tidy_lent();
             files.view.growth.open(files.shelf.clone());
@@ -809,7 +822,7 @@ impl Files {
         self.turn_to(pane);
         let now = ORDER.iter().position(|s| *s == self.me().lay.shape).unwrap_or(0);
         let next = if bigger { now + 1 } else { now.wrapping_sub(1) };
-        if let Some(shape) = ORDER.get(next).filter(|s| **s != Shape::One || (self.me().page.body == page::Body::List && !matches!(self.me().place, Place::Gone(_)))) {
+        if let Some(shape) = ORDER.get(next).filter(|s| **s != Shape::One || (self.me().page.body == page::Body::List && !matches!(self.me().place, Place::Gone(_) | Place::Versions(_)))) {
             self.act(Act::Shape(pane, *shape), Held::default());
         }
         self.window.redraw();
@@ -845,6 +858,9 @@ impl Files {
                 diary::Now::Bin(_) | diary::Now::Net(_) => self.ask_put_back(gone),
                 diary::Now::Lost => self.do_to(Do::WasIn, vec![gone.path]),
             };
+        }
+        if let Some(older) = page.extra(row).and_then(|extra| extra.version.as_deref()).cloned() {
+            return self.open_version(older);
         }
         if let Some(extra) = page.extra(row) {
             let place = extra.place.clone();
@@ -993,6 +1009,29 @@ impl Files {
             }
         });
         true
+    }
+
+    /// Opens a copy of this file under this name.
+    fn run_from(&mut self, from: Vec<u16>, name: Vec<u16>) {
+        let (heard, bell) = (self.heard.clone(), self.window.bell());
+        std::thread::spawn(move || {
+            let sorry = move |words: String| {
+                *heard.lock().unwrap() = Some(words);
+                bell.ring();
+            };
+            let into = secret::new_lent(false);
+            let to = join(&wide(&into.to_string_lossy()), &name);
+            let from = <std::ffi::OsString as std::os::windows::ffi::OsStringExt>::from_wide(&from);
+            if std::fs::create_dir_all(&into).and_then(|()| std::fs::copy(from, <std::ffi::OsString as std::os::windows::ffi::OsStringExt>::from_wide(&to))).is_err() {
+                return sorry("That version could not be copied, so nothing was opened.".into());
+            }
+            let name = String::from_utf16_lossy(&name);
+            run_file(&to, move |worked| {
+                if !worked {
+                    sorry(format!("Windows could not open {name}. There may be no app for it yet."));
+                }
+            });
+        });
     }
 
     fn open_tab(&mut self, place: Place) {

@@ -2,7 +2,9 @@
 
 use crate::compare::{self, Compare, Which};
 use crate::diary::{Diary, Gone, Seen};
-use crate::net::Net;
+use crate::net::{Net, homes};
+use crate::older::{self, Older};
+use crate::versions::Versions;
 use crate::origin::Origins;
 use crate::elsewhere::{self, Elsewhere, From, Key, Own};
 use crate::inside::{Asked, Inside, Look};
@@ -49,6 +51,8 @@ pub enum Place {
     Gone(Vec<u16>),
     /// What grew in the last days, in the same way.
     Grown(Vec<u16>),
+    /// All versions of the document at this path.
+    Versions(Vec<u16>),
     /// Everything with this colour label. The number is its place in `kinds::LABELS`.
     Label(u8),
     /// What is different in two folders, and whether every byte is compared.
@@ -198,6 +202,7 @@ pub struct View {
     pub compare: Compare,
     pub diary: Diary,
     pub net: Net,
+    pub versions: Versions,
     pub origins: Origins,
     pub growth: Growth,
 }
@@ -205,8 +210,8 @@ pub struct View {
 impl View {
     pub fn new(wishes: crate::kept::Wishes, tell: impl Fn() + Copy + Send + Sync + 'static) -> View {
         let crate::kept::Wishes { hidden, pins, shapes, labels, searches, forgets, net, .. } = wishes;
-        let net = Net::new(net, pins.clone());
-        View { hidden, pins, shapes, labels, searches, elsewhere: Elsewhere::new(tell), inside: Inside::new(tell), twice: Twice::new(tell), compare: Compare::new(tell), diary: Diary::new(!forgets), net, origins: Origins::new(!forgets), growth: Growth::new(!forgets) }
+        let (net, versions) = (Net::new(net, pins.clone()), Versions::new(pins.clone()));
+        View { hidden, pins, shapes, labels, searches, elsewhere: Elsewhere::new(tell), inside: Inside::new(tell), twice: Twice::new(tell), compare: Compare::new(tell), diary: Diary::new(!forgets), net, versions, origins: Origins::new(!forgets), growth: Growth::new(!forgets) }
     }
 }
 
@@ -293,6 +298,8 @@ pub struct Extra {
     pub icon: kinds::Icon,
     /// It is not where it was, and this is what is known about it. The place is where it was.
     pub gone: Option<Box<Gone>>,
+    /// It is a version of a document. The place is the folder of that document.
+    pub version: Option<Box<Older>>,
 }
 
 impl Extra {
@@ -300,7 +307,7 @@ impl Extra {
         let name = name_of(&gone.path).to_vec();
         let icon = if gone.folder { kinds::folder(None, false, false, true) } else { kinds::file(kinds::kind(&String::from_utf16_lossy(&name))) };
         let size = if gone.size > 0 { say::size(gone.size) } else { String::new() };
-        Extra { name, place: Place::At(parent(&gone.path).unwrap_or_default().to_vec()), what: gone.says(), size, icon, gone: Some(Box::new(gone.clone())) }
+        Extra { name, place: Place::At(parent(&gone.path).unwrap_or_default().to_vec()), what: gone.says(), size, icon, gone: Some(Box::new(gone.clone())), version: None }
     }
 }
 
@@ -430,7 +437,7 @@ impl Page {
     }
 
     /// One more row, that is in no list.
-    fn put(&mut self, extra: Extra) {
+    pub fn put(&mut self, extra: Extra) {
         self.rows.push(Row { id: TOP, drive: None, known: None, extra: Some(self.extras.len()) });
         self.extras.push(extra);
     }
@@ -498,6 +505,7 @@ impl Maker<'_> {
             (Place::Twice(_), _) => wide("Files you have twice"),
             (Place::Hollow(_), _) => wide("Empty folders"),
             (Place::Gone(_), _) => wide(WENT),
+            (Place::Versions(at), _) => [&wide("Versions of ")[..], name_of(at)].concat(),
             (Place::Grown(at), _) => wide(if at.len() > 2 { grow::GREW } else { grow::FILLED }),
             (Place::Label(n), _) => wide(kinds::label(*n).name),
             (Place::Compare(a, b, _), _) => {
@@ -917,12 +925,12 @@ fn extras(view: &View) -> (Vec<Extra>, Vec<Extra>) {
     let far = view.pins.iter().filter(|p| elsewhere::is_far(p));
     let pins = far.map(|pin| {
         let server = pin[2..].split(|&c| c == 92).next().unwrap_or_default();
-        Extra { name: name_of(pin).to_vec(), place: Place::At(pin.clone()), what: format!("on {}", String::from_utf16_lossy(server)), size: String::new(), icon: kinds::folder(None, true, false, true), gone: None }
+        Extra { name: name_of(pin).to_vec(), place: Place::At(pin.clone()), what: format!("on {}", String::from_utf16_lossy(server)), size: String::new(), icon: kinds::folder(None, true, false, true), gone: None, version: None }
     });
     let phones = view.elsewhere.get(&Key::Folder(elsewhere::all_phones())).map(|own| {
         own.index.inside(own.at).map(|id| {
             let name = name(&own.index, id);
-            Extra { place: Place::At(join(&elsewhere::all_phones(), &name)), name, what: "Phone".into(), size: String::new(), icon: kinds::PHONE, gone: None }
+            Extra { place: Place::At(join(&elsewhere::all_phones(), &name)), name, what: "Phone".into(), size: String::new(), icon: kinds::PHONE, gone: None, version: None }
         }).collect()
     });
     (pins.collect(), phones.unwrap_or_default())
@@ -974,6 +982,13 @@ pub fn make(shelf: &Arc<Shelf>, index: &Index, view: &View, place: &mut Place, t
                 way.push((maker.title(id), Place::At(at.clone())));
                 way
             });
+        }
+        (Place::Versions(at), _) => {
+            page.way = vec![home];
+            if let Some((id, up)) = parent(at).and_then(|up| Some((index.lookup(up)?, up))) {
+                page.way = maker.way(id);
+                page.way.push((maker.title(id), Place::At(up.to_vec())));
+            }
         }
         (Place::Biggest(at) | Place::Twice(at) | Place::Hollow(at) | Place::Gone(at) | Place::Grown(at), _) => {
             page.way = within.map_or_else(Vec::new, |id| maker.way(id));
@@ -1178,6 +1193,11 @@ pub fn make(shelf: &Arc<Shelf>, index: &Index, view: &View, place: &mut Place, t
         }
     } else if let Place::Gone(at) = &*place {
         gone_page(&mut page, view, at, None);
+    } else if let Place::Versions(at) = &*place {
+        let file = index.lookup(at).filter(|&id| !index.get(id).is(FOLDER));
+        let safe = file.is_none_or(|id| homes(shelf, index, &view.pins).iter().any(|&home| index.is_within(id, home)));
+        let is = file.map(|id| (index.get(id).size, index.get(id).time));
+        older::fill(&mut page, at, view.versions.of(at), is, (view.versions.is_on(), safe));
     } else if let Place::Label(n) = &*place {
         page.spread = true;
         let all: Vec<Id> = view.labels.iter().filter(|l| l.1 == *n).filter_map(|l| index.lookup(&l.0)).collect();

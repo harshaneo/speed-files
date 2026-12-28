@@ -4,25 +4,25 @@ version = 4
 
 [[package]]
 name = "look"
-version = "0.1.19"
+version = "0.1.20"
 dependencies = [
  "speed-base",
 ]
 
 [[package]]
 name = "speed-base"
-version = "0.1.19"
+version = "0.1.20"
 
 [[package]]
 name = "speed-change"
-version = "0.1.19"
+version = "0.1.20"
 dependencies = [
  "speed-base",
 ]
 
 [[package]]
 name = "speed-files"
-version = "0.1.19"
+version = "0.1.20"
 dependencies = [
  "speed-base",
  "speed-change",
@@ -31,4 +31,4 @@ dependencies = [
 
 [[package]]
 name = "speed-window"
-version = "0.1.19"
+version = "0.1.20"

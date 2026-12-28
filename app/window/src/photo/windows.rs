@@ -16,6 +16,8 @@ const fn dots(last: u8) -> Guid {
 const GRAY: Guid = dots(0x08);
 const BGR: Guid = dots(0x0C);
 const BGRA: Guid = dots(0x0F);
+/// The same, with the colours already mixed with how solid they are. That is what goes on the screen.
+const MIXED: Guid = dots(0x10);
 /// Those that cannot be seen through: black and white, grays, and colours with nothing beside them.
 const SOLID: [u8; 9] = [0x05, 0x06, 0x07, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E];
 /// Four inks, for printing.
@@ -153,27 +155,34 @@ pub fn picture_small(file: &[u8], up: u16, most: u32, good: f32, go_on: &dyn Fn(
     started(|| unsafe { made(file, 0, Shape::Jpg, up, (most, good), go_on) })
 }
 
+/// The dots of a photo for the screen, its right side up. Its longer side is no longer than `most`. Nothing is written
+/// anywhere for this.
+pub(crate) fn picture_dots(file: &[u8], up: u16, most: u32) -> Option<Picture> {
+    // SAFETY: COM is started, and the space for the dots has its true length.
+    started(|| unsafe {
+        let open = open(file, 0)?;
+        let (source, width, height) = readied(&open, &MIXED, up, most)?;
+        let mut dots = vec![0u8; width as usize * height as usize * 4];
+        let long = u32::try_from(dots.len()).ok()?;
+        let fine = call!(source.0, 7, (*const [i32; 4], u32, u32, *mut u8) -> i32, null(), width * 4, long, dots.as_mut_ptr()) >= 0;
+        fine.then(|| Picture { id: NEXT.fetch_add(1, Relaxed), width, height, dots })
+    })
+}
+
+/// A picture with its dots written down like this, no longer than `most`, and its right side up. Gives how wide and high
+/// it is then.
+///
 /// # Safety
 /// COM has to be started on this thread.
-unsafe fn made(file: &[u8], page: u32, shape: Shape, up: u16, (most, good): (u32, f32), go_on: &dyn Fn() -> bool) -> Option<Made> {
-    // SAFETY: slots and forms as documented. Everything is held until its last use, and all spaces have their true length.
+unsafe fn readied(open: &Open, from: &Guid, up: u16, most: u32) -> Option<(Shared, u32, u32)> {
+    let &Open { ref factory, ref frame, wide, high, form, .. } = open;
+    // SAFETY: slots and forms as documented. Everything holds on to what it reads from.
     unsafe {
-        let Open { factory, frame, wide, high, pages, form, colours } = open(file, page)?;
-        let solid = form == INKS || SOLID.iter().any(|&s| form == dots(s));
-        // How it is read, how it is written, and how many bytes a dot has in each.
-        let (from, to) = match shape {
-            _ if form == GRAY => (GRAY, GRAY),
-            Shape::Png if !solid => (BGRA, BGRA),
-            _ if solid => (BGR, BGR),
-            _ => (BGRA, BGR),
-        };
-        let bytes = |g: &Guid| if *g == GRAY { 1 } else if *g == BGR { 3 } else { 4 };
-        let (each, out) = (bytes(&from), bytes(&to));
         let mut source = frame.again();
-        if form != from {
+        if form != *from {
             let mut object = null_mut();
             let turner = Shared::take(call!(factory.0, 10, (*mut Object) -> i32, &mut object), object)?;
-            if call!(turner.0, 8, (Object, *const Guid, u32, Object, f64, u32) -> i32, source.0, &from, 0, null_mut(), 0.0, 0) < 0 {
+            if call!(turner.0, 8, (Object, *const Guid, u32, Object, f64, u32) -> i32, source.0, from, 0, null_mut(), 0.0, 0) < 0 {
                 return None;
             }
             source = turner;
@@ -203,13 +212,34 @@ unsafe fn made(file: &[u8], page: u32, shape: Shape, up: u16, (most, good): (u32
             }
             source = turner;
         }
-        let (wide, high) = if up >= 5 { (high, wide) } else { (wide, high) };
+        Some(if up >= 5 { (source, high, wide) } else { (source, wide, high) })
+    }
+}
+
+/// # Safety
+/// COM has to be started on this thread.
+unsafe fn made(file: &[u8], page: u32, shape: Shape, up: u16, (most, good): (u32, f32), go_on: &dyn Fn() -> bool) -> Option<Made> {
+    // SAFETY: slots and forms as documented. Everything is held until its last use, and all spaces have their true length.
+    unsafe {
+        let open = open(file, page)?;
+        let form = open.form;
+        let solid = form == INKS || SOLID.iter().any(|&s| form == dots(s));
+        // How it is read, how it is written, and how many bytes a dot has in each.
+        let (from, to) = match shape {
+            _ if form == GRAY => (GRAY, GRAY),
+            Shape::Png if !solid => (BGRA, BGRA),
+            _ if solid => (BGR, BGR),
+            _ => (BGRA, BGR),
+        };
+        let bytes = |g: &Guid| if *g == GRAY { 1 } else if *g == BGR { 3 } else { 4 };
+        let (each, out) = (bytes(&from), bytes(&to));
+        let (source, wide, high) = readied(&open, &from, up, most)?;
 
         let memory: unsafe extern "system" fn(*const u8, u32) -> Object = transmute(function("shlwapi.dll", c"SHCreateMemStream")?);
         let into = Shared::take(0, memory(null(), 0))?;
         let mut object = null_mut();
         let kind = if shape == Shape::Jpg { JPG } else { PNG };
-        let encoder = Shared::take(call!(factory.0, 8, (*const Guid, *const Guid, *mut Object) -> i32, &kind, null(), &mut object), object)?;
+        let encoder = Shared::take(call!(open.factory.0, 8, (*const Guid, *const Guid, *mut Object) -> i32, &kind, null(), &mut object), object)?;
         if call!(encoder.0, 3, (Object, u32) -> i32, into.0, 2) < 0 {
             return None;
         }
@@ -229,6 +259,7 @@ unsafe fn made(file: &[u8], page: u32, shape: Shape, up: u16, (most, good): (u32
         if !fine || wish != to {
             return None;
         }
+        let (pages, colours) = (open.pages, open.colours);
         let colours = colours.filter(|_| to != GRAY && form != INKS);
         if let Some((list, _)) = &colours {
             // Without it the picture is still right on most screens, so a no does not matter.
@@ -324,6 +355,11 @@ mod tests {
         let small = picture_small(PHOTO, 6, wide.max(high) / 2, 0.8, &|| true).unwrap();
         assert_eq!((small.wide.max(small.high), small.wide < small.high), (wide.max(high) / 2, wide > high));
         assert!(small.bytes.len() < PHOTO.len() && seen(&small.bytes).0 == small.wide);
+        // For the screen: small, its right side up, and nothing to see through.
+        let shown = picture_dots(PHOTO, 6, wide.max(high) / 2).unwrap();
+        assert_eq!((shown.width, shown.height), (small.wide, small.high));
+        assert!(shown.dots.len() == (small.wide * small.high * 4) as usize && shown.dots.iter().skip(3).step_by(4).all(|&solid| solid == 255));
+        assert!(picture_dots(PHOTO, 1, u32::MAX).unwrap().dots == before && picture_dots(b"no picture", 1, 96).is_none());
         assert!(picture_as(PHOTO, 0, Shape::Png, 1, &|| false).is_none());
         assert!(picture_as(b"no picture at all", 0, Shape::Png, 1, &|| true).is_none());
     }

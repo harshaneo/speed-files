@@ -11,7 +11,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::mem::{size_of, transmute, zeroed};
 use std::ptr::{null, null_mut};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
 
@@ -257,6 +257,7 @@ mod reader;
 #[path = "photo/windows.rs"]
 mod photo;
 pub use photo::{picture_about, picture_as, picture_small};
+use photo::picture_dots;
 
 #[path = "film/windows.rs"]
 mod film;
@@ -798,6 +799,11 @@ impl Drawer {
             call!(object, 48, (),);
         }
         self.frames += 1;
+        if FORGET.swap(false, Relaxed)
+            && let Some(target) = &mut self.target
+        {
+            (target.pictures, target.bytes) = (HashMap::new(), 0);
+        }
         if self.known.borrow().len() > MANY {
             let last = self.frames - 1;
             self.known.borrow_mut().retain(|_, it| it.seen >= last);
@@ -1416,13 +1422,17 @@ pub fn open_window(title: &str, size: [f32; 2], least: [f32; 2], make: impl FnOn
         SetWindowPos(window, null_mut(), 0, 0, 0, 0, 0x37); // our own title bar from the start
         // Hidden until the first picture is there, so it never flashes white.
         style(13, 1);
-        ShowWindow(window, 5);
+        // A window of a test must never take the keyboard away from the person who works on this PC.
+        let quiet = made_up("SPEED_TEST_QUIET").is_some();
+        ShowWindow(window, if quiet { 4 } else { 5 });
         // Showing it usually draws it already. Once is enough.
         if state.drawer.borrow().target.is_none() {
             draw(window, &state);
         }
         style(13, 0);
-        SetForegroundWindow(window);
+        if !quiet {
+            SetForegroundWindow(window);
+        }
         // Files can be dropped here. Done last, so the window is there sooner.
         if OleInitialize(null_mut()) >= 0 {
             RegisterDragDrop(window, Box::leak(Box::new(Catcher { table: &CATCHER.0, window })));
@@ -2523,14 +2533,30 @@ impl Wanted {
     }
 }
 
+/// Where a file is that a picture is wanted of.
+pub enum Lies {
+    OnDrive,
+    /// What is in it, and which side of a photo is up, as cameras count it from 1 to 8. It is on no drive like this, so
+    /// it is not given to anybody who might keep it.
+    Here(Vec<u8>, u16),
+    Nowhere,
+}
+
+pub type Reach = Box<dyn Fn(&[u16]) -> Lies + Send + Sync>;
+
+/// What the graphics card has is not to be seen any more either.
+static FORGET: AtomicBool = AtomicBool::new(false);
+
 /// Fetches small pictures of photos in the background.
 pub struct Pictures(Arc<(Mutex<Wanted>, Condvar)>);
 
 impl Pictures {
-    pub fn new(bell: Bell) -> Pictures {
+    /// `reach` says where each file is.
+    pub fn new(bell: Bell, reach: Reach) -> Pictures {
         let shared = Arc::new((Mutex::new(Wanted::default()), Condvar::new()));
+        let reach = Arc::new(reach);
         for _ in 0..2 {
-            let shared = shared.clone();
+            let (shared, reach) = (shared.clone(), reach.clone());
             std::thread::spawn(move || {
                 // SAFETY: once for every thread, before anything else on it.
                 unsafe { CoInitializeEx(null_mut(), 6) };
@@ -2546,9 +2572,21 @@ impl Pictures {
                             now = wake.wait(now).unwrap();
                         }
                     };
-                    let picture = fetch(&want).map(Arc::new);
+                    let picture = match reach(&want.path) {
+                        Lies::OnDrive => fetch(&want),
+                        Lies::Here(mut file, up) => {
+                            let picture = fetch_from(&want, &file, up);
+                            file.fill(0);
+                            std::hint::black_box(&file);
+                            picture
+                        }
+                        Lies::Nowhere => None,
+                    }
+                    .map(Arc::new);
                     let mut now = wanted.lock().unwrap();
-                    now.doing.retain(|w| *w != want);
+                    // It may be that nobody is to see it any more.
+                    let Some(n) = now.doing.iter().position(|w| *w == want) else { continue };
+                    now.doing.swap_remove(n);
                     let asked = now.asked;
                     now.done.insert(want, (picture, asked));
                     now.tidy();
@@ -2570,6 +2608,15 @@ impl Pictures {
         })
     }
 
+    /// The pictures of these files are not to be seen any more, nor those that are being made right now.
+    pub fn forget(&self, is: impl Fn(&[u16]) -> bool) {
+        let now = &mut *self.0.0.lock().unwrap();
+        now.todo.retain(|w| !is(&w.path));
+        now.doing.retain(|w| !is(&w.path));
+        now.done.retain(|w, _| !is(&w.path));
+        FORGET.store(true, Relaxed);
+    }
+
     /// What is on the screen now and still has no picture, first one first. Older wishes are dropped.
     pub fn want(&self, mut wants: Vec<Want>) {
         let mut now = self.0.0.lock().unwrap();
@@ -2585,16 +2632,28 @@ impl Pictures {
 /// Numbers for pictures, so no two are ever the same.
 static NEXT: AtomicU64 = AtomicU64::new(1);
 
+fn is_pdf(path: &[u16]) -> bool {
+    path.len() > 4 && String::from_utf16_lossy(&path[path.len() - 4..]).eq_ignore_ascii_case(".pdf")
+}
+
+/// The picture of a file that is only in memory. Windows' own small pictures are not for this: it keeps them on the drive.
+fn fetch_from(want: &Want, file: &[u8], up: u16) -> Option<Picture> {
+    if !is_pdf(&want.path) {
+        return if want.page.is_none() { picture_dots(file, up, want.size) } else { None };
+    }
+    first_page(want, Some(file)).map(|p| (0..want.page.map_or(0, |p| p.1) % 4).fold(p, |p, _| turned(p)))
+}
+
 fn fetch(want: &Want) -> Option<Picture> {
-    let pdf = want.path.len() > 4 && String::from_utf16_lossy(&want.path[want.path.len() - 4..]).eq_ignore_ascii_case(".pdf");
+    let pdf = is_pdf(&want.path);
     if let Some((at, near)) = want.page.filter(|_| !pdf) {
         return film::film_picture(&want.path, u64::from(at) * 10_000, want.size, near == 1);
     }
     if let Some((_, turns)) = want.page {
-        return first_page(want).map(|p| (0..turns % 4).fold(p, |p, _| turned(p)));
+        return first_page(want, None).map(|p| (0..turns % 4).fold(p, |p, _| turned(p)));
     }
     // Windows only has pictures of PDFs if some app makes them, but it can read them itself.
-    small(want).or_else(|| if pdf { first_page(want) } else { None })
+    small(want).or_else(|| if pdf { first_page(want, None) } else { None })
 }
 
 /// The same picture, turned to the right by a quarter.
@@ -2607,8 +2666,9 @@ fn turned(p: Picture) -> Picture {
     Picture { id: NEXT.fetch_add(1, Relaxed), width: p.height, height: p.width, dots }
 }
 
-/// The first page of a PDF, or the one that is wanted, read by the part of Windows that is made for it.
-fn first_page(want: &Want) -> Option<Picture> {
+/// The first page of a PDF, or the one that is wanted, read by the part of Windows that is made for it. From the drive,
+/// or from memory.
+fn first_page(want: &Want, held: Option<&[u8]>) -> Option<Picture> {
     type Text = *mut c_void;
     const DOCUMENTS: Guid = Guid(0x433A0B5F, 0xC007, 0x4788, [0x90, 0xF2, 0x08, 0x14, 0x3D, 0x92, 0x25, 0x99]);
     const OPTIONS: Guid = Guid(0x3C98056F, 0xB7CF, 0x4C29, [0x9A, 0x04, 0x52, 0xD9, 0x02, 0x67, 0xF4, 0x25]);
@@ -2660,7 +2720,13 @@ fn first_page(want: &Want) -> Option<Picture> {
         end_text(name);
         let documents = Shared::take(result, object)?;
         let mut object = null_mut();
-        let file = Shared::take(on_file(path.as_ptr(), 0, &STREAM, &mut object), object)?;
+        let file = match held {
+            None => Shared::take(on_file(path.as_ptr(), 0, &STREAM, &mut object), object)?,
+            Some(held) => {
+                let lies = Shared::take(0, memory(held.as_ptr(), u32::try_from(held.len()).ok()?))?;
+                Shared::take(over(lies.0, 0, &STREAM, &mut object), object)?
+            }
+        };
         let mut object = null_mut();
         let opening = Shared::take(call!(documents.0, 8, (Object, *mut Object) -> i32, file.0, &mut object), object)?;
         if !wait(&opening) {
@@ -2892,6 +2958,14 @@ mod tests {
 
     #[test]
     fn a_picture_of_a_pdf() {
+        // In a program of its own, which ends like the app does. Ending the usual way, Windows' reader may trip: see `leave`.
+        if std::env::var_os("SPEED_TEST_PDF").is_none() {
+            let mut same = std::process::Command::new(std::env::current_exe().unwrap());
+            let done = same.args(["--exact", "windows::tests::a_picture_of_a_pdf", "--nocapture"]).env("SPEED_TEST_PDF", "1").output().unwrap();
+            let said = String::from_utf8_lossy(&done.stdout);
+            assert!(done.status.success() && said.contains("every PDF is right"), "{said}{}", String::from_utf8_lossy(&done.stderr));
+            return;
+        }
         ready();
         let room = Room::new("pdf");
         let path = room.file("a.pdf");
@@ -2908,16 +2982,24 @@ mod tests {
         starts.iter().for_each(|s| text += &format!("{s:010} 00000 n \n"));
         text += &format!("trailer<</Size 5/Root 1 0 R>>\nstartxref\n{list}\n%%EOF");
         std::fs::write(room.0.join("a.pdf"), text).unwrap();
-        let picture = first_page(&Want { path: path.clone(), time: 0, size: 96, page: None }).expect("Windows reads PDFs");
+        let picture = first_page(&Want { path: path.clone(), time: 0, size: 96, page: None }, None).expect("Windows reads PDFs");
         assert_eq!((picture.width, picture.height), (48, 96));
         let dot = |x: usize, y: usize| &picture.dots[(y * 48 + x) * 4..][..4];
         assert_eq!((dot(24, 20), dot(24, 80)), (&[255, 255, 255, 255][..], &[0, 0, 255, 255][..]));
+        // The same out of memory, without a file.
+        let held = std::fs::read(room.0.join("a.pdf")).unwrap();
+        let nowhere = |page| Want { path: "X:\\not there\\a.pdf".encode_utf16().collect(), time: 0, size: 96, page };
+        assert!(fetch_from(&nowhere(None), &held, 1).unwrap().dots == picture.dots && fetch_from(&nowhere(Some((0, 1))), &held, 1).unwrap().width == 96);
         // Turned to the right, the field is on the left.
         let page = |n, turns| fetch(&Want { path: path.clone(), time: 0, size: 96, page: Some((n, turns)) });
         let side = page(0, 1).unwrap();
         assert_eq!((side.width, side.height, &side.dots[(24 * 96 + 20) * 4..][..4]), (96, 48, &[0, 0, 255, 255][..]));
         assert!(page(1, 0).is_none(), "it has only one");
-        assert!(first_page(&Want { path: room.file("b.pdf"), time: 0, size: 96, page: None }).is_none(), "that one only says it is a PDF");
+        assert!(first_page(&Want { path: room.file("b.pdf"), time: 0, size: 96, page: None }, None).is_none(), "that one only says it is a PDF");
+        drop(room);
+        println!("every PDF is right");
+        std::io::Write::flush(&mut std::io::stdout()).unwrap();
+        leave();
     }
 
     #[test]

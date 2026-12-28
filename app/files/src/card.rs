@@ -4,11 +4,12 @@
 use crate::auto::can_start_from;
 use crate::automate::{AUTOMATE, AUTOMATIONS};
 use crate::diary::{Gone, Now};
-use crate::draw::{number, plain};
+use crate::draw::{Photos, number, plain};
 use crate::drawings::{Drawing, sign};
 use crate::elsewhere::{self, From};
 use crate::hands::Do;
 use crate::kinds::{self, Icon, Kind};
+use crate::older::{Older, moment};
 use crate::page::{self, Body, Page, Place, Row};
 use crate::{Act, Files, Pane, say};
 use speed_base::index::{CLOSED, FOLDER, HIDDEN, Id, Index, LINK, ONLINE, READ, TOP};
@@ -49,6 +50,8 @@ pub struct Card {
     pub tank: Option<(f32, String)>,
     /// Photos, films and PDFs have a picture.
     pub photo: Option<Id>,
+    /// The same for a file that is in no list, by its place and its date.
+    pub picture: Option<(Path, u64)>,
     /// The names of what is in it.
     pub lines: Vec<String>,
     pub rest: Option<String>,
@@ -116,6 +119,7 @@ pub fn icon_of_place(pane: &Pane, index: &Index) -> Icon {
         Place::Hollow(_) => kinds::HOLLOW,
         Place::Gone(_) => kinds::GONE,
         Place::Grown(_) => kinds::BIGGEST,
+        Place::Versions(_) => kinds::OLDER,
         Place::Label(n) => kinds::label(*n).icon,
         Place::Compare(..) => kinds::COMPARE,
         Place::Zip(at, inside) if inside.is_empty() && speed_base::lock::is_vault(std::ffi::OsStr::new(&plain(name_of(at)))) => kinds::folder(None, false, true, true),
@@ -180,7 +184,8 @@ impl Files {
         let page = &pane.page;
         let its = page.index(index);
         let today = local(now());
-        let photos = !matches!(page.from(), Some(From::Zip | From::Phone));
+        let may = page.own.as_ref().map_or(Photos::All, |own| Photos::of(own));
+        let photos = may != Photos::None;
         let mut card = Card { none: "Nothing to look at yet.", ..Card::default() };
         if pane.picked.len() > 1 {
             let ids: Vec<Id> = pane.picked.iter().take(PICKED).filter_map(|p| its.lookup(p)).collect();
@@ -218,6 +223,10 @@ impl Files {
         card.icon = Some(icon_of(page, its, row));
         if let Some(gone) = page.extra(n).and_then(|extra| extra.gone.as_ref()) {
             card.gone(gone);
+            return card;
+        }
+        if let Some(older) = page.extra(n).and_then(|extra| extra.version.as_ref()) {
+            card.version(older);
             return card;
         }
         if let Some(extra) = page.extra(n) {
@@ -266,7 +275,9 @@ impl Files {
                 _ if e.size == 0 => "This file is empty.",
                 _ => "No preview for this one.",
             };
-            if !folder && photos && !elsewhere::is_zip(&wide(&name)) && !e.is(ONLINE) && e.size > 0 {
+            if may == Photos::Held && !folder && e.size > 0 {
+                card.photo = may.may(kinds::kind(&name), e.size).then_some(row.id);
+            } else if !folder && photos && !elsewhere::is_zip(&wide(&name)) && !e.is(ONLINE) && e.size > 0 {
                 let sheet = kinds::kind(&name) == Kind::Sheet;
                 card.photo = matches!(kinds::kind(&name), Kind::Photo | Kind::Video | Kind::Pdf).then_some(row.id);
                 if pane.finding() && pane.filter.inside {
@@ -315,6 +326,14 @@ impl Files {
                 card.facts.push(("Things", say::count(page.rows.len())));
                 let binned = page.extras.iter().filter(|e| e.gone.as_ref().is_some_and(|g| matches!(g.fate, Now::Bin(_)))).count();
                 card.facts.push(("In the bin", say::count(binned)));
+                return card;
+            }
+            Place::Versions(at) => {
+                card.facts.push(("Versions", say::count(page.extras.iter().filter(|e| e.version.as_ref().is_some_and(|v| !v.now)).count())));
+                card.facts.push(("Of", plain(name_of(at))));
+                if page.body == Body::List {
+                    card.none = "Choose one to see how it was.";
+                }
                 return card;
             }
             Place::Hollow(_) | Place::Label(_) | Place::Grown(_) => {
@@ -386,6 +405,18 @@ impl Files {
                 find,
                 only(pane.place != Place::Gone(Vec::new()), job(sign::USED, "See all that is gone", here(Do::AllGone))),
                 job(sign::TAB, "Open another tab", Act::NewTab),
+                automate,
+                undo,
+            ];
+        }
+        if let Some(older) = pane.version() {
+            return vec![
+                job(sign::OPEN, if older.now { "Open it" } else { "Open a copy of it" }, Act::Open(i)),
+                only(!older.now, job(sign::BACK, "Go back to this one", here(Do::GoBackTo))),
+                only(!older.now, job(sign::SAVE, "Save it as a new file", here(Do::CopyOut))),
+                job(sign::FOLDER, "Show its folder", here(Do::Show)),
+                find,
+                only(!older.now, job(sign::DELETE, "Delete this version", here(Do::DropVersion))),
                 automate,
                 undo,
             ];
@@ -493,6 +524,23 @@ impl Card {
             Now::Lost if gone.away => "It was on a drive that is not plugged in now.",
             Now::Lost => "It was not found on your drives or in the recycle bin.",
         };
+    }
+
+    /// How a document was at some time, or how it is now.
+    fn version(&mut self, older: &Older) {
+        let (name, today) = (plain(name_of(&older.of)), local(now()));
+        self.facts.push(("Kind", kinds::called(&name)));
+        self.facts.push((if older.now { "Changed" } else { "Saved" }, moment(older.kept.saved, today)));
+        self.facts.push(("Size", upper(&say::size(older.kept.size))));
+        self.facts.push(("Of", name.clone()));
+        self.none = if older.kept.size == 0 { "This file is empty." } else { "No preview for this one." };
+        let at = (older.kept.at.clone(), older.kept.time);
+        match kinds::kind(&name) {
+            Kind::Pdf => self.picture = Some(at.clone()),
+            Kind::Sheet => {}
+            _ => self.read = (older.kept.size > 0 && speed_base::words::how(&name).is_some()).then(|| at.clone()),
+        }
+        (self.path, self.time) = (Some(at.0), at.1);
     }
 
     /// How full these drives are together.

@@ -49,6 +49,7 @@ pub fn key(pane: &Pane) -> Path {
         Place::Hollow(_) => wide("*empty"),
         Place::Gone(_) => wide("*gone"),
         Place::Grown(_) => wide("*grown"),
+        Place::Versions(_) => wide("*versions"),
         Place::Label(_) => wide("*label"),
         Place::Compare(..) => wide("*compare"),
         Place::JustUsed => wide("*used"),
@@ -59,7 +60,7 @@ pub fn key(pane: &Pane) -> Path {
 /// The shape wanted there. A folder does as the nearest one around it that somebody chose for. What went away is a list
 /// at first, because where it is now is the point, and that needs room.
 pub fn wanted(chosen: &[(Path, Shape)], key: &[u16]) -> Shape {
-    chosen.iter().filter(|c| is_in(key, &c.0)).max_by_key(|c| c.0.len()).map_or(if key == wide("*gone") || key == wide("*grown") { Shape::List } else { Shape::default() }, |c| c.1)
+    chosen.iter().filter(|c| is_in(key, &c.0)).max_by_key(|c| c.0.len()).map_or(if ["*gone", "*grown", "*versions"].iter().any(|k| key == wide(k)) { Shape::List } else { Shape::default() }, |c| c.1)
 }
 
 /// Chooses for a folder and everything in it.

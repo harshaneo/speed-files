@@ -62,7 +62,7 @@ Right-click beside your files and choose **Where did it go?** You see what was m
 
 ![The page Where did it go? lists a deleted folder and two deleted files. One is in the recycle bin, the others are held by the safety net and can come back.](pictures/where-did-it-go.png)
 
-**The safety net** is off until you turn it on, on that page. Then a file that was deleted for good can come back for 30 days, also if another app deleted it. It holds the files in Desktop, Documents, Downloads, Pictures, Music, Videos and the folders you pinned, but not files over 2 GB, files that are kept online, or anything on drives you pull out. It does not keep older versions of a file, so it does not replace a copy somewhere else.
+**The safety net** is off until you turn it on, on that page. Then a file that was deleted for good can come back for 30 days, also if another app deleted it. It holds the files in Desktop, Documents, Downloads, Pictures, Music, Videos and the folders you pinned, but not files over 2 GB, files that are kept online, or anything on drives you pull out. It holds a file as it was last, not how it was before you changed it. For documents there are **Older versions**, below. Neither replaces a copy on another drive.
 
 It works by giving each file a second name in a hidden folder on the same drive. That takes no extra room. But a file you delete only frees its room when the net lets go of it: after 30 days, when the drive is nearly full, or when you say so.
 
@@ -127,11 +127,23 @@ Right-click a video and choose **Cut a piece out**. Pull at the two ends under t
 
 You can also save only its sound as MP3. For a whole video or a song in another format, choose **Turn it into**, then **MP3**. All of this happens on your PC, and what you make is always a new file. Speed Files reads the videos that Windows can read.
 
+### Older versions of a document
+
+Right-click a document and choose **Older versions**. Turn it on there once, and from then on a copy is kept each time you save. You can look at how it was, open a copy, save it as a new file, or go back to it. How it was until then is kept too.
+
+![The page Versions of Story.txt. It lists how the document is now, and how it was earlier today and yesterday. The picked version can be read in the yellow frame on the right.](pictures/versions.png)
+
+It is off until you turn it on, because every version needs as much room as the document. You choose how much they may take together: 2, 10 or 50 GB. When that is full, the oldest go first. If a document is deleted, its versions stay for 30 days.
+
+It is for written documents, spreadsheets, slides, PDFs and notes up to 100 MB, in Desktop, Documents, Downloads, Pictures, Music, Videos and the folders you pinned. Files that are kept online and drives you pull out are left out. Speed Files looks for changes about every 30 seconds while it is open, so if you save twice within that time, only the last one is kept.
+
 ### Lock with a password, and a vault
 
 Right-click files or folders and choose **Lock with a password**. You get one locked file, and without the password nobody sees what is in it, not even the names. The ones without a lock stay, go to the recycle bin, or are deleted for good, as you choose.
 
 A **vault** is a folder that needs a password. Right-click and choose **Put in the vault**, or drag things in, and they get locked. It locks itself after 10 minutes without you, and when you close Speed Files. If you open a file from it, your app gets a copy. If you change it, it goes back into the vault when that is locked.
+
+Photos and PDFs show in an open vault like anywhere else. They are unlocked only in memory for that, and no small pictures of them are written to your drive.
 
 **A forgotten password means the files are lost for good.** Nobody can open them then, not even we. Write it down and keep it somewhere safe. This is an alpha, so keep a second copy of what matters.
 
@@ -222,11 +234,12 @@ All files in these pictures are made up.
 
 ## What it keeps on your PC
 
-Speed Files does not send anything over the internet. Only if you press **Ask VirusTotal**, your browser opens a page with the number of that file in its address, and **Second opinion** opens a page of ESET. **Send to my phone** stays in your own network. It keeps a few small files in `%LOCALAPPDATA%\speed.exe`:
+Speed Files does not send anything over the internet. Only if you press **Ask VirusTotal**, your browser opens a page with the number of that file in its address, and **Second opinion** opens a page of ESET. **Send to my phone** stays in your own network. It keeps its own files in `%LOCALAPPDATA%\speed.exe`:
 
 - a list of the names, sizes and dates of what is on your drives, so that it can find them at once. It never holds what is in your files
 - names, places, sizes and dates of files that went away, for **Where did it go?** You can turn that off or make it forget everything, under **What this page remembers**
 - from where to where you copied and moved things with it, for **Where is this from?** The same switch turns that off
+- if you turned on **Older versions**, copies of your documents. These are the only ones here that hold what is in your files, and they can take a lot of room
 - once a day the sizes of your big folders, for **What filled my drive?**
 - your rules for folders and drives, and your automations
 - a copy of every line that **Clean up** took out of the list of programs, so that it can be put back
@@ -238,7 +251,7 @@ It changes a setting of Windows only if you choose **Open folders from other app
 
 If you turned on the safety net, turn it off before you delete Speed Files. That takes away the hidden `Speed Files net` folders on your drives. Otherwise they stay, and files you delete keep their room.
 
-You can delete that folder at any time while the app is closed. Things you open out of a zip or a vault are put in `Speed Files opened` in your temp folder. Copies from a vault go away when it is locked, unless another app still has them open.
+You can delete that folder at any time while the app is closed. All older versions of your documents go with it. Things you open out of a zip or a vault are put in `Speed Files opened` in your temp folder. Copies from a vault go away when it is locked, unless another app still has them open.
 
 Passwords are never written down anywhere. Speed Files forgets them when it locks or closes. **Where did it go?** may still show the names of files from before you locked them.
 
@@ -290,6 +303,7 @@ The crash file says where in the code it broke. It does not hold the names of yo
 - automations over days, in a real Downloads folder, and with a USB drive. We tried them with files we made ourselves
 - **Send to my phone** with a real phone. We only fetched the files on the PC itself
 - videos straight from a phone, and HEVC, MKV, AVI and WMV videos. We cut and shrank only videos we made ourselves
+- **Older versions** with real Word and Excel files, over many days, and with OneDrive. We tried it with files we made ourselves
 - very big vaults, vaults on a USB drive or in OneDrive, and changing a document from a vault in a real app such as Word. We changed it with a small program
 - HEIC and WebP photos, with Microsoft's extensions for them
 - **Clean up** where Windows asks for permission, and emptying the recycle bin with it
@@ -302,7 +316,7 @@ The crash file says where in the code it broke. It does not hold the names of yo
 - the screen reader, by ear
 - the reasons for slow work when it is a USB drive, a phone, another PC or another app
 
-**It cannot do this yet:** open rar files that have a password, look for words in documents that have one, open 7z files made with PPMd, and show pictures, rename or move things inside a vault.
+**It cannot do this yet:** open rar files that have a password, look for words in documents that have one, open 7z files made with PPMd, show videos or texts inside a vault before you open them, and rename or move things in it.
 
 If you try one of these, we would love to hear how it went.
 

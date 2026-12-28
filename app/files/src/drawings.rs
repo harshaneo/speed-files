@@ -53,6 +53,8 @@ pub const HOLLOW: Drawing = &[(AMBER, "M4 9h20l6 7h30v41H4z"), (WHITE, "M10 27h4
 pub const COMPARE: Drawing = &[(AMBER, "M2 6h13l4 5h21v20H2z"), (YELLOW, "M0 17h42l-2.5 18H2.5z"), (GREEN, "M26 31h13l4 5h21v20H26z"), (LEAF, "M22 42h42l-2.5 18H24.5z")];
 /// A sheet that only a question is left of.
 pub const GONE: Drawing = &[(0xD3E2FB, "M12 4h28l14 14v42H12z"), (0x93B2E4, "M40 4l14 14H40z"), (BLUE, "M22 31a10 10 0 1 1 12.5 9.7V46h-5V36.5h2.5a5 5 0 1 0-5-5.5zM29.5 49h5v5h-5z")];
+/// A sheet with a clock on it, for how it was before.
+pub const OLDER: Drawing = &[(0xD3E2FB, "M8 2h28l14 14v42H8z"), (0x93B2E4, "M36 2l14 14H36z"), (BLUE, "M26 44a17 17 0 1 1 34 0a17 17 0 1 1-34 0z"), (WHITE, "M31 44a12 12 0 1 1 24 0a12 12 0 1 1-24 0z"), (DEEP, "M41 35h4v8.5l6 3.6-2 3.4-8-4.8z")];
 /// A paper label with a hole for the string, in every colour there is.
 pub const LABELS: [Drawing; 6] = [
     &[(RED, TAG), (ROSE, TAG_LIGHT), (WHITE, HOLE)],

@@ -26,7 +26,7 @@ fn ways(pane: &Pane, i: usize) -> [Buttons; 3] {
     let page = &pane.page;
     let (mut sorts, mut shapes, mut more) = (Vec::new(), Vec::new(), Vec::new());
     // What starts like a typed address stands by its name.
-    let gone = matches!(pane.place, Place::Gone(_));
+    let gone = matches!(pane.place, Place::Gone(_)) || matches!(pane.place, Place::Versions(_)) && !pane.finding();
     if page.body == Body::List && !gone && (!matches!(pane.place, Place::Grown(_)) || pane.finding()) && (page.sifts || !pane.finding()) {
         let now = pane.sorted_by();
         if pane.finding() {
@@ -44,7 +44,10 @@ fn ways(pane: &Pane, i: usize) -> [Buttons; 3] {
     if !matches!(page.body, Body::Empty(_)) {
         shapes = Shape::ALL.into_iter().filter(|&s| s != Shape::One || (page.body == Body::List && !gone)).map(|s| (s.name().into(), Act::Shape(i, s), pane.lay.shape == s)).collect();
     }
-    if gone {
+    if matches!(pane.place, Place::Versions(_)) && !pane.finding() {
+        more.push((crate::older::ABOUT.into(), Act::For(i, Do::AboutVersions), false));
+    }
+    if matches!(pane.place, Place::Gone(_)) {
         more.push(("What this page remembers".into(), Act::For(i, Do::Memory), false));
         more.push(("The safety net".into(), Act::For(i, Do::Net), false));
         more.push(("Look further back".into(), Act::For(i, Do::Further), false));
@@ -472,7 +475,7 @@ fn as_tile(s: &mut Scene, pane: &Pane, n: usize, r: Rect, name: &[u16], look: Lo
     let small = Font { line: 1.35, ..SMALL };
     let what = page::what(&pane.page, s.index, row);
     // Where something is now may take both lines.
-    let long = pane.page.extra(n).is_some_and(|e| e.gone.is_some()) && s.p.words(&wide(&what), small, Some((most - 28.0, 2))).lines > 1;
+    let long = pane.page.extra(n).is_some_and(|e| e.gone.is_some() || e.version.is_some()) && s.p.words(&wide(&what), small, Some((most - 28.0, 2))).lines > 1;
     let size = if drive || long { String::new() } else { page::size(&pane.page, s.index, row) };
     let words = s.p.words(name, NAME, Some((most, 2)));
     // What is not known yet keeps its room, so that nothing moves when it comes.
@@ -513,7 +516,8 @@ fn as_line(s: &mut Scene, pane: &Pane, n: usize, r: Rect, name: &[u16], look: Lo
     // The columns stand under each other, and leave when the names need the room.
     // For what is gone the kind is where it is now, and matters most.
     let gone = matches!(pane.place, Place::Gone(_));
-    let (kind, date, size) = if gone { ((room * 0.42).min(420.0), 96.0, 76.0) } else { (if pane.page.spread { 130.0 } else { 100.0 }, 134.0, 76.0) };
+    let older = pane.page.extra(n).is_some_and(|e| e.version.is_some());
+    let (kind, date, size) = if gone { ((room * 0.42).min(420.0), 96.0, 76.0) } else if older { (190.0, 0.0, 76.0) } else { (if pane.page.spread { 130.0 } else { 100.0 }, 134.0, 76.0) };
     let shows = |least: f32| room - least >= if gone { 130.0 } else { 170.0 };
     let all = shows(size + date + kind + BETWEEN * 2.0);
     let (has_size, has_date, has_kind) = if gone { (all, shows(kind + date + BETWEEN), shows(kind)) } else { (shows(size), shows(size + date + BETWEEN), all) };
@@ -539,7 +543,7 @@ fn as_line(s: &mut Scene, pane: &Pane, n: usize, r: Rect, name: &[u16], look: Lo
             write(s, &page::size(&pane.page, s.index, row), end - size, size, true);
             end -= size + BETWEEN;
         }
-        if has_date {
+        if has_date && !older {
             let time = pane.page.extra(n).map_or(s.index.get(row.id).time, |extra| extra.gone.as_ref().map_or(0, |g| g.seen));
             write(s, &say::short(time, s.today), end - date, date, false);
             end -= date + BETWEEN;
