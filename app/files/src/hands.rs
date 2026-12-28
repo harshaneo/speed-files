@@ -10,6 +10,7 @@ use crate::field::Field;
 use crate::clean::CLEAN;
 use crate::phone::SEND;
 use crate::grow::{FILLED, GREW};
+use crate::best::WHICH;
 use crate::page::{Body, HOW_FAR, Place, SINCE, SIZES, SOUGHT, Since, Sought, WENT, WHERE};
 use crate::kinds::{self, Icon, Kind};
 use crate::items::SLOW;
@@ -178,6 +179,9 @@ pub enum Do {
     Biggest,
     /// Files that are there twice, in the same way, and picking all but one of each.
     Twice,
+    /// Which of the photos and documents that are alike is the best, and how that is found out.
+    Best,
+    Why,
     PickExtra,
     /// What grew in the last days.
     Grown,
@@ -1260,17 +1264,22 @@ impl Files {
     fn pick_extra(&mut self) {
         let shelf = self.shelf.clone();
         let index = shelf.index.read().unwrap();
-        if self.me().page.age != shelf.age() || !matches!(self.me().place, Place::Twice(_)) || self.me().finding() {
+        if self.me().page.age != shelf.age() || !matches!(self.me().place, Place::Twice(_) | Place::Best(_)) || self.me().finding() {
             return;
         }
         let me = self.me();
         let first: HashSet<usize> = me.page.groups.iter().map(|g| g.from).collect();
-        me.picked = (0..me.page.rows.len()).filter(|n| !first.contains(n) && me.can_pick(*n)).filter_map(|n| me.row_path(&index, n)).collect();
+        let best = matches!(me.place, Place::Best(_));
+        let stays = |n: &usize| if best { me.page.why.get(&me.page.rows[*n].id).is_none_or(|w| !w.extra) } else { first.contains(n) };
+        me.picked = (0..me.page.rows.len()).filter(|n| !stays(n) && me.can_pick(*n)).filter_map(|n| me.row_path(&index, n)).collect();
         me.anchor = None;
         me.recount(&index);
         let (many, size) = (me.picked.len(), me.picked_size);
         drop(index);
-        self.tell(format!("The first of each stays. The other {} {} picked, {} together.", if many == 1 { "one".into() } else { say::count(many) }, if many == 1 { "is" } else { "are" }, say::size(size)));
+        if best && many == 0 {
+            return self.tell("None of them are extra: each of these documents has words that the best one does not have.");
+        }
+        self.tell(format!("The {} of each stays{}. The other {} {} picked, {} together.", if best { "best" } else { "first" }, if best { ", and so do documents with words of their own" } else { "" }, if many == 1 { "one".into() } else { say::count(many) }, if many == 1 { "is" } else { "are" }, say::size(size)));
     }
 
     /// These two, or the folders on the two sides.
@@ -1433,7 +1442,7 @@ impl Files {
                     None => add("Compare with another folder", "", Do::Compare),
                 }
             }
-            if matches!(pane.place, Place::Twice(_)) && !pane.finding() && !pane.page.rows.is_empty() {
+            if matches!(pane.place, Place::Twice(_) | Place::Best(_)) && !pane.finding() && !pane.page.rows.is_empty() {
                 add("Pick the extra ones", "", Do::PickExtra);
             }
             if from.is_none() && !pane.finding() && matches!(pane.place, Place::Home | Place::At(_)) {
@@ -1443,6 +1452,7 @@ impl Files {
                 }
                 add("Biggest files", "", Do::Biggest);
                 add("Files you have twice", "", Do::Twice);
+                add(WHICH, "", Do::Best);
                 add("Empty folders", "", Do::Hollow);
                 if let Place::At(at) = &pane.place && can_be_tidy(self, at) {
                     add(if self.is_tidy(at) { KEPT_TIDY } else { TIDY }, "", Do::Tidy);
@@ -1603,6 +1613,9 @@ impl Files {
             add("Make it safe to pull out", "", Do::TakeOut);
             add("When this is plugged in", "", Do::Plugged);
         }
+        if on_row && one.is_some() && pane.page.rows.get(pane.held).is_some_and(|r| r.extra.is_none() && pane.page.why.contains_key(&r.id)) {
+            add("Why this one?", "", Do::Why);
+        }
         if on_row && one.is_some() && pane.page.spread {
             add("Show its folder", "", Do::Show);
         }
@@ -1739,7 +1752,7 @@ impl Files {
             Place::At(path) => path,
             Place::Home => {
                 // An empty address is the whole PC.
-                let items = vec![(FILLED.to_string(), "", Do::Grown), (CLEAN.into(), "", Do::Clean), ("Biggest files".into(), "", Do::Biggest), ("Files you have twice".into(), "", Do::Twice), ("Empty folders".into(), "", Do::Hollow), (WENT.into(), "", Do::Gone), (AUTOMATIONS.into(), "", Do::Automate), (KNOWS.into(), "", Do::Known)];
+                let items = vec![(FILLED.to_string(), "", Do::Grown), (CLEAN.into(), "", Do::Clean), ("Biggest files".into(), "", Do::Biggest), ("Files you have twice".into(), "", Do::Twice), (WHICH.into(), "", Do::Best), ("Empty folders".into(), "", Do::Hollow), (WENT.into(), "", Do::Gone), (AUTOMATIONS.into(), "", Do::Automate), (KNOWS.into(), "", Do::Known)];
                 self.hands.menu = Some(Menu { what: vec![Vec::new()], items, at, on: self.by_keys.then_some(0), since: Instant::now() });
                 return self.window.redraw();
             }
@@ -1753,6 +1766,7 @@ impl Files {
             }
             items.push(("Biggest files".into(), "", Do::Biggest));
             items.push(("Files you have twice".into(), "", Do::Twice));
+            items.push((WHICH.into(), "", Do::Best));
             items.push(("Empty folders".into(), "", Do::Hollow));
             items.push((WENT.into(), "", Do::Gone));
         }
@@ -2560,6 +2574,18 @@ impl Files {
                 };
                 self.go(Place::Twice(at));
             }
+            Do::Best => {
+                let at = match (&what[..], &self.pane().place) {
+                    ([one], _) => one.clone(),
+                    (_, Place::At(at)) => at.clone(),
+                    _ => Vec::new(),
+                };
+                self.go(Place::Best(at));
+            }
+            Do::Why => {
+                let set = self.pane().page.best.as_ref().zip(what.first()).and_then(|(look, one)| look.set_of(one));
+                self.open_talk(Talk::Own(Box::new(crate::best::How { set, shut: self.pane().page.best.as_ref().map_or(0, |b| b.shut()) })));
+            }
             Do::Hollow => {
                 let at = match (&what[..], &self.pane().place) {
                     ([one], _) => one.clone(),
@@ -2784,7 +2810,7 @@ impl Files {
         // Nobody may be in there, and least of all we.
         let on_it = |at: &Path| at.starts_with(&[letter as u16, 58]);
         let there = |place: &Place| match place {
-            Place::At(at) | Place::Biggest(at) | Place::Twice(at) | Place::Hollow(at) | Place::Gone(at) | Place::Grown(at) | Place::Zip(at, _) => on_it(at),
+            Place::At(at) | Place::Biggest(at) | Place::Twice(at) | Place::Best(at) | Place::Hollow(at) | Place::Gone(at) | Place::Grown(at) | Place::Zip(at, _) => on_it(at),
             Place::Compare(a, b, _) => on_it(a) || on_it(b),
             Place::Versions(at) => on_it(at),
             Place::Home | Place::JustUsed | Place::Label(_) => false,
@@ -2798,6 +2824,7 @@ impl Files {
         }
         // A search may be reading files on it.
         self.view.twice.forget();
+        self.view.best.forget();
         self.arrived();
         let (heard, bell) = (self.heard.clone(), self.window.bell());
         std::thread::spawn(move || {
@@ -3115,7 +3142,7 @@ impl Files {
             for pane in self.tabs.iter_mut().chain(self.shut.iter_mut().map(|s| &mut s.1)).flat_map(|t| t.panes.iter_mut().chain(t.spare.iter_mut())) {
                 for place in [&mut pane.place].into_iter().chain(pane.back.iter_mut().chain(pane.ahead.iter_mut()).map(|s| &mut s.place)) {
                     let ways = match place {
-                        Place::At(at) | Place::Biggest(at) | Place::Twice(at) | Place::Hollow(at) | Place::Gone(at) | Place::Grown(at) | Place::Versions(at) | Place::Zip(at, _) => vec![at],
+                        Place::At(at) | Place::Biggest(at) | Place::Twice(at) | Place::Best(at) | Place::Hollow(at) | Place::Gone(at) | Place::Grown(at) | Place::Versions(at) | Place::Zip(at, _) => vec![at],
                         Place::Compare(a, b, _) => vec![a, b],
                         Place::Home | Place::JustUsed | Place::Label(_) => vec![],
                     };

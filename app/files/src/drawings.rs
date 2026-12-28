@@ -68,6 +68,8 @@ pub const TAG: &str = "M3 13h38l20 19-20 19H3z";
 const TAG_LIGHT: &str = "M3 13h38l7 6.5H3z";
 const HOLE: &str = "M37 32a5 5 0 1 1 10 0a5 5 0 1 1-10 0z";
 pub const TWICE: Drawing = &[(0x93B2E4, "M8 4h32v42H8z"), (BLUE, "M14 11h20v5H14z"), (0xD3E2FB, "M24 18h32v42H24z"), (BLUE, "M30 25h20v5H30zM30 35h20v4H30zM30 43h20v4H30z")];
+/// Two photos, and a cup on the front one.
+pub const BEST: Drawing = &[(0x93B2E4, "M4 6h40v30H4z"), (0xD3E2FB, "M12 16h48v40H12z"), (BLUE, "M16 20h40v32H16z"), (YELLOW, "M27 24h18v9a9 9 0 0 1-18 0zM34 40h4v5h-4zM29 45h14v4H29z")];
 
 // ---------- Files ----------
 pub const DOCUMENT: Drawing = &[(0xD3E2FB, "M12 4h28l14 14v42H12z"), (0x93B2E4, "M40 4l14 14H40z"), (BLUE, "M18 23h22v6H18zM18 34h30v4H18zM18 42h30v4H18zM18 50h19v4H18z")];
@@ -108,6 +110,15 @@ pub mod sign {
     /// What happens by itself, as fast as lightning.
     pub const AUTOMATE: Drawing = &[(0x7C4DFF, "M13 0L3 13.5h7L7.5 24 21 9.5h-7.5L18 0z"), (0xBCA4FF, "M13 0L3 13.5h4L17 0z")];
     pub const EJECT: Drawing = &[(GREEN, "M12 2l10 11H2zM2 16h20v5H2z")];
+
+    // ---------- On the strong colour at the very top, and what the looks are called after ----------
+    pub const SIDES: Drawing = &[(PALE, "M1 4h10v17H1z"), (YELLOW, "M13 4h10v17H13z")];
+    pub const LOOKS: Drawing = &[(PALE, "M0.5 12a11.5 11.5 0 1 1 23 0a11.5 11.5 0 1 1-23 0zM13 17.5a3 3 0 1 1 6 0a3 3 0 1 1-6 0z"), (RED, "M3.5 14a3 3 0 1 1 6 0a3 3 0 1 1-6 0z"), (GREEN, "M6 6.5a3 3 0 1 1 6 0a3 3 0 1 1-6 0z"), (ORANGE, "M13.5 8a3 3 0 1 1 6 0a3 3 0 1 1-6 0z")];
+    pub const AS_WINDOWS: Drawing = &[(WHITE, "M3 4h18v12.5H3zM10 16.5h4v2.5h-4zM7 19h10v2H7z"), (DEEP, "M12 6h7v8.5h-7z")];
+    pub const SKY_LOOK: Drawing = &[(YELLOW, "M11.5 8a4.5 4.5 0 1 1 9 0a4.5 4.5 0 1 1-9 0z"), (WHITE, "M6.5 20a4 4 0 0 1 0-8a5 5 0 0 1 9.5-1a4.5 4.5 0 0 1 1.5 9z")];
+    pub const FIELD_LOOK: Drawing = &[(WHITE, "M11 11h2v11h-2z"), (0xC9F5B8, "M12 17A10 10 0 0 1 2 7A10 10 0 0 1 12 17z"), (YELLOW, "M12 12A10 10 0 0 1 22 2A10 10 0 0 1 12 12z")];
+    pub const EVENING_LOOK: Drawing = &[(YELLOW, "M4.5 15a7.5 7.5 0 0 1 15 0z"), (WHITE, "M2.5 16.5h19v2h-19zM6 20h12v2H6z")];
+    pub const NIGHT_LOOK: Drawing = &[(YELLOW, "M13.5 3a9.5 9.5 0 1 0 7.5 13.5A9 9 0 0 1 13.5 3z"), (WHITE, "M18.5 4l1.2 2.8L22.5 8l-2.8 1.2L18.5 12l-1.2-2.8L14.5 8l2.8-1.2z")];
 
     // ---------- To begin and to end ----------
     pub const START: Drawing = &[(GREEN, "M4 1l18 11L4 23z")];
@@ -177,6 +188,7 @@ pub mod sign {
     pub const CLEAN: Drawing = &[(ORANGE, "M20 0l4 3-9.5 10.5-4-3.5z"), (SLATE, "M8.5 9L17 16l-2 2.7-9-7.2z"), (YELLOW, "M5 12.5l9 7.2L12 24H0z")];
     pub const FULL: Drawing = &[(PALE, "M1 12a11 11 0 1 1 22 0a11 11 0 1 1-22 0z"), (RED, "M12 12V1a11 11 0 1 1-11 11z")];
     pub const TWICE: Drawing = &[(ORANGE, "M0 4h11v16H0zM13 4h11v16H13z"), (WHITE, "M2.5 7.5h6V10h-6zM2.5 12h6v2.5h-6zM15.5 7.5h6V10h-6zM15.5 12h6v2.5h-6z")];
+    pub const BEST: Drawing = &[(YELLOW, "M5 1h14v9a7 7 0 0 1-14 0z"), (ORANGE, "M0 3h4v3a4 4 0 0 0 1.5 3l.8 2.5A7 7 0 0 1 0 5zM24 3h-4v3a4 4 0 0 1-1.500 3l-.8 2.500A7 7 0 0 0 24 5zM10.500 16h3v4h-3z"), (SLATE, "M6 20h12v4H6z")];
     pub const WHERE_TO: Drawing = &[(AMBER, "M1 3h8.5l2 3H23v16H1z"), (WHITE, "M8 8h8.5v6.5h-3v1.5h-3v-4h3V10.5H8zM10.5 17.5h3v2.5h-3z")];
     pub const NET: Drawing = &[(RED, "M1 12a11 11 0 1 1 22 0a11 11 0 1 1-22 0zM7 12a5 5 0 1 0 10 0a5 5 0 1 0-10 0z"), (SILVER, "M10 1.2h4v6.3h-4zM10 16.5h4v6.3h-4zM1.2 10h6.3v4H1.2zM16.5 10h6.3v4h-6.3z")];
     pub const STICK: Drawing = &[(STEEL, "M7 0h10v8H7z"), (SLATE, "M9 3h2v2.5H9zM13 3h2v2.5h-2z"), (BLUE, "M4 8h16v16H4z"), (WHITE, "M8.5 12h7v3h-7z")];

@@ -137,6 +137,16 @@ It is off until you turn it on, because every version needs as much room as the 
 
 It is for written documents, spreadsheets, slides, PDFs and notes up to 100 MB, in Desktop, Documents, Downloads, Pictures, Music, Videos and the folders you pinned. Files that are kept online and drives you pull out are left out. Speed Files looks for changes about every 30 seconds while it is open, so if you save twice within that time, only the last one is kept.
 
+### Which is the best one?
+
+Five photos of the same moment, or `Plan.docx`, `Plan v2.docx` and `Plan final.docx`: right-click beside your files and choose **Which is the best one?** Speed Files puts together what is nearly the same and shows the best one first, with a cup and the reason: sharper, better light, bigger, or it holds everything the others say.
+
+![The page Which is the best one? shows four photos of the same forest. The first one has a cup and says Best: sharp, best light. Below the others it says Darker, Not as sharp and Smaller.](pictures/best-one.png)
+
+**How it decides** and **Why this one?** show what was measured. **Pick the extra ones** only picks them. What goes is up to you, and a document that says something the best one does not is never picked.
+
+It counts dots and compares words. It does not know who is in a photo, so it cannot see closed eyes or who smiles best. All of this happens on your PC, without AI, and nothing of it is written down. The first look at 6,300 photos took about three and a half minutes here.
+
 ### Lock with a password, and a vault
 
 Right-click files or folders and choose **Lock with a password**. You get one locked file, and without the password nobody sees what is in it, not even the names. The ones without a lock stay, go to the recycle bin, or are deleted for good, as you choose.
@@ -304,6 +314,7 @@ The crash file says where in the code it broke. It does not hold the names of yo
 - **Send to my phone** with a real phone. We only fetched the files on the PC itself
 - videos straight from a phone, and HEVC, MKV, AVI and WMV videos. We cut and shrank only videos we made ourselves
 - **Older versions** with real Word and Excel files, over many days, and with OneDrive. We tried it with files we made ourselves
+- **Which is the best one?** with somebody's real photos and documents, looked at one by one. We tried it with files we made ourselves. On a real PC we only measured how long it takes
 - very big vaults, vaults on a USB drive or in OneDrive, and changing a document from a vault in a real app such as Word. We changed it with a small program
 - HEIC and WebP photos, with Microsoft's extensions for them
 - **Clean up** where Windows asks for permission, and emptying the recycle bin with it

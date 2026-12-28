@@ -75,6 +75,7 @@ pub const USED: Icon = icon(drawings::USED);
 pub const FOUND: Icon = icon(drawings::FOUND);
 pub const BIGGEST: Icon = icon(drawings::BIGGEST);
 pub const TWICE: Icon = icon(drawings::TWICE);
+pub const BEST: Icon = icon(drawings::BEST);
 pub const HOLLOW: Icon = icon(drawings::HOLLOW);
 pub const GONE: Icon = icon(drawings::GONE);
 pub const OLDER: Icon = icon(drawings::OLDER);

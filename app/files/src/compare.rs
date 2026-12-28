@@ -286,7 +286,10 @@ fn walk(index: &Index, asked: &Asked) -> (Found, Vec<Unsure>) {
 fn read(found: &mut Found, unsure: Vec<Unsure>, asked: &Asked, work: &Work, tell: &(dyn Fn() + Send + Sync)) {
     let old = std::mem::take(&mut *work.known.lock().unwrap());
     let mut known = Known::new();
-    let is_known = |one: &Unsure| old.get(&one.way).filter(|k| k.0 == one.sides).map(|k| k.1);
+    // Two that were different and are as old as each other look no different once one was copied over the other, so
+    // these are read again.
+    let told = |one: &Unsure, same: bool| same || one.sides[0].time.abs_diff(one.sides[1].time) > NEARLY;
+    let is_known = |one: &Unsure| old.get(&one.way).filter(|k| k.0 == one.sides && told(one, k.1)).map(|k| k.1);
     work.done.store(0, Relaxed);
     work.total.store(unsure.iter().filter(|u| is_known(u).is_none()).map(|u| u.sides[0].size).sum(), Relaxed);
     let last = Mutex::new(Instant::now());
@@ -438,11 +441,13 @@ mod tests {
     fn two_folders() {
         let room = std::env::temp_dir().join(format!("speed files compare {}", std::process::id()));
         let _ = fs::remove_dir_all(&room);
+        // One time for all: on a busy PC seconds go by between two files that have to be equally old.
+        let now = std::time::SystemTime::now();
         let put = |name: &str, says: &str, age: u64| {
             let file = room.join(name);
             fs::create_dir_all(file.parent().unwrap()).unwrap();
             fs::write(&file, says).unwrap();
-            let time = std::time::SystemTime::now() - Duration::from_secs(age * 3600);
+            let time = now - Duration::from_secs(age * 3600);
             fs::File::options().write(true).open(&file).unwrap().set_modified(time).unwrap();
         };
         put("one/same.txt", "the same", 5);

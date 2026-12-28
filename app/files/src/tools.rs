@@ -2,6 +2,7 @@
 //! to find it.
 
 use crate::card::icon_of_place;
+use crate::drawings::sign;
 use crate::draw::{CROSS, NARROW, PLAIN, Scene, TALL, number, plain};
 use crate::{Act, Pane, Tab};
 use speed_window::{Rect, Role, Thing, rect, wide};
@@ -90,17 +91,21 @@ fn band(s: &mut Scene, tabs: &[Tab], now: usize, w: f32, narrow: bool, hides_one
     let mut right = w - 6.0 - 44.0 * 3.0 - 12.0;
     let mut words = Vec::new();
     if !s.c.edges {
-        words.push(("Look", Act::Looks, false)); // a contrast theme leaves no choice of colours
+        words.push(("Look", sign::LOOKS, Act::Looks, false)); // a contrast theme leaves no choice of colours
     }
     if hides_one {
-        words.push(("Other side", Act::Other, false));
+        words.push(("Other side", sign::SIDES, Act::Other, false));
     } else if !narrow {
-        words.push(("Side by side", Act::Sides, tabs[now].panes.len() == 2));
+        words.push(("Side by side", sign::SIDES, Act::Sides, tabs[now].panes.len() == 2));
     }
-    for (text, act, on) in words {
+    for (text, sign, act, on) in words {
         let wide_as = s.width(text);
         right -= wide_as;
         s.button(right, 0.0, BAND, &wide(text), act, on, 200.0);
+        // Its sign can be pressed as well.
+        right -= 27.0;
+        s.sign(sign, right, (BAND - 20.0) / 2.0, 20.0, false);
+        s.spot(rect(right, 0.0, 27.0, BAND), act);
         right -= 20.0;
     }
 

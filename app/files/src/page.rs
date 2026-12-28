@@ -11,6 +11,7 @@ use crate::inside::{Asked, Inside, Look};
 use crate::kinds::Kind;
 use crate::{kinds, say};
 use crate::shape::Shape;
+use crate::best::{self, Finder};
 use crate::twice::{self, Twice};
 use speed_base::find::{Sift, biggest_only, find_only, newest_only};
 use speed_base::index::{BURIED, CLOSED, Entry, FOLDER, GONE, HIDDEN, Id, Index, LINK, PARTIAL, QUIET, READ, TOP};
@@ -45,6 +46,8 @@ pub enum Place {
     Biggest(Vec<u16>),
     /// Files that are there twice or more, in the same way.
     Twice(Vec<u16>),
+    /// Photos of the same scene and versions of the same document, and which one is the best.
+    Best(Vec<u16>),
     /// Folders with nothing in them, in the same way.
     Hollow(Vec<u16>),
     /// What went away from a drive or folder, and where it is now, in the same way.
@@ -199,6 +202,7 @@ pub struct View {
     pub elsewhere: Elsewhere,
     pub inside: Inside,
     pub twice: Twice,
+    pub best: Finder,
     pub compare: Compare,
     pub diary: Diary,
     pub net: Net,
@@ -211,7 +215,7 @@ impl View {
     pub fn new(wishes: crate::kept::Wishes, tell: impl Fn() + Copy + Send + Sync + 'static) -> View {
         let crate::kept::Wishes { hidden, pins, shapes, labels, searches, forgets, net, .. } = wishes;
         let (net, versions) = (Net::new(net, pins.clone()), Versions::new(pins.clone()));
-        View { hidden, pins, shapes, labels, searches, elsewhere: Elsewhere::new(tell), inside: Inside::new(tell), twice: Twice::new(tell), compare: Compare::new(tell), diary: Diary::new(!forgets), net, versions, origins: Origins::new(!forgets), growth: Growth::new(!forgets) }
+        View { hidden, pins, shapes, labels, searches, elsewhere: Elsewhere::new(tell), inside: Inside::new(tell), twice: Twice::new(tell), best: Finder::new(tell), compare: Compare::new(tell), diary: Diary::new(!forgets), net, versions, origins: Origins::new(!forgets), growth: Growth::new(!forgets) }
     }
 }
 
@@ -327,6 +331,15 @@ pub struct Group {
     pub from: usize,
 }
 
+/// What is said of a file next to those that are like it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Why {
+    pub says: String,
+    pub more: String,
+    pub best: bool,
+    pub extra: bool,
+}
+
 pub struct Page {
     pub body: Body,
     /// The list was not there yet, so what is not known is left open.
@@ -365,12 +378,16 @@ pub struct Page {
     pub look: Option<Arc<Look>>,
     /// The same for the search for files that are there twice.
     pub pairs: Option<Arc<twice::Look>>,
+    /// The same for photos and documents of which one is the best.
+    pub best: Option<Arc<best::Look>>,
     /// The comparison it shows.
     pub compared: Option<Arc<compare::Look>>,
     /// The rows with a colour label.
     pub labels: HashMap<Id, u8>,
     /// By how much a row grew. That is said in place of how big it is.
     pub grown: HashMap<Id, String>,
+    /// Why a row is the best one or is not. That is said in place of what kind it is.
+    pub why: HashMap<Id, Why>,
 }
 
 impl Default for Page {
@@ -398,9 +415,11 @@ impl Default for Page {
             address: None,
             look: None,
             pairs: None,
+            best: None,
             compared: None,
             labels: HashMap::new(),
             grown: HashMap::new(),
+            why: HashMap::new(),
         }
     }
 }
@@ -433,7 +452,7 @@ impl Page {
 
     /// A search that has not come to its end.
     pub fn is_looking(&self) -> bool {
-        self.look.as_ref().is_some_and(|l| !l.far().2) || self.pairs.as_ref().is_some_and(|p| !matches!(p.far(), twice::Far::Over)) || self.compared.as_ref().is_some_and(|c| !c.is_over())
+        self.look.as_ref().is_some_and(|l| !l.far().2) || self.pairs.as_ref().is_some_and(|p| !matches!(p.far(), twice::Far::Over)) || self.best.as_ref().is_some_and(|b| b.far() != best::Far::Over) || self.compared.as_ref().is_some_and(|c| !c.is_over())
     }
 
     /// One more row, that is in no list.
@@ -503,6 +522,7 @@ impl Maker<'_> {
             (Place::JustUsed, _) => wide("Just used"),
             (Place::Biggest(_), _) => wide("Biggest files"),
             (Place::Twice(_), _) => wide("Files you have twice"),
+            (Place::Best(_), _) => wide(best::WHICH),
             (Place::Hollow(_), _) => wide("Empty folders"),
             (Place::Gone(_), _) => wide(WENT),
             (Place::Versions(at), _) => [&wide("Versions of ")[..], name_of(at)].concat(),
@@ -962,7 +982,7 @@ pub fn make(shelf: &Arc<Shelf>, index: &Index, view: &View, place: &mut Place, t
     }
     // Where to look, if not everywhere.
     let within = match &*place {
-        Place::Biggest(at) | Place::Twice(at) | Place::Hollow(at) | Place::Gone(at) | Place::Grown(at) => index.lookup(at).filter(|_| !at.is_empty()),
+        Place::Biggest(at) | Place::Twice(at) | Place::Best(at) | Place::Hollow(at) | Place::Gone(at) | Place::Grown(at) => index.lookup(at).filter(|_| !at.is_empty()),
         _ => id.filter(|_| filter.here && typed.is_some()),
     };
     let only = |id: Id, e: &Entry| e.time >= since && e.size >= filter.size && within.is_none_or(|folder| index.is_within(id, folder)) && filter.fits_kind(std::str::from_utf8(index.name(id)).unwrap_or(""), e.is(FOLDER));
@@ -990,7 +1010,7 @@ pub fn make(shelf: &Arc<Shelf>, index: &Index, view: &View, place: &mut Place, t
                 page.way.push((maker.title(id), Place::At(up.to_vec())));
             }
         }
-        (Place::Biggest(at) | Place::Twice(at) | Place::Hollow(at) | Place::Gone(at) | Place::Grown(at), _) => {
+        (Place::Biggest(at) | Place::Twice(at) | Place::Best(at) | Place::Hollow(at) | Place::Gone(at) | Place::Grown(at), _) => {
             page.way = within.map_or_else(Vec::new, |id| maker.way(id));
             page.way.push(within.map_or(home, |id| (maker.title(id), Place::At(at.clone()))));
         }
@@ -1149,6 +1169,15 @@ pub fn make(shelf: &Arc<Shelf>, index: &Index, view: &View, place: &mut Place, t
             twice_page(&maker, &mut page, &look, filter);
             page.pairs = Some(look);
         }
+    } else if let Place::Best(at) = &*place {
+        (page.spread, page.sifts) = (true, true);
+        if within.is_none() && !at.is_empty() {
+            page.body = Body::Empty(if counting || shelf.is_checking() { "Reading your drives." } else { "This folder is not there any more." });
+        } else {
+            let look = view.best.get(shelf, best::Asked { at: at.clone(), hidden: view.hidden });
+            best_page(&maker, &mut page, &look, filter);
+            page.best = Some(look);
+        }
     } else if let Place::Hollow(at) = &*place {
         page.spread = true;
         let gone = within.is_none() && !at.is_empty();
@@ -1295,6 +1324,59 @@ fn about_gone(seen: &Seen, shown: usize, all: usize, typed: bool) -> String {
         (_, true) => format!("{} by that name", say::many(all, "thing")),
         _ if all > shown => format!("The last {} of {} that moved or went. {since}", say::count(shown), say::many(all, "thing")),
         _ => format!("{} moved or went. {since}", say::many(all, "thing")),
+    }
+}
+
+/// Photos of the same scene and versions of the same document, each set in a group of its own with the best one first.
+fn best_page(maker: &Maker, page: &mut Page, look: &best::Look, filter: Filter) {
+    let index = maker.index;
+    let far = look.far();
+    let over = far == best::Far::Over;
+    let (mut photos, mut papers, mut left_out) = (0, 0, false);
+    for set in look.found() {
+        // It may be a while since they were read. Of what has changed since nobody knows what it is like.
+        let there: Vec<(Id, &best::One)> = set.files.iter().filter_map(|one| index.lookup(&one.path).filter(|&id| (index.get(id).size, index.get(id).time) == (one.size, one.time)).map(|id| (id, one))).collect();
+        // Without the best one nothing that is said of the others is true.
+        let Some(&(first, _)) = there.first().filter(|f| there.len() > 1 && f.1.path == set.files[0].path) else { continue };
+        let name = names::text(index.name(first));
+        if !filter.fits_kind(&name, false) {
+            continue;
+        }
+        *if set.photos { &mut photos } else { &mut papers } += 1;
+        if page.rows.len() + there.len() > MOST_FOUND && !page.rows.is_empty() {
+            left_out = true;
+            continue;
+        }
+        let many = say::many(there.len(), if set.photos { "photo" } else { "version" });
+        page.groups.push(Group { name: format!("{name}, {many}"), from: page.rows.len() });
+        for (n, (id, one)) in there.into_iter().enumerate() {
+            let says = if n == 0 { format!("Best: {}{}", one.says[..1].to_lowercase(), &one.says[1..]) } else { one.says.clone() };
+            page.why.insert(id, Why { says, more: one.more.clone(), best: n == 0, extra: one.extra });
+            page.rows.push(maker.row(id));
+        }
+    }
+    let far = match far {
+        best::Far::Looking(_, 0) | best::Far::Over => "Reading your drives.".into(),
+        best::Far::Looking(read, all) => format!("Looked at {} of {}.", say::count(read), say::many(all, "photo and document").replace("photo and documents", "photos and documents")),
+        best::Far::Comparing(done, total) => format!("Looked closely at {} of {} that are alike.", say::count(done), say::many(total, "photo")),
+    };
+    if page.rows.is_empty() {
+        page.body = Body::Empty(match () {
+            _ if !over => "Comparing your photos and documents. Nothing so far.",
+            _ if filter.is_picky() => "None of these are alike.",
+            _ => "No photos of the same scene, and no documents in more than one version.",
+        });
+        page.about = if over { String::new() } else { far };
+        return;
+    }
+    page.body = Body::List;
+    let sets = [(photos, "photo"), (papers, "document")].into_iter().filter(|s| s.0 > 0).map(|(n, what)| say::many(n, what)).collect::<Vec<_>>().join(" and ");
+    page.about = format!("There is more than one version of {sets}. The best one comes first{}", if over { "." } else { ", so far. " });
+    if !over {
+        page.about += &far;
+    }
+    if left_out {
+        page.about += " These are the newest.";
     }
 }
 
@@ -1447,6 +1529,9 @@ fn folder_about(things: usize, hidden: usize, size: u64, at_least: bool, countin
 pub fn what(page: &Page, index: &Index, row: Row) -> String {
     if let Some(extra) = row.extra {
         return page.extras[extra].what.clone();
+    }
+    if let Some(why) = page.why.get(&row.id) {
+        return why.says.clone();
     }
     let e = index.get(row.id);
     if page.spread {

@@ -67,6 +67,7 @@ pub fn of(what: Do) -> Option<Drawing> {
         Do::TakeOut => EJECT,
         Do::Biggest => BIG,
         Do::Twice => TWICE,
+        Do::Best | Do::Why => BEST,
         Do::Grown => FULL,
         Do::Clean => CLEAN,
         Do::ToPhone => PHONE,

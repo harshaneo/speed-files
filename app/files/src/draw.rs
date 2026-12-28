@@ -802,7 +802,7 @@ fn status(s: &mut Scene, pane: &Pane, i: usize, y: f32, w: f32, narrow: bool, re
 /// The drive this page is on, or else the one Windows is on.
 fn drive_of(pane: &Pane) -> Option<&Drive> {
     let at = match &pane.place {
-        Place::At(at) | Place::Biggest(at) | Place::Twice(at) | Place::Hollow(at) | Place::Gone(at) | Place::Grown(at) | Place::Versions(at) | Place::Compare(at, ..) | Place::Zip(at, _) => at.first().copied().filter(|_| at.get(1) == Some(&58)),
+        Place::At(at) | Place::Biggest(at) | Place::Twice(at) | Place::Best(at) | Place::Hollow(at) | Place::Gone(at) | Place::Grown(at) | Place::Versions(at) | Place::Compare(at, ..) | Place::Zip(at, _) => at.first().copied().filter(|_| at.get(1) == Some(&58)),
         _ => None,
     };
     let own = || std::env::var("SystemDrive").ok().and_then(|d| d.encode_utf16().next());
@@ -914,6 +914,16 @@ fn draw_menu(s: &mut Scene, menu: &Menu, w: f32, h: f32) {
                 Look::Night => NIGHT.ground,
                 look => Colours::look(*look, false).band,
             });
+            // On its own colour stands what it is called after.
+            use crate::drawings::sign::*;
+            let what = match look {
+                Look::Windows => AS_WINDOWS,
+                Look::Sky => SKY_LOOK,
+                Look::Field => FIELD_LOOK,
+                Look::Evening => EVENING_LOOK,
+                Look::Night => NIGHT_LOOK,
+            };
+            s.sign(what, dab.x + 1.0, dab.y + 1.0, 20.0, false);
         }
         if let Do::Label(Some(n)) = act {
             label(s, *n, r.x + 14.0, line.y + (tall - 26.0) / 2.0, 26.0, if on { s.c.on } else { s.c.ground });

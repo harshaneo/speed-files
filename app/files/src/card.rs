@@ -116,6 +116,7 @@ pub fn icon_of_place(pane: &Pane, index: &Index) -> Icon {
         Place::JustUsed => kinds::USED,
         Place::Biggest(_) => kinds::BIGGEST,
         Place::Twice(_) => kinds::TWICE,
+        Place::Best(_) => kinds::BEST,
         Place::Hollow(_) => kinds::HOLLOW,
         Place::Gone(_) => kinds::GONE,
         Place::Grown(_) => kinds::BIGGEST,
@@ -253,6 +254,10 @@ impl Files {
                 }
                 card.facts.push(("Holds", holds));
             }
+            if let Some(why) = page.why.get(&row.id) {
+                card.facts.push((if why.best { "The best" } else { "Next to the best" }, why.says.strip_prefix("Best: ").map_or_else(|| why.says.clone(), upper)));
+                card.facts.push(("Measured", why.more.clone()));
+            }
             let size = page::size(page, its, row);
             if !size.is_empty() {
                 card.facts.push(("Size", upper(&size)));
@@ -346,7 +351,7 @@ impl Files {
                 }
                 return card;
             }
-            Place::JustUsed | Place::Biggest(_) | Place::Twice(_) => {
+            Place::JustUsed | Place::Biggest(_) | Place::Twice(_) | Place::Best(_) => {
                 card.facts.push(("Files", say::count(page.rows.len())));
                 let all: u64 = page.rows.iter().filter(|r| r.extra.is_none()).map(|r| its.get(r.id).size).sum();
                 card.facts.push(("Together", say::size(all)));
@@ -446,7 +451,7 @@ impl Files {
                 },
                 if matches!(pane.place, Place::Zip(..)) { job(sign::UNZIP, if page.own.as_ref().is_some_and(|o| o.vault) { "Take all of it out" } else { "Unpack all of it" }, here(Do::Unpack)) } else { only(pane.place != Place::Biggest(Vec::new()), job(sign::BIG, "See the biggest files", here(Do::Biggest))) },
                 job(sign::ADDRESS, "Go to an address", Act::Address(i)),
-                job(sign::TAB, "Open another tab", Act::NewTab),
+                if matches!(pane.place, Place::Zip(..) | Place::Best(_)) { job(sign::TAB, "Open another tab", Act::NewTab) } else { job(sign::BEST, "See which is the best", here(Do::Best)) },
                 job(sign::SIDE, if two { "See one place only" } else { "See two places at once" }, Act::Sides),
                 automate,
                 undo,

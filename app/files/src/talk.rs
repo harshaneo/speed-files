@@ -650,6 +650,23 @@ impl Files {
     fn slow_sheet(&self, watch: &Watching) -> Option<Sheet> {
         let pane = &self.tabs[self.tab].panes[self.at()];
         let page = &pane.page;
+        if let Some(look) = &page.best {
+            use crate::best::Far;
+            let part = |a: usize, b: usize| a as f32 / b.max(1) as f32;
+            let (bar, facts, over) = match look.far() {
+                Far::Over => (1.0, None, true),
+                Far::Looking(read, all) => (part(read, all) * 0.6, Some(("Looked at", format!("{} of {}", say::count(read), say::many(all, "file")))), false),
+                Far::Comparing(done, total) => (0.6 + part(done, total) * 0.4, Some(("Looked closely at", format!("{} of {}", say::count(done), say::many(total, "photo")))), false),
+            };
+            let mut parts = vec![Part::Bar(bar)];
+            parts.extend(facts.map(|f| Part::Fact(f.0, f.1)));
+            match over {
+                true => parts.push(Part::Words("It is done.".into())),
+                false if self.shelf.is_counting() || self.shelf.is_checking() => parts.push(Part::Words("Your drives are still being read. This starts when that is done, so that nothing is left out.".into())),
+                false => parts.extend(why_so_long(&watch.cause())),
+            }
+            return Some(Sheet { which: 8, title: "Looking for the best ones".into(), parts, buttons: vec![("Close".into(), Act::Do(Do::Hide))] });
+        }
         let part = |a: u64, b: u64| if b == 0 { 0.0 } else { (a as f64 / b as f64).min(1.0) as f32 };
         let (title, bar, facts, over) = match (&page.look, &page.pairs, &page.compared) {
             (Some(look), ..) => {

@@ -37,7 +37,7 @@ fn ways(pane: &Pane, i: usize) -> [Buttons; 3] {
         let button = |by: Sort| if now.base() == by { (now.says().into(), Act::Sort(i, by), true) } else { (by.says().into(), Act::Sort(i, by), false) };
         if matches!(pane.place, Place::Hollow(_)) && !pane.finding() {
             sorts.extend([Sort::Newest, Sort::Name].map(button));
-        } else if !matches!(pane.place, Place::Biggest(_) | Place::Twice(_) | Place::Compare(..)) || pane.finding() {
+        } else if !matches!(pane.place, Place::Biggest(_) | Place::Twice(_) | Place::Best(_) | Place::Compare(..)) || pane.finding() {
             sorts.extend([Sort::Newest, Sort::Name, Sort::Biggest, Sort::Kind].map(button));
         }
     }
@@ -61,7 +61,10 @@ fn ways(pane: &Pane, i: usize) -> [Buttons; 3] {
         let filter = pane.filter;
         let kind = SOUGHT.iter().find(|k| k.0 == filter.kind).map_or("", |k| k.1);
         let time = SINCE.iter().find(|t| t.0 == filter.time).map_or("", |t| t.1);
-        if matches!(pane.place, Place::Twice(_)) && !pane.finding() {
+        if matches!(pane.place, Place::Twice(_) | Place::Best(_)) && !pane.finding() {
+            if matches!(pane.place, Place::Best(_)) {
+                more.push((crate::best::HOW.into(), Act::For(i, Do::Why), false));
+            }
             if page.body == Body::List {
                 more.push(("Pick the extra ones".into(), Act::For(i, Do::PickExtra), false));
             }
@@ -412,6 +415,16 @@ fn item(s: &mut Scene, pane: &Pane, i: usize, n: usize, r: Rect, aside: bool, pi
         let part = if s.motion { 1.0 - (1.0 - (t / 0.5).min(1.0)).powi(3) } else { 1.0 };
         s.p.line(x, under + 6.0, w * part, 3.0, if held { ink } else { s.c.hand });
     }
+    // The best one of each has the cup on its picture.
+    if row.extra.is_none() && page.why.get(&row.id).is_some_and(|w| w.best) {
+        let (x, y, size) = match pane.lay.shape {
+            Shape::List => (r.x + 2.0, r.y + 2.0, 22.0),
+            Shape::Big => (r.x + 6.0, r.y + 6.0, 36.0),
+            _ => (r.x + 2.0, r.y + r.h / 2.0 - 34.0, 28.0),
+        };
+        s.p.fill(rect(x, y, size, size), ground);
+        s.sign(crate::drawings::sign::BEST, x + size / 8.0, y + size / 8.0, size * 0.75, false);
+    }
     if let Some(&n) = page.labels.get(&row.id).filter(|_| row.extra.is_none()) {
         let (x, y, size) = match pane.lay.shape {
             Shape::List => (r.x + 4.0, r.y + 21.0, 18.0),
@@ -475,7 +488,8 @@ fn as_tile(s: &mut Scene, pane: &Pane, n: usize, r: Rect, name: &[u16], look: Lo
     let small = Font { line: 1.35, ..SMALL };
     let what = page::what(&pane.page, s.index, row);
     // Where something is now may take both lines.
-    let long = pane.page.extra(n).is_some_and(|e| e.gone.is_some() || e.version.is_some()) && s.p.words(&wide(&what), small, Some((most - 28.0, 2))).lines > 1;
+    let why = row.extra.is_none() && pane.page.why.contains_key(&row.id);
+    let long = (why || pane.page.extra(n).is_some_and(|e| e.gone.is_some() || e.version.is_some())) && s.p.words(&wide(&what), small, Some((most - 28.0, 2))).lines > 1;
     let size = if drive || long { String::new() } else { page::size(&pane.page, s.index, row) };
     let words = s.p.words(name, NAME, Some((most, 2)));
     // What is not known yet keeps its room, so that nothing moves when it comes.
@@ -515,7 +529,7 @@ fn as_line(s: &mut Scene, pane: &Pane, n: usize, r: Rect, name: &[u16], look: Lo
     let room = right - x;
     // The columns stand under each other, and leave when the names need the room.
     // For what is gone the kind is where it is now, and matters most.
-    let gone = matches!(pane.place, Place::Gone(_));
+    let gone = matches!(pane.place, Place::Gone(_)) || row.extra.is_none() && pane.page.why.contains_key(&row.id);
     let older = pane.page.extra(n).is_some_and(|e| e.version.is_some());
     let (kind, date, size) = if gone { ((room * 0.42).min(420.0), 96.0, 76.0) } else if older { (190.0, 0.0, 76.0) } else { (if pane.page.spread { 130.0 } else { 100.0 }, 134.0, 76.0) };
     let shows = |least: f32| room - least >= if gone { 130.0 } else { 170.0 };
@@ -571,8 +585,15 @@ fn as_big(s: &mut Scene, pane: &Pane, n: usize, r: Rect, name: &[u16], look: Loo
         name_field(s, PLAIN, rect(x, y, place.w, 30.0));
         return None;
     }
-    let lines = if drive { 1 } else { 2 };
+    // Why it is the best, or is not, takes the place of the second line.
+    let row = pane.page.rows[n];
+    let why = row.extra.is_none() && pane.page.why.contains_key(&row.id);
+    let lines = if drive || why { 1 } else { 2 };
     let (words, top) = write_name(s, pane, name, NAME, (x, y), (place.w - 26.0, lines), look, None);
+    if why {
+        let what = s.p.words(&wide(&page::what(&pane.page, s.index, row)), SMALL, Some((place.w - 26.0, 1)));
+        s.p.write(&what, x, y + words.h + 1.0, look.soft);
+    }
     if drive {
         drive_bar(s, pane, n, rect(x, y + 23.0, place.w, 11.0), look);
     }

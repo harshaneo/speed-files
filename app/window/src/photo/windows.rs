@@ -2,12 +2,15 @@
 //! have to stand in memory twice. The right side goes up, and the colours stay what they were.
 
 use super::*;
-use crate::{Made, Shape};
+use crate::{Made, Seen, Shape};
 
 const FACTORY: Guid = Guid(0xCACAF262, 0x9370, 0x4615, [0xA1, 0x3B, 0x9F, 0x55, 0x39, 0xDA, 0x4C, 0x0A]);
 const I_FACTORY: Guid = Guid(0xEC5EC8A9, 0xC395, 0x4314, [0x9C, 0x77, 0x54, 0xD7, 0xA9, 0x35, 0xFF, 0x70]);
 const JPG: Guid = Guid(0x19E4A5AA, 0x5662, 0x4FC5, [0xA0, 0xC0, 0x17, 0x58, 0x02, 0x8E, 0x10, 0x57]);
 const PNG: Guid = Guid(0x1B7CFAF4, 0x713F, 0x473C, [0xBB, 0xCD, 0x61, 0x37, 0x42, 0x5F, 0xAE, 0xAF]);
+
+/// What can give fewer dots from the start.
+const STRAIGHT: Guid = Guid(0x3B16811B, 0x6A43, 0x4EC9, [0xB7, 0x13, 0x3D, 0x5A, 0x0C, 0x13, 0xB9, 0x40]);
 
 /// The simple ways to write down dots, all but the last number of them.
 const fn dots(last: u8) -> Guid {
@@ -136,6 +139,12 @@ fn started<T>(work: impl FnOnce() -> T) -> T {
     done
 }
 
+/// For work with many pictures on this thread. What Windows reads them with stays loaded until it is over, and is not
+/// fetched again for every single one, which takes longer than most pictures.
+pub fn many_pictures<T>(work: impl FnOnce() -> T) -> T {
+    started(work)
+}
+
 /// How big a picture is as it is written, and the colours it means. None if Windows cannot read this kind.
 pub fn picture_about(file: &[u8]) -> Option<Made> {
     // SAFETY: COM is started.
@@ -153,6 +162,70 @@ pub fn picture_as(file: &[u8], page: u32, shape: Shape, up: u16, go_on: &dyn Fn(
 pub fn picture_small(file: &[u8], up: u16, most: u32, good: f32, go_on: &dyn Fn() -> bool) -> Option<Made> {
     // SAFETY: COM is started.
     started(|| unsafe { made(file, 0, Shape::Jpg, up, (most, good), go_on) })
+}
+
+/// The same photo with an eighth, a quarter or half of its dots each way, read like that from the start. That is many
+/// times faster than to read all of them first, and only a JPEG can do it. None if it cannot.
+///
+/// # Safety
+/// COM has to be started on this thread.
+unsafe fn fewer(open: &Open, most: u32) -> Option<(Shared, u32, u32)> {
+    if open.form != BGR {
+        return None;
+    }
+    // SAFETY: slots and forms as documented. The space for the dots has its true length, and the picture made from it
+    // keeps a copy of its own.
+    unsafe {
+        let mut object = null_mut();
+        let straight = Shared::take(call!(open.frame.0, 0, (*const Guid, *mut Object) -> i32, &STRAIGHT, &mut object), object)?;
+        // Some more dots than asked for, so that the last step still has something to even out.
+        let part = [8, 4, 2].into_iter().find(|part| open.wide.max(open.high) / part >= most + most / 2)?;
+        let (mut wide, mut high) = (open.wide.div_ceil(part), open.high.div_ceil(part));
+        if call!(straight.0, 4, (*mut u32, *mut u32) -> i32, &mut wide, &mut high) < 0 || wide.max(high) < most || wide >= open.wide || high == 0 || wide == 0 {
+            return None;
+        }
+        let mut form = BGR;
+        if call!(straight.0, 5, (*mut Guid) -> i32, &mut form) < 0 || form != BGR {
+            return None;
+        }
+        let line = (wide * 3).next_multiple_of(4);
+        let mut dots = vec![0u8; line as usize * high as usize];
+        let long = u32::try_from(dots.len()).ok()?;
+        if call!(straight.0, 3, (*const [i32; 4], u32, u32, *const Guid, u32, u32, u32, *mut u8) -> i32, null(), wide, high, &form, 0, line, long, dots.as_mut_ptr()) < 0 {
+            return None;
+        }
+        let mut object = null_mut();
+        let made = call!(open.factory.0, 20, (u32, u32, *const Guid, u32, u32, *const u8, *mut Object) -> i32, wide, high, &BGR, line, long, dots.as_ptr(), &mut object);
+        Some((Shared::take(made, object)?, wide, high))
+    }
+}
+
+/// The dots of a photo, its right side up, to count them. Its longer side is no longer than `most`.
+pub fn picture_seen(file: &[u8], up: u16, most: u32) -> Option<Seen> {
+    // SAFETY: COM is started, and the space for the dots has its true length.
+    started(|| unsafe {
+        let mut open = open(file, 0)?;
+        let whole = (open.wide, open.high);
+        // Only for a small look: how sharp it is has to be told from all of its dots.
+        if most <= 400 && let Some(less) = fewer(&open, most) {
+            (open.frame, open.wide, open.high) = less;
+        }
+        let (source, wide, high) = readied(&open, &BGR, up, most)?;
+        let line = (wide * 3).next_multiple_of(4);
+        let mut dots = vec![0u8; line as usize * high as usize];
+        let long = u32::try_from(dots.len()).ok()?;
+        if call!(source.0, 7, (*const [i32; 4], u32, u32, *mut u8) -> i32, null(), line, long, dots.as_mut_ptr()) < 0 {
+            return None;
+        }
+        // Without the empty end of each line.
+        if line != wide * 3 {
+            for y in 1..high as usize {
+                dots.copy_within(y * line as usize..y * line as usize + wide as usize * 3, y * wide as usize * 3);
+            }
+            dots.truncate(wide as usize * high as usize * 3);
+        }
+        Some(Seen { wide, high, full: if up >= 5 { (whole.1, whole.0) } else { whole }, dots })
+    })
 }
 
 /// The dots of a photo for the screen, its right side up. Its longer side is no longer than `most`. Nothing is written

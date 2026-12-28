@@ -86,12 +86,50 @@ fn has(text: &[u8], word: &[u8]) -> bool {
 
 /// Whether every one of the words is somewhere in the file. None if it could not be read.
 pub fn holds(file: &Path, how: How, words: &[Vec<u8>]) -> Option<bool> {
-    let text = match how {
+    let text = simple(&text_of(file, how, false)?);
+    Some(words.iter().all(|word| has(&text, word)))
+}
+
+/// Every word of a file, to compare it with another one. A sheet is read cell by cell, as people see it.
+pub fn whole(file: &Path, how: How) -> Option<String> {
+    text_of(file, how, true)
+}
+
+/// What stands in the cells of a sheet. Words stand in a list of their own, and the cells only have their numbers.
+fn cells(sheet: &str, shared: &[String], out: &mut String) {
+    for cell in sheet.split("<c").skip(1).filter(|c| c.starts_with([' ', '>'])) {
+        let Some((mark, rest)) = cell.split_once('>') else { continue };
+        if mark.ends_with('/') {
+            continue; // an empty one
+        }
+        let inside = rest.split("</c>").next().unwrap_or("");
+        let value = inside.split_once("<v>").map_or("", |v| v.1.split("</v>").next().unwrap_or(""));
+        if mark.contains("t=\"s\"") {
+            out.push_str(value.trim().parse::<usize>().ok().and_then(|n| shared.get(n)).map_or("", String::as_str));
+        } else if value.is_empty() {
+            strip(inside, out);
+        } else {
+            letters(value, out);
+        }
+        out.push(' ');
+    }
+}
+
+fn text_of(file: &Path, how: How, by_cell: bool) -> Option<String> {
+    Some(match how {
         How::Text => decode(&fs::read(file).ok()?),
         How::Document if is_zip(file)? => {
             let zip = Zip::open(file).ok()?;
             let mut all = String::new();
-            for part in zip.all.iter().filter(|p| !p.folder) {
+            let mut shared = Vec::new();
+            let list = |p: &crate::zip::Packed| matches!(&p.path[..], [a, b] if a == "xl" && b == "sharedStrings.xml");
+            let sheet = |p: &crate::zip::Packed| matches!(&p.path[..], [a, b, c] if a == "xl" && b == "worksheets" && c.ends_with(".xml"));
+            let mut parts: Vec<_> = zip.all.iter().filter(|p| !p.folder).collect();
+            if by_cell {
+                // The list of words is needed before the cells.
+                parts.sort_by_key(|p| !list(p));
+            }
+            for part in parts {
                 let read = part_of(&part.path);
                 if read == Part::Nothing {
                     continue;
@@ -103,6 +141,15 @@ pub fn holds(file: &Path, how: How, words: &[Vec<u8>]) -> Option<bool> {
                 };
                 if zip.unpack(part, &mut bytes, more).is_ok() {
                     match read {
+                        _ if by_cell && list(part) => {
+                            let text = decode(&bytes);
+                            shared = text.split("<si>").skip(1).map(|one| {
+                                let mut words = String::new();
+                                strip(one.split("</si>").next().unwrap_or(""), &mut words);
+                                words
+                            }).collect();
+                        }
+                        _ if by_cell && sheet(part) => cells(&decode(&bytes), &shared, &mut all),
                         Part::Apple => office::apple(&bytes, &mut all),
                         Part::Loose => office::loose(&bytes, &mut all),
                         Part::Page => said(&String::from_utf8_lossy(&bytes), "UnicodeString=\"", &mut all),
@@ -114,9 +161,7 @@ pub fn holds(file: &Path, how: How, words: &[Vec<u8>]) -> Option<bool> {
             all
         }
         How::Document => document(&fs::read(file).ok()?, file, usize::MAX)?.0,
-    };
-    let text = simple(&text);
-    Some(words.iter().all(|word| has(&text, word)))
+    })
 }
 
 /// Whether it is a document made of many files. None if it cannot be read at all.
@@ -430,6 +475,14 @@ mod tests {
         let mut out = String::new();
         strip(r#"<w:p><w:r><w:t>Gar</w:t></w:r><w:r><w:t xml:space="preserve">den &amp; caf&#233;</w:t></w:r></w:p><w:p/><b>& so</b> <broken"#, &mut out);
         assert_eq!(out.split_whitespace().collect::<Vec<_>>(), ["Garden", "&", "café", "&", "so"]);
+    }
+
+    #[test]
+    fn what_stands_in_cells() {
+        let mut out = String::new();
+        let shared = ["Rent", "Food & drink"].map(String::from);
+        cells(r#"<cols><col min="1"/></cols><sheetData><row r="1"><c r="A1" t="s"><v>1</v></c><c r="B1" s="2"/><c r="C1"><f>SUM(A1)</f><v>12.5</v></c></row><row><c r="A2" t="s"><v>0</v></c><c><v>7</v></c><c r="B2" t="inlineStr"><is><t>by hand</t></is></c><c r="C2" t="s"><v>9</v></c></row></sheetData>"#, &shared, &mut out);
+        assert_eq!(out.split_whitespace().collect::<Vec<_>>(), ["Food", "&", "drink", "12.5", "Rent", "7", "by", "hand"]);
     }
 
     #[test]

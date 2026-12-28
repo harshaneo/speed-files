@@ -3,6 +3,8 @@
 //! Moving, copying, renaming and deleting are asked for in `hands.rs`, and done by the part called `change`, by its rules.
 #![windows_subsystem = "windows"]
 
+mod alike;
+mod best;
 mod about;
 mod auto;
 mod automate;
@@ -765,7 +767,7 @@ impl Files {
         if pane.place == Place::JustUsed {
             pane.sort = Sort::Newest;
         }
-        if let Place::Biggest(_) | Place::Twice(_) = pane.place {
+        if let Place::Biggest(_) | Place::Twice(_) | Place::Best(_) = pane.place {
             pane.sort = Sort::Biggest;
         }
         if let Place::Hollow(_) = pane.place {
@@ -1828,6 +1830,7 @@ impl Files {
             (key::F5, _) => {
                 self.view.elsewhere.refresh();
                 self.view.twice.forget();
+                self.view.best.forget();
                 self.look_again();
                 self.stale = true;
             }
@@ -2656,6 +2659,56 @@ mod tests {
         std::fs::remove_file(room.join("a/pic.jpg")).unwrap();
         shelf.look_now(&[wide(room.join("a").to_str().unwrap()), wide(room.join("b").to_str().unwrap())]);
         assert_eq!(show(&mut pane).0, ["pic.jpg", "pic 2.jpg"]);
+        drop(shelf);
+        std::fs::remove_dir_all(&room).unwrap();
+    }
+
+    #[test]
+    fn which_is_the_best_one() {
+        use best::tests::{rich, scene};
+        let room = std::env::temp_dir().join(format!("speed-files-test-best-{}", std::process::id()));
+        std::fs::create_dir_all(room.join("b")).unwrap();
+        let story = "The old boat lay on the sand all winter and nobody came to look at it until the first warm day when two children found a letter under the seat and ran home with it as fast as they could";
+        for (name, bytes) in [
+            ("b/sea shaken.bmp", scene(1, 9, 0, 1.0)),
+            ("sea.bmp", scene(1, 0, 0, 1.0)),
+            ("garden.bmp", scene(2, 0, 0, 1.0)),
+            ("b/story draft.rtf", rich(story)),
+            ("story.rtf", rich(&format!("{story}. Their mother read it twice and then she put on her coat and went down to the harbour without a word"))),
+        ] {
+            std::fs::write(room.join(name), bytes).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let shelf = Shelf::open(Some(vec![room.to_str().unwrap().into()]), None, || {});
+        let view = View::new(kept::Wishes::default(), || {});
+        let mut pane = Pane::new(Place::Best(Vec::new()));
+        let show = |pane: &mut Pane| {
+            let index = shelf.index.read().unwrap();
+            pane.refresh(&shelf, &index, &view);
+            pane.page.rows.iter().map(|r| (String::from_utf16_lossy(&page::name(&index, r.id)), page::what(&pane.page, &index, *r), pane.page.why[&r.id].extra)).collect::<Vec<_>>()
+        };
+        let since = Instant::now();
+        while !pane.page.about.ends_with("comes first.") {
+            assert!(since.elapsed().as_secs() < 60, "never done: {}", pane.page.about);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            show(&mut pane);
+        }
+        let is = |all: &[(&str, &str, bool)]| all.iter().map(|a| (a.0.to_string(), a.1.to_string(), a.2)).collect::<Vec<_>>();
+        let sea = [("sea.bmp", "Best: the sharpest", false), ("sea shaken.bmp", "Blurred", true)];
+        let mut all = show(&mut pane);
+        all.sort_by_key(|a| !a.0.starts_with("sea"));
+        assert_eq!(all, is(&[sea[0], sea[1], ("story.rtf", "Best: newest, has it all", false), ("story draft.rtf", "The best one has it all", true)]));
+        assert_eq!(pane.page.about, "There is more than one version of 1 photo and 1 document. The best one comes first.");
+        let mut groups: Vec<_> = pane.page.groups.iter().map(|g| g.name.clone()).collect();
+        groups.sort();
+        assert_eq!(groups, ["sea.bmp, 2 photos", "story.rtf, 2 versions"]);
+        pane.filter.kind = Some(page::Sought::Photo);
+        assert_eq!(show(&mut pane), is(&sea));
+        // The best one is gone, so there is nothing left to compare the other one with.
+        std::fs::remove_file(room.join("sea.bmp")).unwrap();
+        shelf.look_now(&[wide(room.to_str().unwrap())]);
+        view.best.forget();
+        assert!(show(&mut pane).iter().all(|a| !a.0.starts_with("sea")));
         drop(shelf);
         std::fs::remove_dir_all(&room).unwrap();
     }

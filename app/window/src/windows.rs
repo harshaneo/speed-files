@@ -256,7 +256,7 @@ mod reader;
 
 #[path = "photo/windows.rs"]
 mod photo;
-pub use photo::{picture_about, picture_as, picture_small};
+pub use photo::{picture_about, picture_as, picture_seen, picture_small, many_pictures};
 use photo::picture_dots;
 
 #[path = "film/windows.rs"]
