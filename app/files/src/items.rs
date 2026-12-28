@@ -26,7 +26,7 @@ fn ways(pane: &Pane, i: usize) -> [Buttons; 3] {
     let page = &pane.page;
     let (mut sorts, mut shapes, mut more) = (Vec::new(), Vec::new(), Vec::new());
     // What starts like a typed address stands by its name.
-    let gone = matches!(pane.place, Place::Gone(_)) || matches!(pane.place, Place::Versions(_)) && !pane.finding();
+    let gone = matches!(pane.place, Place::Gone(_)) || matches!(pane.place, Place::Versions(_) | Place::Happened(_)) && !pane.finding();
     if page.body == Body::List && !gone && (!matches!(pane.place, Place::Grown(_)) || pane.finding()) && (page.sifts || !pane.finding()) {
         let now = pane.sorted_by();
         if pane.finding() {
@@ -51,6 +51,12 @@ fn ways(pane: &Pane, i: usize) -> [Buttons; 3] {
         more.push(("What this page remembers".into(), Act::For(i, Do::Memory), false));
         more.push(("The safety net".into(), Act::For(i, Do::Net), false));
         more.push(("Look further back".into(), Act::For(i, Do::Further), false));
+    }
+    if matches!(pane.place, Place::Happened(_)) && !pane.finding() {
+        let filter = pane.filter;
+        more.push((SOUGHT.iter().find(|k| k.0 == filter.kind).map_or("", |k| k.1).into(), Act::Sift(i, 0), filter.kind.is_some()));
+        more.push((SINCE.iter().find(|t| t.0 == filter.time).map_or("", |t| t.1).into(), Act::Sift(i, 1), filter.time.is_some()));
+        more.push((crate::happened::HOW.into(), Act::For(i, Do::AboutHappened), false));
     }
     if matches!(pane.place, Place::Grown(_)) && !pane.finding() {
         let time = pane.filter.time;
@@ -445,7 +451,7 @@ fn item(s: &mut Scene, pane: &Pane, i: usize, n: usize, r: Rect, aside: bool, pi
     let when = match page.extra(n) {
         Some(extra) => extra.gone.as_ref().map_or(String::new(), |g| say::when(g.seen, s.today)),
         None if row.drive.is_some() => String::new(),
-        None => say::when(e.time, s.today),
+        None => say::when(pane.page.news.get(&row.id).map_or(e.time, |new| new.time), s.today),
     };
     let label = page.labels.get(&row.id).map_or(String::new(), |&n| format!("{} label", kinds::label(n).name.to_lowercase()));
     let facts = [&what[..], &size, &when, &label, if hidden { "hidden" } else { "" }].into_iter().filter(|f| !f.is_empty()).fold(plain(&name), |all, fact| format!("{all}, {fact}"));
@@ -529,7 +535,8 @@ fn as_line(s: &mut Scene, pane: &Pane, n: usize, r: Rect, name: &[u16], look: Lo
     let room = right - x;
     // The columns stand under each other, and leave when the names need the room.
     // For what is gone the kind is where it is now, and matters most.
-    let gone = matches!(pane.place, Place::Gone(_)) || row.extra.is_none() && pane.page.why.contains_key(&row.id);
+    let news = matches!(pane.place, Place::Happened(_)) && !pane.finding();
+    let gone = news || matches!(pane.place, Place::Gone(_)) || row.extra.is_none() && pane.page.why.contains_key(&row.id);
     let older = pane.page.extra(n).is_some_and(|e| e.version.is_some());
     let (kind, date, size) = if gone { ((room * 0.42).min(420.0), 96.0, 76.0) } else if older { (190.0, 0.0, 76.0) } else { (if pane.page.spread { 130.0 } else { 100.0 }, 134.0, 76.0) };
     let shows = |least: f32| room - least >= if gone { 130.0 } else { 170.0 };
@@ -558,8 +565,11 @@ fn as_line(s: &mut Scene, pane: &Pane, n: usize, r: Rect, name: &[u16], look: Lo
             end -= size + BETWEEN;
         }
         if has_date && !older {
-            let time = pane.page.extra(n).map_or(s.index.get(row.id).time, |extra| extra.gone.as_ref().map_or(0, |g| g.seen));
-            write(s, &say::short(time, s.today), end - date, date, false);
+            let time = match pane.page.extra(n) {
+                Some(extra) => extra.gone.as_ref().map_or(0, |g| g.seen),
+                None => pane.page.news.get(&row.id).map_or(s.index.get(row.id).time, |new| new.time),
+            };
+            write(s, &if news { say::clock(time, s.today) } else { say::short(time, s.today) }, end - date, date, false);
             end -= date + BETWEEN;
         }
         if has_kind {
@@ -587,7 +597,7 @@ fn as_big(s: &mut Scene, pane: &Pane, n: usize, r: Rect, name: &[u16], look: Loo
     }
     // Why it is the best, or is not, takes the place of the second line.
     let row = pane.page.rows[n];
-    let why = row.extra.is_none() && pane.page.why.contains_key(&row.id);
+    let why = row.extra.is_none() && (pane.page.why.contains_key(&row.id) || pane.page.news.contains_key(&row.id));
     let lines = if drive || why { 1 } else { 2 };
     let (words, top) = write_name(s, pane, name, NAME, (x, y), (place.w - 26.0, lines), look, None);
     if why {

@@ -11,6 +11,7 @@ use crate::clean::CLEAN;
 use crate::phone::SEND;
 use crate::grow::{FILLED, GREW};
 use crate::best::WHICH;
+use crate::happened::HAPPENED;
 use crate::page::{Body, HOW_FAR, Place, SINCE, SIZES, SOUGHT, Since, Sought, WENT, WHERE};
 use crate::kinds::{self, Icon, Kind};
 use crate::items::SLOW;
@@ -193,6 +194,9 @@ pub enum Do {
     /// What went away, in the same way, or from the whole PC.
     Gone,
     AllGone,
+    /// Everything that happened in it, and how that is known.
+    Happened,
+    AboutHappened,
     /// About one thing that went: out of the recycle bin with it, and yes to that. To where it is now, to where it was,
     /// and its old address.
     PutBack,
@@ -1462,7 +1466,16 @@ impl Files {
                     Place::Home => add(AUTOMATIONS, "", Do::Automate),
                     _ => {}
                 }
+                if matches!(pane.place, Place::At(_)) {
+                    add(HAPPENED, "", Do::Happened);
+                }
                 add(WENT, "", Do::Gone);
+            }
+            if matches!(pane.place, Place::Happened(_)) && !pane.finding() {
+                add(crate::happened::HOW, "", Do::AboutHappened);
+                if self.view.diary.is_on() {
+                    add("Look further back", "", Do::Further);
+                }
             }
             if matches!(pane.place, Place::Gone(_)) {
                 add("What this page remembers", "", Do::Memory);
@@ -1509,6 +1522,9 @@ impl Files {
                 add(filled(one), "", Do::Grown);
             }
             add("Biggest files", "", Do::Biggest);
+            if one.is_some() {
+                add(HAPPENED, "", Do::Happened);
+            }
         }
         if let Some(one) = one.filter(|p| folder && from.is_none() && can_be_tidy(self, p)) {
             add(if self.is_tidy(one) { KEPT_TIDY } else { TIDY }, "", Do::Tidy);
@@ -1768,6 +1784,7 @@ impl Files {
             items.push(("Files you have twice".into(), "", Do::Twice));
             items.push((WHICH.into(), "", Do::Best));
             items.push(("Empty folders".into(), "", Do::Hollow));
+            items.push((HAPPENED.into(), "", Do::Happened));
             items.push((WENT.into(), "", Do::Gone));
         }
         if !is_phone(&path) {
@@ -2603,6 +2620,15 @@ impl Files {
                 self.go(Place::Gone(at));
             }
             Do::AllGone => self.go(Place::Gone(Vec::new())),
+            Do::Happened => {
+                let at = match (&what[..], &self.pane().place) {
+                    ([one], _) => one.clone(),
+                    (_, Place::At(at)) => at.clone(),
+                    _ => return,
+                };
+                self.go(Place::Happened(at));
+            }
+            Do::AboutHappened => self.open_talk(Talk::Own(Box::new(crate::happened::Known))),
             Do::Older => {
                 let gone = self.pane().gone(&what).map(|g| g.path.clone());
                 if let Some(at) = gone.or(what.into_iter().next()) {
@@ -2810,7 +2836,7 @@ impl Files {
         // Nobody may be in there, and least of all we.
         let on_it = |at: &Path| at.starts_with(&[letter as u16, 58]);
         let there = |place: &Place| match place {
-            Place::At(at) | Place::Biggest(at) | Place::Twice(at) | Place::Best(at) | Place::Hollow(at) | Place::Gone(at) | Place::Grown(at) | Place::Zip(at, _) => on_it(at),
+            Place::At(at) | Place::Biggest(at) | Place::Twice(at) | Place::Best(at) | Place::Hollow(at) | Place::Gone(at) | Place::Happened(at) | Place::Grown(at) | Place::Zip(at, _) => on_it(at),
             Place::Compare(a, b, _) => on_it(a) || on_it(b),
             Place::Versions(at) => on_it(at),
             Place::Home | Place::JustUsed | Place::Label(_) => false,
@@ -3142,7 +3168,7 @@ impl Files {
             for pane in self.tabs.iter_mut().chain(self.shut.iter_mut().map(|s| &mut s.1)).flat_map(|t| t.panes.iter_mut().chain(t.spare.iter_mut())) {
                 for place in [&mut pane.place].into_iter().chain(pane.back.iter_mut().chain(pane.ahead.iter_mut()).map(|s| &mut s.place)) {
                     let ways = match place {
-                        Place::At(at) | Place::Biggest(at) | Place::Twice(at) | Place::Best(at) | Place::Hollow(at) | Place::Gone(at) | Place::Grown(at) | Place::Versions(at) | Place::Zip(at, _) => vec![at],
+                        Place::At(at) | Place::Biggest(at) | Place::Twice(at) | Place::Best(at) | Place::Hollow(at) | Place::Gone(at) | Place::Happened(at) | Place::Grown(at) | Place::Versions(at) | Place::Zip(at, _) => vec![at],
                         Place::Compare(a, b, _) => vec![a, b],
                         Place::Home | Place::JustUsed | Place::Label(_) => vec![],
                     };

@@ -2,6 +2,7 @@
 
 use crate::compare::{self, Compare, Which};
 use crate::diary::{Diary, Gone, Seen};
+use crate::happened::{self, Happened};
 use crate::net::{Net, homes};
 use crate::older::{self, Older};
 use crate::versions::Versions;
@@ -52,6 +53,8 @@ pub enum Place {
     Hollow(Vec<u16>),
     /// What went away from a drive or folder, and where it is now, in the same way.
     Gone(Vec<u16>),
+    /// What came, was changed and left in this drive or folder.
+    Happened(Vec<u16>),
     /// What grew in the last days, in the same way.
     Grown(Vec<u16>),
     /// All versions of the document at this path.
@@ -204,6 +207,7 @@ pub struct View {
     pub twice: Twice,
     pub best: Finder,
     pub compare: Compare,
+    pub happened: Happened,
     pub diary: Diary,
     pub net: Net,
     pub versions: Versions,
@@ -215,7 +219,7 @@ impl View {
     pub fn new(wishes: crate::kept::Wishes, tell: impl Fn() + Copy + Send + Sync + 'static) -> View {
         let crate::kept::Wishes { hidden, pins, shapes, labels, searches, forgets, net, .. } = wishes;
         let (net, versions) = (Net::new(net, pins.clone()), Versions::new(pins.clone()));
-        View { hidden, pins, shapes, labels, searches, elsewhere: Elsewhere::new(tell), inside: Inside::new(tell), twice: Twice::new(tell), best: Finder::new(tell), compare: Compare::new(tell), diary: Diary::new(!forgets), net, versions, origins: Origins::new(!forgets), growth: Growth::new(!forgets) }
+        View { hidden, pins, shapes, labels, searches, elsewhere: Elsewhere::new(tell), inside: Inside::new(tell), twice: Twice::new(tell), best: Finder::new(tell), compare: Compare::new(tell), happened: Happened::new(tell), diary: Diary::new(!forgets), net, versions, origins: Origins::new(!forgets), growth: Growth::new(!forgets) }
     }
 }
 
@@ -307,7 +311,7 @@ pub struct Extra {
 }
 
 impl Extra {
-    fn gone(gone: &Gone) -> Extra {
+    pub fn gone(gone: &Gone) -> Extra {
         let name = name_of(&gone.path).to_vec();
         let icon = if gone.folder { kinds::folder(None, false, false, true) } else { kinds::file(kinds::kind(&String::from_utf16_lossy(&name))) };
         let size = if gone.size > 0 { say::size(gone.size) } else { String::new() };
@@ -388,6 +392,10 @@ pub struct Page {
     pub grown: HashMap<Id, String>,
     /// Why a row is the best one or is not. That is said in place of what kind it is.
     pub why: HashMap<Id, Why>,
+    /// What happened to a row last. That is said in the same place.
+    pub news: HashMap<Id, happened::News>,
+    /// The same as above for what happened in a folder.
+    pub events: Option<Arc<happened::Look>>,
 }
 
 impl Default for Page {
@@ -420,6 +428,8 @@ impl Default for Page {
             labels: HashMap::new(),
             grown: HashMap::new(),
             why: HashMap::new(),
+            news: HashMap::new(),
+            events: None,
         }
     }
 }
@@ -452,7 +462,7 @@ impl Page {
 
     /// A search that has not come to its end.
     pub fn is_looking(&self) -> bool {
-        self.look.as_ref().is_some_and(|l| !l.far().2) || self.pairs.as_ref().is_some_and(|p| !matches!(p.far(), twice::Far::Over)) || self.best.as_ref().is_some_and(|b| b.far() != best::Far::Over) || self.compared.as_ref().is_some_and(|c| !c.is_over())
+        self.look.as_ref().is_some_and(|l| !l.far().2) || self.pairs.as_ref().is_some_and(|p| !matches!(p.far(), twice::Far::Over)) || self.best.as_ref().is_some_and(|b| b.far() != best::Far::Over) || self.compared.as_ref().is_some_and(|c| !c.is_over()) || self.events.as_ref().is_some_and(|e| !e.is_over())
     }
 
     /// One more row, that is in no list.
@@ -525,6 +535,7 @@ impl Maker<'_> {
             (Place::Best(_), _) => wide(best::WHICH),
             (Place::Hollow(_), _) => wide("Empty folders"),
             (Place::Gone(_), _) => wide(WENT),
+            (Place::Happened(_), _) => wide(happened::HAPPENED),
             (Place::Versions(at), _) => [&wide("Versions of ")[..], name_of(at)].concat(),
             (Place::Grown(at), _) => wide(if at.len() > 2 { grow::GREW } else { grow::FILLED }),
             (Place::Label(n), _) => wide(kinds::label(*n).name),
@@ -982,7 +993,7 @@ pub fn make(shelf: &Arc<Shelf>, index: &Index, view: &View, place: &mut Place, t
     }
     // Where to look, if not everywhere.
     let within = match &*place {
-        Place::Biggest(at) | Place::Twice(at) | Place::Best(at) | Place::Hollow(at) | Place::Gone(at) | Place::Grown(at) => index.lookup(at).filter(|_| !at.is_empty()),
+        Place::Biggest(at) | Place::Twice(at) | Place::Best(at) | Place::Hollow(at) | Place::Gone(at) | Place::Happened(at) | Place::Grown(at) => index.lookup(at).filter(|_| !at.is_empty()),
         _ => id.filter(|_| filter.here && typed.is_some()),
     };
     let only = |id: Id, e: &Entry| e.time >= since && e.size >= filter.size && within.is_none_or(|folder| index.is_within(id, folder)) && filter.fits_kind(std::str::from_utf8(index.name(id)).unwrap_or(""), e.is(FOLDER));
@@ -1010,7 +1021,7 @@ pub fn make(shelf: &Arc<Shelf>, index: &Index, view: &View, place: &mut Place, t
                 page.way.push((maker.title(id), Place::At(up.to_vec())));
             }
         }
-        (Place::Biggest(at) | Place::Twice(at) | Place::Best(at) | Place::Hollow(at) | Place::Gone(at) | Place::Grown(at), _) => {
+        (Place::Biggest(at) | Place::Twice(at) | Place::Best(at) | Place::Hollow(at) | Place::Gone(at) | Place::Happened(at) | Place::Grown(at), _) => {
             page.way = within.map_or_else(Vec::new, |id| maker.way(id));
             page.way.push(within.map_or(home, |id| (maker.title(id), Place::At(at.clone()))));
         }
@@ -1222,6 +1233,14 @@ pub fn make(shelf: &Arc<Shelf>, index: &Index, view: &View, place: &mut Place, t
         }
     } else if let Place::Gone(at) = &*place {
         gone_page(&mut page, view, at, None);
+    } else if let Place::Happened(at) = &*place {
+        if within.is_none() {
+            page.body = Body::Empty(if counting || shelf.is_checking() { "Reading your drives." } else { "This folder is not there any more." });
+        } else {
+            let look = view.happened.get(shelf, happened::Asked { at: at.clone(), hidden: view.hidden });
+            happened::fill(&mut page, index, view, at, &look, filter);
+            page.events = Some(look);
+        }
     } else if let Place::Versions(at) = &*place {
         let file = index.lookup(at).filter(|&id| !index.get(id).is(FOLDER));
         let safe = file.is_none_or(|id| homes(shelf, index, &view.pins).iter().any(|&home| index.is_within(id, home)));
@@ -1530,8 +1549,8 @@ pub fn what(page: &Page, index: &Index, row: Row) -> String {
     if let Some(extra) = row.extra {
         return page.extras[extra].what.clone();
     }
-    if let Some(why) = page.why.get(&row.id) {
-        return why.says.clone();
+    if let Some(says) = page.why.get(&row.id).map(|w| &w.says).or_else(|| page.news.get(&row.id).map(|n| &n.says)) {
+        return says.clone();
     }
     let e = index.get(row.id);
     if page.spread {

@@ -28,6 +28,7 @@ mod fit;
 mod glance;
 mod grow;
 mod hands;
+mod happened;
 mod inside;
 mod kept;
 mod kinds;
@@ -824,7 +825,7 @@ impl Files {
         self.turn_to(pane);
         let now = ORDER.iter().position(|s| *s == self.me().lay.shape).unwrap_or(0);
         let next = if bigger { now + 1 } else { now.wrapping_sub(1) };
-        if let Some(shape) = ORDER.get(next).filter(|s| **s != Shape::One || (self.me().page.body == page::Body::List && !matches!(self.me().place, Place::Gone(_) | Place::Versions(_)))) {
+        if let Some(shape) = ORDER.get(next).filter(|s| **s != Shape::One || (self.me().page.body == page::Body::List && !matches!(self.me().place, Place::Gone(_) | Place::Happened(_) | Place::Versions(_)))) {
             self.act(Act::Shape(pane, *shape), Held::default());
         }
         self.window.redraw();

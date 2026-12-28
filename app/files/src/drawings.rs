@@ -53,6 +53,8 @@ pub const HOLLOW: Drawing = &[(AMBER, "M4 9h20l6 7h30v41H4z"), (WHITE, "M10 27h4
 pub const COMPARE: Drawing = &[(AMBER, "M2 6h13l4 5h21v20H2z"), (YELLOW, "M0 17h42l-2.5 18H2.5z"), (GREEN, "M26 31h13l4 5h21v20H26z"), (LEAF, "M22 42h42l-2.5 18H24.5z")];
 /// A sheet that only a question is left of.
 pub const GONE: Drawing = &[(0xD3E2FB, "M12 4h28l14 14v42H12z"), (0x93B2E4, "M40 4l14 14H40z"), (BLUE, "M22 31a10 10 0 1 1 12.5 9.7V46h-5V36.5h2.5a5 5 0 1 0-5-5.5zM29.5 49h5v5h-5z")];
+/// The sheet of a calendar, with days on which something came, changed or left.
+pub const HAPPENED: Drawing = &[(0xD3E2FB, "M6 10h52v50H6z"), (RED, "M6 8h52v14H6z"), (SLATE, "M16 2h6v12h-6zM42 2h6v12h-6z"), (GREEN, "M13 28h10v10H13z"), (BLUE, "M27 28h10v10H27z"), (0x93B2E4, "M41 28h10v10H41zM27 43h10v10H27z"), (0x93B2E4, "M13 43h10v10H13z"), (ORANGE, "M41 43h10v10H41z")];
 /// A sheet with a clock on it, for how it was before.
 pub const OLDER: Drawing = &[(0xD3E2FB, "M8 2h28l14 14v42H8z"), (0x93B2E4, "M36 2l14 14H36z"), (BLUE, "M26 44a17 17 0 1 1 34 0a17 17 0 1 1-34 0z"), (WHITE, "M31 44a12 12 0 1 1 24 0a12 12 0 1 1-24 0z"), (DEEP, "M41 35h4v8.5l6 3.6-2 3.4-8-4.8z")];
 /// A paper label with a hole for the string, in every colour there is.
@@ -190,6 +192,7 @@ pub mod sign {
     pub const TWICE: Drawing = &[(ORANGE, "M0 4h11v16H0zM13 4h11v16H13z"), (WHITE, "M2.5 7.5h6V10h-6zM2.5 12h6v2.5h-6zM15.5 7.5h6V10h-6zM15.5 12h6v2.5h-6z")];
     pub const BEST: Drawing = &[(YELLOW, "M5 1h14v9a7 7 0 0 1-14 0z"), (ORANGE, "M0 3h4v3a4 4 0 0 0 1.5 3l.8 2.5A7 7 0 0 1 0 5zM24 3h-4v3a4 4 0 0 1-1.500 3l-.8 2.500A7 7 0 0 0 24 5zM10.500 16h3v4h-3z"), (SLATE, "M6 20h12v4H6z")];
     pub const WHERE_TO: Drawing = &[(AMBER, "M1 3h8.5l2 3H23v16H1z"), (WHITE, "M8 8h8.5v6.5h-3v1.5h-3v-4h3V10.5H8zM10.5 17.5h3v2.5h-3z")];
+    pub const HAPPENED: Drawing = &[(PALE, "M1 5h22v18H1z"), (RED, "M1 3h22v6H1z"), (SLATE, "M5 0h3v5H5zM16 0h3v5h-3z"), (GREEN, "M4 11.5h4v4H4z"), (BLUE, "M10 11.5h4v4h-4z"), (ORANGE, "M16 17h4v4h-4z")];
     pub const NET: Drawing = &[(RED, "M1 12a11 11 0 1 1 22 0a11 11 0 1 1-22 0zM7 12a5 5 0 1 0 10 0a5 5 0 1 0-10 0z"), (SILVER, "M10 1.2h4v6.3h-4zM10 16.5h4v6.3h-4zM1.2 10h6.3v4H1.2zM16.5 10h6.3v4h-6.3z")];
     pub const STICK: Drawing = &[(STEEL, "M7 0h10v8H7z"), (SLATE, "M9 3h2v2.5H9zM13 3h2v2.5h-2z"), (BLUE, "M4 8h16v16H4z"), (WHITE, "M8.5 12h7v3h-7z")];
     pub const PHONE: Drawing = &[(SLATE, "M5 0h14v24H5z"), (SKY, "M7.5 3h9v16h-9z"), (WHITE, "M10.5 20.5h3v2h-3z")];

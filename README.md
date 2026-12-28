@@ -13,7 +13,7 @@
 
 On the left it asks **What do you want to do?** and offers what fits the thing you picked. Your folders and drives are right below. Your files are in the middle, and a look inside the one you picked is on the right. Everything stays in its place, so you never have to search for a button.
 
-It is one small file of about 5 MB. Nothing gets installed, it has no ads and no account, and it does not send anything over the internet.
+It is one small file of less than 6 MB. Nothing gets installed, it has no ads and no account, and it does not send anything over the internet.
 
 > **This is an alpha version.** It moves, renames and deletes real files. Please try it on files you have a copy of.
 
@@ -67,6 +67,14 @@ Right-click beside your files and choose **Where did it go?** You see what was m
 It works by giving each file a second name in a hidden folder on the same drive. That takes no extra room. But a file you delete only frees its room when the net lets go of it: after 30 days, when the drive is nearly full, or when you say so.
 
 **Look further back** reads the list that Windows itself keeps of changes on your drives. Windows asks you for an administrator's yes. How far back it goes is different for every drive, from an hour to months.
+
+### What happened here?
+
+Right-click a folder, or beside your files, and choose **What happened here?** You see what came, what was changed and what left, day by day, with the newest on top. It says where things came from, if that is known: another folder, a website, a zip or your phone. A folder you copied with everything in it is one line.
+
+![The page What happened here? for a folder called Bakery. Today a document got another name, a list was moved to Archive, a drawing came from Downloads, and one file is new. Yesterday a price list was changed and a contract came.](pictures/what-happened.png)
+
+It uses what Windows and your drives keep anyway, so nothing new is written down for it. **How is this known?** on that page says where each answer comes from. Of several changes to a file only the last one shows. When something was moved is known for hours on a busy drive and for months on a quiet one. Nobody can tell from it who did it.
 
 ### Where is this from?
 
@@ -315,6 +323,7 @@ The crash file says where in the code it broke. It does not hold the names of yo
 - videos straight from a phone, and HEVC, MKV, AVI and WMV videos. We cut and shrank only videos we made ourselves
 - **Older versions** with real Word and Excel files, over many days, and with OneDrive. We tried it with files we made ourselves
 - **Which is the best one?** with somebody's real photos and documents, looked at one by one. We tried it with files we made ourselves. On a real PC we only measured how long it takes
+- **What happened here?** on somebody's own folders, looked at line by line, and on drives in a network. We tried it with files we made ourselves. On a real PC we only measured how long it takes
 - very big vaults, vaults on a USB drive or in OneDrive, and changing a document from a vault in a real app such as Word. We changed it with a small program
 - HEIC and WebP photos, with Microsoft's extensions for them
 - **Clean up** where Windows asks for permission, and emptying the recycle bin with it

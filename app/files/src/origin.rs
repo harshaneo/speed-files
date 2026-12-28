@@ -163,6 +163,25 @@ impl Book {
     }
 }
 
+/// Something that we brought to where it is.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Came {
+    pub to: Path,
+    pub how: How,
+    pub from: Path,
+    pub time: u64,
+}
+
+/// What we brought into this folder on the drive `home`, the oldest first.
+pub fn came_into(folder: &[u16], home: u32) -> Vec<Came> {
+    Book::load().notes.into_iter().filter(|n| n.home == home && n.to.len() > folder.len() && is_in(&n.to, folder)).map(|n| Came { to: n.to, how: n.how, from: n.from, time: n.time }).collect()
+}
+
+/// The website a download is from. It opens the file for that, but reads nothing of what is in it.
+pub fn website(path: &[u16]) -> Option<String> {
+    Web::of(path)?.site()
+}
+
 /// Only one of us writes at a time.
 static WRITING: Mutex<()> = Mutex::new(());
 

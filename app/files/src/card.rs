@@ -119,6 +119,7 @@ pub fn icon_of_place(pane: &Pane, index: &Index) -> Icon {
         Place::Best(_) => kinds::BEST,
         Place::Hollow(_) => kinds::HOLLOW,
         Place::Gone(_) => kinds::GONE,
+        Place::Happened(_) => kinds::HAPPENED,
         Place::Grown(_) => kinds::BIGGEST,
         Place::Versions(_) => kinds::OLDER,
         Place::Label(n) => kinds::label(*n).icon,
@@ -254,6 +255,11 @@ impl Files {
                 }
                 card.facts.push(("Holds", holds));
             }
+            if let Some(news) = page.news.get(&row.id) {
+                card.facts.push(("Happened", upper(&news.says)));
+                card.facts.push(("When", upper(&say::when(news.time, today))));
+                card.facts.extend(news.made.iter().map(|made| ("Made here", upper(made))));
+            }
             if let Some(why) = page.why.get(&row.id) {
                 card.facts.push((if why.best { "The best" } else { "Next to the best" }, why.says.strip_prefix("Best: ").map_or_else(|| why.says.clone(), upper)));
                 card.facts.push(("Measured", why.more.clone()));
@@ -341,8 +347,8 @@ impl Files {
                 }
                 return card;
             }
-            Place::Hollow(_) | Place::Label(_) | Place::Grown(_) => {
-                card.facts.push((if let Place::Label(_) | Place::Grown(_) = pane.place { "Things" } else { "Folders" }, say::count(page.rows.len())));
+            Place::Hollow(_) | Place::Label(_) | Place::Grown(_) | Place::Happened(_) => {
+                card.facts.push((if let Place::Label(_) | Place::Grown(_) | Place::Happened(_) = pane.place { "Things" } else { "Folders" }, say::count(page.rows.len())));
                 return card;
             }
             Place::Compare(..) => {

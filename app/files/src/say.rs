@@ -88,6 +88,35 @@ pub fn short(time: u64, now: Local) -> String {
     }
 }
 
+/// The same where the day stands above it: "13:48" in the last days, and after that the day.
+pub fn clock(time: u64, now: Local) -> String {
+    let d = local(time);
+    if (0..7).contains(&(day(now) - day(d))) { format!("{:02}:{:02}", d.hour, d.minute) } else { short(time, now) }
+}
+
+/// "3 Dec 2026"
+pub fn date(time: u64) -> String {
+    let d = local(time);
+    format!("{} {} {}", d.day, month(d.month), d.year)
+}
+
+/// The day something happened, for a list of days: each of the last ones by its name, then the months, then the years.
+pub fn on_day(time: u64, now: Local) -> String {
+    const MONTHS: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+    const DAYS: [&str; 7] = ["Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday", "Monday"];
+    let d = local(time);
+    let month = MONTHS[(d.month as usize).clamp(1, 12) - 1];
+    match day(now) - day(d) {
+        ..0 => "After today".into(),
+        0 => "Today".into(),
+        1 => "Yesterday".into(),
+        2..=6 => format!("{} {} {month}", DAYS[day(d).rem_euclid(7) as usize], d.day),
+        _ if (d.year, d.month) == (now.year, now.month) => format!("Earlier in {month}"),
+        _ if d.year == now.year => month.into(),
+        _ => d.year.to_string(),
+    }
+}
+
 /// The group a date belongs to.
 pub fn age(time: u64, now: Local) -> String {
     let d = local(time);
@@ -122,6 +151,15 @@ mod tests {
         assert_eq!((many(1, "thing"), many(0, "thing")), ("1 thing".into(), "0 things".into()));
         let sizes = [(0, "nothing yet"), (1, "1 KB"), (1499, "1 KB"), (999_499, "999 KB"), (999_500, "1.0 MB"), (7_100_000, "7.1 MB"), (9_949_999, "9.9 MB"), (9_950_000, "10 MB"), (53_200_000_000, "53 GB"), (2_000_000_000_000, "2.0 TB")];
         sizes.iter().for_each(|(n, text)| assert_eq!(size(*n), *text));
+    }
+
+    #[test]
+    fn a_list_of_days() {
+        let at = |month, day, hour| speed_base::windows::from_local([2026, month, day, hour, 0, 0]);
+        let now = local(at(12, 28, 15));
+        let all = [((12, 28, 9), "Today"), ((12, 27, 9), "Yesterday"), ((12, 26, 23), "Saturday 26 December"), ((12, 22, 1), "Tuesday 22 December"), ((12, 21, 9), "Earlier in December"), ((11, 30, 9), "November"), ((12, 29, 1), "After today")];
+        all.iter().for_each(|((m, d, h), says)| assert_eq!(on_day(at(*m, *d, *h), now), *says));
+        assert_eq!((clock(at(12, 22, 1), now), clock(at(12, 21, 9), now), date(at(1, 3, 9))), ("01:00".into(), "21 Dec".into(), "3 Jan 2026".into()));
     }
 
     #[test]

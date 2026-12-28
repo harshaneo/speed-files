@@ -78,6 +78,7 @@ pub const TWICE: Icon = icon(drawings::TWICE);
 pub const BEST: Icon = icon(drawings::BEST);
 pub const HOLLOW: Icon = icon(drawings::HOLLOW);
 pub const GONE: Icon = icon(drawings::GONE);
+pub const HAPPENED: Icon = icon(drawings::HAPPENED);
 pub const OLDER: Icon = icon(drawings::OLDER);
 pub const COMPARE: Icon = icon(drawings::COMPARE);
 
