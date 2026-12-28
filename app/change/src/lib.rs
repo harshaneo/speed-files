@@ -17,6 +17,7 @@
 mod bring;
 pub mod clean;
 mod deflate;
+mod flow;
 mod folders;
 mod history;
 mod jpeg;
@@ -30,7 +31,8 @@ pub mod png;
 mod windows;
 mod zips;
 
-pub use bring::{News, whats_new};
+pub use bring::{News, are_same, whats_new};
+pub use flow::Flow;
 pub use folders::Folders;
 pub use history::History;
 pub use locks::Old;
@@ -104,6 +106,9 @@ pub enum Job {
     Sort { into: Path, what: Vec<(Vec<u16>, Vec<Path>)>, by_itself: bool },
     /// Copies what is new in one folder to another one: what that does not have, and what is newer. Nothing is deleted.
     Bring { from: Path, into: Path },
+    /// What an automation found: from where to where each goes. Folders that are not there yet are made. `who` says
+    /// which automation it was. With `by_itself` nobody pressed for it, and what is open waits.
+    Flow { way: Flow, what: Vec<(Path, Path)>, who: u32, by_itself: bool },
     /// New files, made out of others that stay as they are. With a folder, that one is made for them first.
     Make { what: Vec<New>, folder: Option<(Path, Vec<u16>)>, by: Maker },
     /// Makes one folder like another: these are copied over, and take the place of what had their name.
@@ -531,6 +536,7 @@ pub fn run(job: &Job, rules: &Rules, progress: &Progress) -> Done {
         },
         Job::Gather { what, into, name } => gather(what, into, name, rules, progress, &mut done),
         Job::Sort { into, what, by_itself } => sort(into, what, *by_itself, rules, progress, &mut done),
+        Job::Flow { way, what, by_itself, .. } => flow::flow(*way, what, *by_itself, rules, progress, &mut done),
         Job::Bring { from, into } => bring::bring(from, into, rules, progress, &mut done),
         Job::Make { what, folder, by } => make(what, folder.as_ref(), by, progress, &mut done),
         Job::Shortcut { what, into } => {

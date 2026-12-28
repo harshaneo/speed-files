@@ -37,9 +37,18 @@ fn look(at: &Path) -> std::io::Result<Vec<Seen>> {
     fs::read_dir(file(at))?.map(|f| f.and_then(|f| Ok(Seen { name: wide_of(&f.file_name()), about: f.metadata()? }))).collect()
 }
 
-fn is_same(a: &fs::Metadata, b: &fs::Metadata) -> bool {
-    let apart = a.last_write_time().abs_diff(b.last_write_time());
-    a.file_size() == b.file_size() && (apart <= NEARLY || apart.abs_diff(HOUR) <= NEARLY)
+/// The same size, and nearly the same date.
+pub fn are_same(a: (u64, u64), b: (u64, u64)) -> bool {
+    let apart = a.1.abs_diff(b.1);
+    a.0 == b.0 && (apart <= NEARLY || apart.abs_diff(HOUR) <= NEARLY)
+}
+
+pub(super) fn is_same(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    are_same((a.file_size(), a.last_write_time()), (b.file_size(), b.last_write_time()))
+}
+
+pub(super) fn is_newer(a: &fs::Metadata, than: &fs::Metadata) -> bool {
+    a.last_write_time() > than.last_write_time() + NEARLY
 }
 
 /// Everything in `from` that `into` does not have, or only an older one of. `into` need not be there yet.
@@ -100,7 +109,7 @@ pub fn whats_new(from: &Path, into: &Path, progress: &Progress) -> Result<News, 
                 Some(old) if kind.is_dir() && old.about.is_dir() => line.push((path, join(&there, &old.name))),
                 Some(old) if kind.is_dir() || !old.about.is_file() => news.left += 1,
                 Some(old) if is_same(&one.about, &old.about) => {}
-                Some(old) if one.about.last_write_time() > old.about.last_write_time() + NEARLY => {
+                Some(old) if is_newer(&one.about, &old.about) => {
                     news.changed += 1;
                     news.size += one.about.file_size();
                     news.take.push(Pair { from: path, to: join(&there, &old.name), size: one.about.file_size(), had: Had::File(old.about.file_size(), old.about.last_write_time()) });

@@ -6,18 +6,20 @@
 use crate::cause::{Cause, Far, Through, Watching};
 use crate::diary::Now;
 use crate::field::Field;
-use crate::draw::{EDGE, PLAIN, SMALL, Scene, TALL, ease, number, scroll_bar};
+use crate::draw::{GAP, PLAIN, SMALL, Scene, TALL, ease, mix, number, scroll_bar};
 use crate::hands::{Ask, Do, text};
 use crate::know::{self, Known, State};
 use crate::number::{Number, in_groups};
 use crate::origin::Origin;
+use crate::sentence::Mark;
 use crate::virus::Check;
 use crate::page::{Place, drive_name};
 use crate::{Act, Files, Held, edit_words, key, page, say, twice};
 use speed_base::index::{FOLDER, Index};
 use speed_base::windows::{DriveKind, own};
 use speed_change::{Path, Step, Trouble, Why, name_of, parent};
-use speed_window::{Colour, Font, Rect, Role, Thing, paste_text, rect, wide};
+use speed_window::{Colour, Font, Rect, Role, Thing, Words, paste_text, rect, wide};
+use std::ops::Range;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -35,10 +37,14 @@ pub enum Part {
     Fact(&'static str, String),
     /// A file, a folder or a drive, with a short note under its name and how big it is.
     Thing { name: String, note: String, amount: String, bar: Option<f32> },
-    /// A line that can be pressed. With `on` it is a choice that is made or not.
-    Choice { on: Option<bool>, one: bool, name: String, note: String, amount: String, bar: Option<f32>, act: Act },
+    /// A line that can be pressed. With `on` it is a choice that is made or not. It can have a button of its own at its
+    /// end, in place of the amount.
+    Choice { on: Option<bool>, one: bool, name: String, note: String, amount: String, bar: Option<f32>, act: Act, button: Option<(String, Act)> },
     /// Where a password is typed: its number, what it is called, and what stands in it, which mostly are only dots.
     Secret { n: usize, called: &'static str, field: Field },
+    /// Where a sentence is typed, on as many lines as it needs, and what stands there as long as nothing is typed.
+    /// What was understood of it has a colour behind it, each kind its own.
+    Typing { n: usize, called: &'static str, field: Field, ghost: String, marks: Vec<(Range<usize>, Mark)> },
     /// Black and white squares, so many in a row, and the words under them. A phone reads them.
     Squares { side: usize, dark: Vec<bool>, says: String },
 }
@@ -46,17 +52,22 @@ pub enum Part {
 impl Part {
     /// One of the lines that can be picked, by its number.
     pub fn choice(on: bool, name: impl Into<String>, note: impl Into<String>, amount: impl Into<String>, n: usize) -> Part {
-        Part::Choice { on: Some(on), one: false, name: name.into(), note: note.into(), amount: amount.into(), bar: None, act: Act::Do(Do::Tick(n)) }
+        Part::Choice { on: Some(on), one: false, name: name.into(), note: note.into(), amount: amount.into(), bar: None, act: Act::Do(Do::Tick(n)), button: None }
     }
 
     /// One of a few, of which one counts.
     pub fn one_of(on: bool, name: impl Into<String>, note: impl Into<String>, n: usize) -> Part {
-        Part::Choice { on: Some(on), one: true, name: name.into(), note: note.into(), amount: String::new(), bar: None, act: Act::Do(Do::Tick(n)) }
+        Part::Choice { on: Some(on), one: true, name: name.into(), note: note.into(), amount: String::new(), bar: None, act: Act::Do(Do::Tick(n)), button: None }
     }
 
     /// A line that does something when it is pressed.
     pub fn line(name: impl Into<String>, note: impl Into<String>, amount: impl Into<String>, n: usize) -> Part {
-        Part::Choice { on: None, one: false, name: name.into(), note: note.into(), amount: amount.into(), bar: None, act: Act::Do(Do::Tick(n)) }
+        Part::Choice { on: None, one: false, name: name.into(), note: note.into(), amount: amount.into(), bar: None, act: Act::Do(Do::Tick(n)), button: None }
+    }
+
+    /// The same, with a button at its end.
+    pub fn line_with(name: impl Into<String>, note: impl Into<String>, n: usize, (text, does): (&str, usize)) -> Part {
+        Part::Choice { on: None, one: false, name: name.into(), note: note.into(), amount: String::new(), bar: None, act: Act::Do(Do::Tick(n)), button: Some((text.into(), Act::Do(Do::Tick(does)))) }
     }
 }
 
@@ -69,6 +80,10 @@ pub trait Dialog {
     /// What is typed into, with this number.
     fn field(&mut self, _: usize) -> Option<&mut Field> {
         None
+    }
+    /// Whether what is typed may be seen and copied. A password may not.
+    fn is_open(&self) -> bool {
+        false
     }
     /// Something in the background is done. True closes the dialog.
     fn heard(&mut self, _: &mut Files) -> bool {
@@ -125,6 +140,8 @@ pub struct Shown {
     lines: usize,
     /// The keys went to a line, so it has to be in view.
     follow: bool,
+    /// The sentence that is being typed, and where it stands.
+    pub typed: Option<(Words, f32, f32)>,
 }
 
 /// Things that something is about to happen to, counted when it is asked: the biggest first.
@@ -321,14 +338,44 @@ impl Files {
         }
     }
 
+    /// Whether a sentence is typed now, and not a password.
+    fn is_open_field(&self) -> bool {
+        self.hands.ask.is_none() && matches!((&self.talk, self.focus), (Some(Talk::Own(own)), Act::Secret(_)) if own.is_open())
+    }
+
+    /// The mouse went down on what is being typed, or goes over it with its button down.
+    pub fn talk_mark(&mut self, x: f32, y: f32, more: bool, all: bool) {
+        if !self.is_open_field() {
+            return;
+        }
+        let at = self.shown.as_ref().and_then(|s| s.typed.as_ref()).map(|(words, left, top)| words.nearest(x - left, y - top));
+        self.caret_since = Instant::now();
+        if let (Some(at), Some(field)) = (at, self.talk_field()) {
+            // As long as nothing is typed, other words stand there.
+            if !field.is_empty() {
+                field.go_to(at, more);
+            }
+            if all {
+                field.mark_all();
+            }
+        }
+        self.window.redraw();
+    }
+
     /// Letters for a dialog. True if it has a place for them.
     pub fn talk_typed(&mut self, words: &[u16]) -> bool {
         (self.caret_since, self.by_keys) = (Instant::now(), true);
+        let open = self.is_open_field();
         let field = self.talk_field();
         let is = field.is_some();
         if let Some(field) = field {
             field.put(words);
-            field.shorten();
+            if !open {
+                field.shorten();
+            }
+        }
+        if let Some(shown) = &mut self.shown {
+            shown.follow |= is;
         }
         self.window.redraw();
         is
@@ -337,10 +384,13 @@ impl Files {
     /// All of it anew, from a program that reads the screen.
     pub fn talk_filled(&mut self, n: usize, words: &[u16]) {
         self.focus = Act::Secret(n);
+        let open = self.is_open_field();
         if let Some(field) = self.talk_field() {
             field.mark_all();
             field.put(words);
-            field.shorten();
+            if !open {
+                field.shorten();
+            }
         }
     }
 
@@ -653,17 +703,17 @@ impl Files {
                 }
             }
             Some(sheet) => {
-                let lines = || sheet.parts.iter().filter_map(|p| match p {
-                    Part::Choice { act, .. } => Some(*act),
-                    Part::Secret { n, .. } => Some(Act::Secret(*n)),
-                    _ => None,
-                });
+                let lines = || sheet.parts.iter().flat_map(|p| match p {
+                    Part::Choice { act, button, .. } => [Some(*act), button.as_ref().map(|b| b.1)],
+                    Part::Secret { n, .. } | Part::Typing { n, .. } => [Some(Act::Secret(*n)), None],
+                    _ => [None, None],
+                }.into_iter().flatten());
                 // Whoever has to type something can start right away.
                 let first = lines().find(|act| matches!(act, Act::Secret(_))).unwrap_or(sheet.buttons[0].1);
                 let buttons: Vec<Act> = lines().chain(sheet.buttons.iter().map(|b| b.1)).collect();
                 if self.shown.as_ref().is_none_or(|s| s.which != sheet.which) {
                     let was = self.shown.take().map_or(self.focus, |s| s.was);
-                    self.shown = Some(Shown { which: sheet.which, since: Instant::now(), scroll: 0.0, far: 0.0, view: Rect::default(), handle: (0.0, 0.0), tall: 0.0, was, buttons: Vec::new(), lines: 0, follow: false });
+                    self.shown = Some(Shown { which: sheet.which, since: Instant::now(), scroll: 0.0, far: 0.0, view: Rect::default(), handle: (0.0, 0.0), tall: 0.0, was, buttons: Vec::new(), lines: 0, follow: false, typed: None });
                     self.hands.menu = None;
                     self.focus = first;
                 }
@@ -681,16 +731,34 @@ impl Files {
         self.by_keys = true;
         self.window.redraw();
         let window = self.window;
+        let open = self.is_open_field();
         if let Some(field) = self.talk_field() {
             // Nothing of a password goes to the clipboard, where other apps could read it.
             match (k, held.ctrl) {
                 (0x56, true) => {
                     let words = paste_text(window);
-                    field.put(page::first_line(&words));
-                    field.shorten();
+                    if open {
+                        field.put(&words);
+                    } else {
+                        field.put(page::first_line(&words));
+                        field.shorten();
+                    }
+                }
+                (0x43 | 0x58, true) if open => {
+                    edit_words(window, field, k, held);
                 }
                 (key::LEFT | key::RIGHT | key::HOME | key::END | key::BACKSPACE | key::DELETE, _) | (0x41, true) => {
                     edit_words(window, field, k, held);
+                }
+                // What was understood should be seen before it is done, so Enter only goes to the last button.
+                (key::ENTER, _) if open => {
+                    if let Some(shown) = &self.shown
+                        && shown.buttons.len() > shown.lines + 1
+                        && let Some(&last) = shown.buttons.last()
+                    {
+                        self.focus = last;
+                    }
+                    return;
                 }
                 (key::ENTER, _) => return self.talk_enter(),
                 (key::UP | key::DOWN | key::TAB | key::ESCAPE, _) => return self.talk_go(k, held.shift),
@@ -848,7 +916,7 @@ fn write(s: &mut Scene, text: &str, font: Font, colour: Colour, x: f32, y: f32, 
 }
 
 /// Draws one piece, or only says how tall it is.
-fn piece(s: &mut Scene, part: &Part, x: f32, y: f32, w: f32, first: bool, draw: bool) -> f32 {
+fn piece(s: &mut Scene, which: u8, part: &Part, x: f32, y: f32, w: f32, first: bool, draw: bool) -> f32 {
     let (ink, soft) = (s.c.ink, s.c.soft);
     match part {
         Part::Words(text) => write(s, text, PLAIN, ink, x, y, w, if first { 0.0 } else { 8.0 }, draw),
@@ -905,8 +973,9 @@ fn piece(s: &mut Scene, part: &Part, x: f32, y: f32, w: f32, first: bool, draw: 
             }
             tall
         }
-        Part::Choice { .. } => choice(s, part, x, y, w, draw),
+        Part::Choice { .. } => choice(s, which, part, x, y, w, draw),
         Part::Secret { n, called, field } => secret(s, *n, called, field, x, y, w, if first { 0.0 } else { 14.0 }, draw),
+        Part::Typing { n, called, field, ghost, marks } => typing(s, *n, called, field, ghost, marks, x, y, w, if first { 0.0 } else { 14.0 }, draw),
         Part::Squares { side, dark, says } => squares(s, *side, dark, says, x, y, w, draw),
     }
 }
@@ -916,13 +985,16 @@ const BOX: f32 = 22.0;
 const BESIDE: f32 = 36.0;
 
 /// A line that can be pressed. The whole of it, not only the box.
-fn choice(s: &mut Scene, part: &Part, x: f32, y: f32, w: f32, draw: bool) -> f32 {
-    let Part::Choice { on, one, name, note, amount, bar, act } = part else { return 0.0 };
+fn choice(s: &mut Scene, which: u8, part: &Part, x: f32, y: f32, w: f32, draw: bool) -> f32 {
+    let Part::Choice { on, one, name, note, amount, bar, act, button } = part else { return 0.0 };
     let left = if on.is_some() { BESIDE } else { 0.0 };
     let right = s.p.words(&wide(amount), PLAIN, Some((w * 0.4, 1)));
-    let room = w - left - if amount.is_empty() { 0.0 } else { right.w + 20.0 };
+    let sign = button.as_ref().and_then(|b| crate::signs::in_dialog(which, b.1));
+    // The button stands at the end, and all words beside it.
+    let taken = button.as_ref().map_or(0.0, |b| s.plate_width(&b.0, sign) + 16.0);
+    let room = w - left - taken - if amount.is_empty() { 0.0 } else { right.w + 20.0 };
     let words = s.p.words(&wide(name), PLAIN, Some((room, 1)));
-    let under = (!note.is_empty()).then(|| s.p.words(&wide(note), SMALL, Some((w - left, 0))));
+    let under = (!note.is_empty()).then(|| s.p.words(&wide(note), SMALL, Some((w - left - taken, 0))));
     let bars = if bar.is_some() { 18.0 } else { 0.0 };
     let tall = (words.h + bars + under.as_ref().map_or(0.0, |u| u.h + 1.0) + 14.0).max(40.0).round();
     if !draw {
@@ -964,6 +1036,10 @@ fn choice(s: &mut Scene, part: &Part, x: f32, y: f32, w: f32, draw: bool) -> f32
     }
     s.show_focus(r, *act, ink);
     s.spot(r, *act);
+    if let Some((text, does)) = button {
+        s.pen = ink;
+        s.plate(x + w - taken + 16.0, y, tall, text, sign, *does, false, taken, s.c.panel);
+    }
     let all = [&name[..], amount, note].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(". ");
     s.hear(r, Some(*act), number((*act, name)), Thing { role: match (on, one) { (None, _) => Role::Button, (_, true) => Role::Choice, _ => Role::Tick }, name: all, on: *on, ..Thing::default() });
     tall
@@ -996,6 +1072,70 @@ fn secret(s: &mut Scene, n: usize, called: &str, field: &Field, x: f32, y: f32, 
     above + title.h + 4.0 + tall
 }
 
+/// What can be said in a sentence, each with its colour. All of them are light, so the words on them stay easy to read.
+const SAID: [(Mark, &str, Colour); 4] = [(Mark::Does, "What to do", 0x8DB9FF), (Mark::Which, "Which files", 0x5FD68C), (Mark::Place, "Folders", 0xFFC61A), (Mark::When, "When", 0xC9A8FF)];
+
+/// The colours and what they mean, in as many lines as they need.
+fn said(s: &mut Scene, x: f32, y: f32, w: f32, draw: bool) -> f32 {
+    const SQUARE: f32 = 13.0;
+    let (mut left, mut top, mut tall) = (0.0, 0.0, 0.0);
+    for (_, name, colour) in SAID {
+        let words = s.p.words(&wide(name), SMALL, None);
+        let all = SQUARE + 7.0 + words.w;
+        if left > 0.0 && left + all > w {
+            (left, top) = (0.0, top + words.h + 2.0);
+        }
+        if draw {
+            let square = rect(x + left, (y + top + (words.h - SQUARE) / 2.0).round(), SQUARE, SQUARE);
+            s.p.fill(square, colour);
+            s.p.write(&words, x + left + SQUARE + 7.0, y + top, s.c.soft);
+        }
+        left += all + 20.0;
+        tall = top + words.h;
+    }
+    tall
+}
+
+/// A place to type a sentence.
+#[expect(clippy::too_many_arguments)]
+fn typing(s: &mut Scene, n: usize, called: &str, field: &Field, ghost: &str, marks: &[(Range<usize>, Mark)], x: f32, y: f32, w: f32, above: f32, draw: bool) -> f32 {
+    let title = s.p.words(&wide(called), SMALL, Some((w, 1)));
+    let words = s.p.words(field.text(), PLAIN, Some((w - 26.0, 0)));
+    // Two lines from the start, so that it looks like a place for a whole sentence.
+    let line = PLAIN.size * PLAIN.line;
+    let tall = (words.h.max(line * 2.0) + 20.0).round();
+    if draw {
+        let act = Act::Secret(n);
+        let here = s.keys == act;
+        s.p.write(&title, x, y + above, s.c.soft);
+        let r = rect(x, (y + above + title.h + 4.0).round(), w, tall);
+        s.p.fill(r, s.c.paper);
+        s.p.frame(r, if here { 3.0 } else { 2.0 }, if here { s.c.hand } else { s.c.soft });
+        let (left, top) = (r.x + 12.0, r.y + 10.0);
+        let (pen, ground) = (std::mem::replace(&mut s.pen, s.c.paper_ink), s.c.paper);
+        if field.is_empty() {
+            let ghost = s.p.words(&wide(ghost), PLAIN, Some((w - 26.0, 2)));
+            s.p.write(&ghost, left, top, mix(s.pen, ground, 0.45));
+        }
+        for (at, mark) in marks {
+            match SAID.iter().find(|said| said.0 == *mark) {
+                // A contrast theme has no colours to spare, so it gets a line.
+                Some(_) if s.c.edges => s.marked(&words, at.clone(), left, top, s.c.hand, true),
+                Some(said) => s.marked(&words, at.clone(), left, top, said.2, false),
+                None => s.marked(&words, at.clone(), left, top, if s.c.edges { s.c.ink } else { 0xE5261F }, true),
+            }
+        }
+        s.typing(&words, field, left, top, PLAIN.size, ground, here, r.x + 10.0);
+        s.pen = pen;
+        s.typed = Some((words, left, top));
+        s.spot(r, act);
+        s.hear(r, Some(act), number((act, called)), Thing { role: Role::Field, name: called.into(), value: text(field.text()), more: if field.is_empty() { format!("Such as: {ghost}") } else { String::new() }, ..Thing::default() });
+    }
+    let above = above + title.h + 4.0 + tall + 8.0;
+    // In a contrast theme all of them would look the same.
+    above + if s.c.edges { 0.0 } else { said(s, x, y + above, w, draw) + 6.0 }
+}
+
 /// How tall the squares are drawn. A phone reads them best on white, with white around them.
 fn squares(s: &mut Scene, side: usize, dark: &[bool], says: &str, x: f32, y: f32, w: f32, draw: bool) -> f32 {
     let one = (260.0 / (side + 8) as f32).floor().max(3.0);
@@ -1018,22 +1158,25 @@ pub fn draw(s: &mut Scene, sheet: &Sheet, shown: &mut Shown, w: f32, h: f32) {
     let inner = dw - edge * 2.0;
     let big = if dw < 480.0 { 25.0 } else { 30.0 };
     let title = s.p.words(&wide(&sheet.title), Font { size: big, spacing: -0.02, line: 1.12 }, Some((inner, 3)));
-    // The buttons stand side by side, on as many lines as they need.
+    // The buttons stand side by side, on as many lines as they need. One that ends what is going on says so.
+    let sign = |s: &Scene, (text, act): &(String, Act)| if text.starts_with("Stop") { Some(crate::drawings::sign::STOP) } else { crate::signs::in_dialog(sheet.which, *act).or(s.sign_on(*act)) };
     let mut lines = vec![(0.0f32, 0usize)];
-    let widths: Vec<f32> = sheet.buttons.iter().map(|b| s.width(&b.0).max(24.0)).collect();
+    let widths: Vec<f32> = sheet.buttons.iter().map(|b| s.plate_width(&b.0, sign(s, b)).min(inner)).collect();
     for wide in &widths {
         let last = lines.last_mut().expect("there is always one");
         if last.1 > 0 && last.0 + wide > inner {
-            lines.push((wide + EDGE, 1));
+            lines.push((wide + GAP, 1));
         } else {
-            *last = (last.0 + wide + EDGE, last.1 + 1);
+            *last = (last.0 + wide + GAP, last.1 + 1);
         }
     }
     let foot = TALL * lines.len() as f32 + 16.0;
     let above = edge - 4.0 + title.h + 14.0;
-    let body: f32 = sheet.parts.iter().enumerate().map(|(n, p)| piece(s, p, 0.0, 0.0, inner, n == 0, false)).sum();
+    let body: f32 = sheet.parts.iter().enumerate().map(|(n, p)| piece(s, sheet.which, p, 0.0, 0.0, inner, n == 0, false)).sum();
     let most = (h - 24.0).max(120.0);
-    let tall = (above + body + 24.0 + foot).max(shown.tall).min(most).round();
+    // While somebody types, it must not grow under their eyes with every word.
+    let least = if sheet.parts.iter().any(|p| matches!(p, Part::Typing { .. })) { 600.0 } else { 0.0 };
+    let tall = (above + body + 24.0 + foot).max(shown.tall).max(least).min(most).round();
     shown.tall = tall;
     let r = rect(((w - dw) / 2.0).round(), ((h - tall) * 0.42).max(12.0).round(), dw, tall);
 
@@ -1054,8 +1197,8 @@ pub fn draw(s: &mut Scene, sheet: &Sheet, shown: &mut Shown, w: f32, h: f32) {
         // The line the keys are on comes into view.
         let mut at = 0.0;
         for (n, part) in sheet.parts.iter().enumerate() {
-            let tall = piece(s, part, 0.0, 0.0, inner, n == 0, false);
-            if matches!(part, Part::Choice { act, .. } if s.focus == Some(*act)) || matches!(part, Part::Secret { n, .. } if s.keys == Act::Secret(*n)) {
+            let tall = piece(s, sheet.which, part, 0.0, 0.0, inner, n == 0, false);
+            if matches!(part, Part::Choice { act, .. } if s.focus == Some(*act)) || matches!(part, Part::Secret { n, .. } | Part::Typing { n, .. } if s.keys == Act::Secret(*n)) {
                 shown.scroll = shown.scroll.min(at).max(at + tall + 8.0 - view.h);
             }
             at += tall;
@@ -1067,10 +1210,11 @@ pub fn draw(s: &mut Scene, sheet: &Sheet, shown: &mut Shown, w: f32, h: f32) {
     s.p.clip(view);
     let mut y = (view.y - shown.scroll).round();
     for (n, part) in sheet.parts.iter().enumerate() {
-        y += piece(s, part, left, y, inner, n == 0, true);
+        y += piece(s, sheet.which, part, left, y, inner, n == 0, true);
     }
     s.p.unclip();
     s.room = room;
+    shown.typed = s.typed.take();
     if shown.far > 0.0 {
         let handle = (view.h * view.h / (view.h + shown.far)).max(36.0).min(view.h);
         let top = view.y + (view.h - handle) * shown.scroll / shown.far;
@@ -1085,17 +1229,12 @@ pub fn draw(s: &mut Scene, sheet: &Sheet, shown: &mut Shown, w: f32, h: f32) {
         s.p.line(r.x, ground.y + 2.0, r.w, 2.0, s.c.ink);
     }
     let (mut x, mut y) = (left, ground.y + 6.0);
-    for ((text, act), one) in sheet.buttons.iter().zip(&widths) {
+    for (button, one) in sheet.buttons.iter().zip(&widths) {
         if x > left && x + one > left + inner {
             (x, y) = (left, y + TALL);
         }
-        let text = wide(text);
-        s.button(x, y, TALL, &text, *act, false, inner);
-        if s.over != Some(*act) {
-            let words = s.p.words(&text, PLAIN, Some((inner, 1)));
-            s.underline(x, y + (TALL - words.h) / 2.0 + words.baseline, words.w, 2.0);
-        }
-        x += one + EDGE;
+        s.plate(x, y, TALL, &button.0, sign(s, button), button.1, false, inner, s.c.ground);
+        x += one + GAP;
     }
     s.inside = 0;
     s.p.unclip();

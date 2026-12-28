@@ -13,7 +13,7 @@
 
 On the left it asks **What do you want to do?** and offers what fits the thing you picked. Your folders and drives are right below. Your files are in the middle, and a look inside the one you picked is on the right. Everything stays in its place, so you never have to search for a button.
 
-It is one small file of less than 5 MB. Nothing gets installed, it has no ads and no account, and it does not send anything over the internet.
+It is one small file of about 5 MB. Nothing gets installed, it has no ads and no account, and it does not send anything over the internet.
 
 > **This is an alpha version.** It moves, renames and deletes real files. Please try it on files you have a copy of.
 
@@ -88,6 +88,26 @@ Right-click a folder and choose **Tidy this folder**. Say which files get a fold
 
 Right-click a USB drive and choose **When this is plugged in** to say what should happen then: copy what is new on it to your PC, or the other way round. It only copies, and where both have a file, the newer one takes the place of the older. The older one goes to the recycle bin, but most USB drives have none: there it is gone.
 
+### Automations, in plain English
+
+Say what should happen by itself, the way you would say it to a person:
+
+- `Move photos from Downloads to Pictures`
+- `Copy everything from Documents to "D:\Backup" every day at 18:00`
+- `Delete zips older than 30 days from Downloads`
+
+![Writing an automation. The sentence Move photos from Downloads to Pictures every day at 18:00 is coloured: what to do, which files and which folders each have a colour of their own. Below it stands what was understood and which files that is right now.](pictures/automation.png)
+
+While you type, what to do, which files, the folders and the time each get a colour. Words that Speed Files does not know get a red line, and as long as there are any, nothing starts. Before you press **Start**, it says what it understood and which files that is right now. You can also choose the folders instead of typing them, or do it only once.
+
+You find them on the left under **What do you want to do?**: **Automations** on This PC, **Automate this folder** in a folder. Each one has a **Stop** and a **Start** button.
+
+![The page Automations with three of them. Each has a line that says what it does and when, and a Stop or a Start button.](pictures/automations.png)
+
+They run while Speed Files is open, and catch up when you open it again. Files that are still open or being downloaded wait. A move gives a file a number if its name is taken. A copy takes only what is new or newer, and the older one in the other folder goes to the recycle bin; on a drive without one it is gone. Deleting always means the recycle bin, so on a drive without one it is refused. Undo takes back what they did.
+
+The sentences are understood on your PC, by a list of words. There is no AI in it, and nothing is sent anywhere.
+
 ### Photos and PDFs
 
 Right-click photos and choose **Turn them into** to make JPG, PNG or a PDF of them, one or many at once. The old ones stay. HEIC and WebP need Microsoft's free extensions.
@@ -143,7 +163,7 @@ Move or copy from one to the other without losing your place. There are tabs too
 
 Pick two folders, right-click and choose **Compare these two**. You see what is only in one of them and what is newer. Then make one like the other, or give both everything. It says what it will do before it does it.
 
-![Two folders with photos compared. 8 things are different, 14 files are the same. Buttons offer to make one like the other or to give both everything.](pictures/compare.png)
+![Two folders with photos compared. 7 things are different, 14 files are the same. Buttons offer to make one like the other or to give both everything.](pictures/compare.png)
 
 ### It tells you why
 
@@ -194,7 +214,7 @@ All files in these pictures are made up.
 
 ## What happens to your files
 
-- A new file never takes the place of an old one by itself. If a name is taken, the new one gets a number. Older files are only replaced where you choose that, for example when you make two folders the same or set a rule for **When this is plugged in**.
+- A new file never takes the place of an old one by itself. If a name is taken, the new one gets a number. Older files are only replaced where you choose that, for example when you make two folders the same, set a rule for **When this is plugged in**, or start an automation that copies.
 - Deleting puts things in the recycle bin. Some places have none, such as shared folders. There it asks you first, with names and sizes, because deleting is then for good.
 - **Clean up** deletes old temporary files for good. Folders that programs left behind go to the recycle bin.
 - A move to another drive copies and checks first. Only then does the old file go.
@@ -208,7 +228,7 @@ Speed Files does not send anything over the internet. Only if you press **Ask Vi
 - names, places, sizes and dates of files that went away, for **Where did it go?** You can turn that off or make it forget everything, under **What this page remembers**
 - from where to where you copied and moved things with it, for **Where is this from?** The same switch turns that off
 - once a day the sizes of your big folders, for **What filled my drive?**
-- your rules for folders and drives
+- your rules for folders and drives, and your automations
 - a copy of every line that **Clean up** took out of the list of programs, so that it can be put back
 - the lists of the last eight drives you pulled out, so that it still knows them when they come back
 - your tabs, your chosen folders, kept searches, colour labels and your look
@@ -267,6 +287,7 @@ The crash file says where in the code it broke. It does not hold the names of yo
 - files that OneDrive keeps online
 - **Look further back** with the administrator's yes, and drives that are really pulled out
 - a rule for **When this is plugged in** with a real USB drive
+- automations over days, in a real Downloads folder, and with a USB drive. We tried them with files we made ourselves
 - **Send to my phone** with a real phone. We only fetched the files on the PC itself
 - videos straight from a phone, and HEVC, MKV, AVI and WMV videos. We cut and shrank only videos we made ourselves
 - very big vaults, vaults on a USB drive or in OneDrive, and changing a document from a vault in a real app such as Word. We changed it with a small program

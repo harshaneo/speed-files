@@ -1462,6 +1462,48 @@ fn only_what_is_new_is_brought() {
     assert_eq!(whys(&go(&Job::Bring { from: room.at("nowhere"), into: room.at("pc") }, false)), [Why::NotHere]);
 }
 
+#[test]
+fn an_automation_moves_copies_and_bins() {
+    let room = Room::new("flow");
+    for (name, text) in [("in/a.jpg", "a"), ("in/deep/b.jpg", "b"), ("in/open.jpg", "open"), ("in/Trip/1.jpg", "one"), ("out/a.jpg", "another a"), ("in/old.txt", "old"), ("in/new.txt", "newer"), ("copy/new.txt", "was")] {
+        room.put(name, text);
+    }
+    fs::File::options().write(true).open(room.file("copy/new.txt")).unwrap().set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000)).unwrap();
+    let before = room.all();
+    let flow = |way, all: &[(&str, &str)]| Job::Flow { way, what: all.iter().map(|a| (room.at(a.0), if a.1.is_empty() { Vec::new() } else { room.at(a.1) })).collect(), who: 7, by_itself: true };
+    let mut history = History::default();
+    // What is open waits, a taken name gets a number, a folder that is not there is made, and a folder goes whole.
+    let held = fs::File::open(room.file("in/open.jpg")).unwrap();
+    let job = flow(Flow::Move, &[("in/a.jpg", "out/a.jpg"), ("in/deep/b.jpg", "out/new/er/b.jpg"), ("in/open.jpg", "out/open.jpg"), ("in/Trip", "out/Trip"), ("in/gone.jpg", "out/gone.jpg")]);
+    let done = go(&job, false);
+    assert_eq!(whys(&done), [Why::InUse, Why::NotHere]);
+    assert_eq!(["out/a.jpg", "out/a (2).jpg", "out/new/er/b.jpg", "out/Trip/1.jpg", "in/open.jpg"].map(|n| room.text(n)), ["another a", "a", "b", "one", "open"]);
+    history.keep(&job, &done);
+    let undo = history.undo();
+    kept(&mut history, undo, false);
+    assert_eq!(room.all(), before);
+    // Reading does not stand in the way of a copy. Only a newer one takes the place of an old one.
+    let job = flow(Flow::Copy, &[("in/open.jpg", "copy/open.jpg"), ("in/deep/b.jpg", "copy/deep/b.jpg"), ("in/new.txt", "copy/new.txt")]);
+    let done = well(&job, false);
+    assert_eq!(["copy/open.jpg", "copy/deep/b.jpg", "copy/new.txt", "in/new.txt"].map(|n| room.text(n)), ["open", "b", "newer", "newer"]);
+    assert_eq!(done.steps.iter().filter(|s| matches!(s, Step::Binned { .. })).count(), 1);
+    assert_eq!(go(&job, false), Done::default());
+    room.put("copy/new.txt", "changed there");
+    assert_eq!(go(&job, false), Done::default());
+    drop(held);
+    // A folder that is made for nothing goes again, and nothing goes where something else has the name.
+    let done = go(&flow(Flow::Move, &[("in/gone.jpg", "out/x/y/gone.jpg")]), false);
+    assert!(done.steps.is_empty() && !room.file("out/x").exists());
+    assert_eq!(whys(&go(&flow(Flow::Move, &[("in/a.jpg", "in/new.txt/a.jpg")]), false)), [Why::Taken]);
+    let job = flow(Flow::Bin, &[("in/old.txt", "")]);
+    let done = well(&job, false);
+    assert!(!room.file("in/old.txt").exists() && matches!(done.steps[..], [Step::Binned { .. }]));
+    history.keep(&job, &done);
+    let undo = history.undo();
+    kept(&mut history, undo, false);
+    assert_eq!(room.text("in/old.txt"), "old");
+}
+
 /// The free app that others will open our locked files with. Without it on this PC, that part is not tested.
 fn seven_zip(room: &Room, how: &[&str]) -> Option<(bool, String)> {
     let app = PathBuf::from(r"C:\Program Files\7-Zip\7z.exe");

@@ -241,7 +241,7 @@ pub fn draw(s: &mut Scene, crop: &mut Crop, pane: &Pane, area: Rect, pictures: &
         buttons.push(("Save over it".into(), Act::Do(Do::CropSave(true)), false));
     }
     buttons.push(("Cancel".into(), Act::Do(Do::CropEnd), false));
-    let all: f32 = buttons.iter().map(|b| s.width(&b.0) + 20.0).sum::<f32>() - 20.0;
+    let all = s.flow_width(&buttons);
     let (x, right, mut y) = (area.x + EDGE, area.right() - EDGE, area.y + 10.0);
     let beside = right - x - all >= 260.0;
     let room = if beside { right - all - 24.0 - x } else { right - x };

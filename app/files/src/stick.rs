@@ -47,9 +47,9 @@ struct Plugged {
     here: Arc<Mutex<Option<Path>>>,
 }
 
-const NOW: usize = 100;
-const KEEP: usize = 101;
-const STOP: usize = 102;
+pub const NOW: usize = 100;
+pub const KEEP: usize = 101;
+pub const STOP: usize = 102;
 const FOLDER: usize = 2;
 const ASKS: usize = 3;
 

@@ -1,7 +1,7 @@
 //! What is in your hand: a look into it, its name, and what there is to know. With nothing in the hand it is about the place.
 
 use crate::card::Card;
-use crate::draw::{NAMED, PLAIN, SMALL, Scene};
+use crate::draw::{GAP, NAMED, PLAIN, SMALL, Scene, TALL};
 use crate::glance::Glance;
 use crate::hands::Do;
 use crate::items::name_field;
@@ -47,7 +47,7 @@ pub fn draw(s: &mut Scene, pane: &mut Pane, i: usize, area: Rect, pictures: &Pic
     // Everything else that can be done with it.
     y += 4.0;
     s.pen = s.c.ink;
-    let mut buttons = Vec::new();
+    let mut buttons: Vec<(&str, Act, bool)> = Vec::new();
     if card.path.is_some() {
         buttons.push(("Show it big", Act::Big(i), false));
     }
@@ -55,12 +55,16 @@ pub fn draw(s: &mut Scene, pane: &mut Pane, i: usize, area: Rect, pictures: &Pic
         buttons.push(("Details", Act::To(i, Do::Details), card.about));
     }
     buttons.push(("More", Act::To(i, Do::More), false));
+    let mut at = x;
     for (text, act, on) in buttons {
-        if y + 36.0 > area.bottom() {
+        let sign = s.sign_on(act);
+        if at > x && at + s.plate_width(text, sign) > x + w {
+            (at, y) = (x, y + TALL);
+        }
+        if y + TALL > area.bottom() {
             return;
         }
-        s.button(x, y, 36.0, &wide(text), act, on, w);
-        y += 36.0;
+        at += s.plate(at, y, TALL, text, sign, act, on, w, s.c.panel) + GAP;
     }
 }
 

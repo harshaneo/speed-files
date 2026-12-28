@@ -25,7 +25,9 @@ use crate::more::More;
 use crate::number::Number;
 use crate::origin::{How, Origin};
 use crate::virus::{self, Check};
-use speed_change::{Done, Folders, Had, History, Job, NameTrouble, Old, Path, Progress, Rules, Step, Taken, Trouble, Way, Why, With, ending_at, has_bin, is_in, join, name_of, parent, run, take_out_drive, tops, trouble_with_name};
+use crate::auto::can_start_from;
+use crate::automate::{AUTOMATE, AUTOMATIONS};
+use speed_change::{Done, Flow, Folders, Had, History, Job, NameTrouble, Old, Path, Progress, Rules, Step, Taken, Trouble, Way, Why, With, ending_at, has_bin, is_in, join, name_of, parent, run, take_out_drive, tops, trouble_with_name};
 use speed_window::{Copied, Event, Fate, Held, Load, Rect, Words, copy_files, copy_text, forget_files, has_files, has_picture, has_text, key, open_with, paste_files, paste_picture, paste_text, print_file, put_on_desktop, ask_admin, run_as_admin, start_of_text, wide};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
@@ -132,6 +134,8 @@ pub enum Do {
     Join,
     /// A folder that sorts its files by itself.
     Tidy,
+    /// What happens by itself from now on, as somebody says it in plain English.
+    Automate,
     /// What happens when a drive is plugged in.
     Plugged,
     /// Whether there are viruses in it, what a website says, and away with what was found.
@@ -668,6 +672,16 @@ fn doing(job: &Job) -> String {
         Job::Turn { what, .. } => format!("Turning {}", if what.len() == 1 { called(what) } else { say::many(what.len(), "photo") }),
         Job::Match { .. } => "Making them the same".into(),
         Job::Sort { into, .. } => format!("Tidying {}", place_name(into)),
+        Job::Flow { way, what, .. } => {
+            let what: Vec<&(Path, Path)> = what.iter().collect();
+            let it = if let [one] = what[..] { place_name(&one.0) } else { say::many(what.len(), "thing") };
+            let into = what.first().and_then(|w| parent(&w.1)).map(place_name).unwrap_or_default();
+            match way {
+                Flow::Move => format!("Moving {it} to {into}"),
+                Flow::Copy => format!("Copying {it} to {into}"),
+                Flow::Bin => format!("Putting {it} in the recycle bin"),
+            }
+        }
         Job::Bring { from, into } => format!("Copying what is new from {} to {}", place_name(from), place_name(into)),
         Job::Make { what, .. } => format!("Making {}", if let [one] = &what[..] { text(&one.name) } else { say::many(what.len(), "file") }),
         Job::PutBack { .. } | Job::Undo { .. } => "Putting it back".into(),
@@ -823,6 +837,28 @@ fn outcome(job: &Job, done: &Done) -> String {
                 }
             }
         }
+        Job::Flow { way, what, by_itself, .. } => {
+            let n = crate::auto::count(*way, done);
+            // Where the first one went says enough. With subfolders there can be many places.
+            let first = done.steps.iter().find_map(|s| match s { Step::Moved { to, .. } | Step::Copied { to } => Some(to), Step::Binned { from, .. } => Some(from), _ => None });
+            let first = first.or(done.replaced.first()).or(what.first().map(|w| &w.0));
+            let it = if n == 1 { first.map(|p| place_name(p)).unwrap_or_default() } else { say::many(n, "thing") };
+            let into = first.and_then(|p| parent(p)).map(place_name).unwrap_or_default();
+            let many = if n == 1 { "is" } else { "are" };
+            words.extend((n > 0).then(|| match way {
+                Flow::Move => format!("{it} {many} now in {into}."),
+                Flow::Copy if n == 1 => format!("A copy of {it} is now in {into}."),
+                Flow::Copy => format!("{it} copied to {into}."),
+                Flow::Bin => format!("{it} {many} in the recycle bin."),
+            }));
+            if *by_itself && done.stopped {
+                words.push("That automation is stopped now. You find it under Automations, where you can start it again.".into());
+                return words.join(" ");
+            }
+            if n == 0 && done.troubles.is_empty() {
+                words.push("There was nothing to do.".into());
+            }
+        }
         Job::Bring { from, into } => {
             let count = |fits: &dyn Fn(&Step) -> bool| done.steps.iter().filter(|s| fits(s)).count();
             let moved = count(&|s| matches!(s, Step::Moved { .. }));
@@ -919,7 +955,7 @@ fn touched(job: &Job, done: &Done) -> Vec<Path> {
         Job::Match { away, .. } => away.iter().map(|a| &a.0).chain(&done.replaced).for_each(|p| add(p)),
         Job::PutBack { what } => what.iter().for_each(|(_, bin)| add(bin)),
         Job::Sort { what, .. } => what.iter().flat_map(|w| w.1.first()).for_each(|p| add(p)),
-        Job::Bring { .. } => done.replaced.iter().for_each(|p| add(p)),
+        Job::Bring { .. } | Job::Flow { .. } => done.replaced.iter().for_each(|p| add(p)),
         _ => {}
     }
     folders
@@ -1377,6 +1413,11 @@ impl Files {
                 if let Place::At(at) = &pane.place && can_be_tidy(self, at) {
                     add(if self.is_tidy(at) { KEPT_TIDY } else { TIDY }, "", Do::Tidy);
                 }
+                match &pane.place {
+                    Place::At(at) if can_start_from(at) => add(AUTOMATE, "", Do::Automate),
+                    Place::Home => add(AUTOMATIONS, "", Do::Automate),
+                    _ => {}
+                }
                 add(WENT, "", Do::Gone);
             }
             if matches!(pane.place, Place::Gone(_)) {
@@ -1424,6 +1465,9 @@ impl Files {
         }
         if let Some(one) = one.filter(|p| folder && from.is_none() && can_be_tidy(self, p)) {
             add(if self.is_tidy(one) { KEPT_TIDY } else { TIDY }, "", Do::Tidy);
+        }
+        if one.is_some_and(|p| folder && from.is_none() && can_start_from(p)) {
+            add(AUTOMATE, "", Do::Automate);
         }
         if let [a, b] = what
             && from.is_none()
@@ -1654,7 +1698,7 @@ impl Files {
             Place::At(path) => path,
             Place::Home => {
                 // An empty address is the whole PC.
-                let items = vec![(FILLED.to_string(), "", Do::Grown), (CLEAN.into(), "", Do::Clean), ("Biggest files".into(), "", Do::Biggest), ("Files you have twice".into(), "", Do::Twice), ("Empty folders".into(), "", Do::Hollow), (WENT.into(), "", Do::Gone), (KNOWS.into(), "", Do::Known)];
+                let items = vec![(FILLED.to_string(), "", Do::Grown), (CLEAN.into(), "", Do::Clean), ("Biggest files".into(), "", Do::Biggest), ("Files you have twice".into(), "", Do::Twice), ("Empty folders".into(), "", Do::Hollow), (WENT.into(), "", Do::Gone), (AUTOMATIONS.into(), "", Do::Automate), (KNOWS.into(), "", Do::Known)];
                 self.hands.menu = Some(Menu { what: vec![Vec::new()], items, at, on: self.by_keys.then_some(0), since: Instant::now() });
                 return self.window.redraw();
             }
@@ -2170,6 +2214,11 @@ impl Files {
                 if let Some(at) = what.into_iter().next().or_else(|| self.pane().folder()) {
                     self.open_tidy(at);
                 }
+            }
+            Do::Automate => {
+                // The whole PC has no address, and shows all of them. So does a place where nothing can begin.
+                let here = what.into_iter().next().or_else(|| self.pane().folder().filter(can_start_from)).filter(|at| !at.is_empty());
+                self.open_automations(here);
             }
             Do::Origin => {
                 if let Some(path) = what.into_iter().next() {
@@ -2865,6 +2914,7 @@ impl Files {
             Job::Cut { what, .. } => places.push(what),
             Job::Sort { into, .. } => places.push(into),
             Job::Bring { from, into } => places.extend([&from[..], into]),
+            Job::Flow { what, .. } => places.extend(what.iter().flat_map(|w| [&w.0[..], &w.1]).filter(|p| !p.is_empty())),
             Job::Make { what, .. } => places.extend(what.iter().flat_map(|n| [&n.from[..], &n.into])),
             Job::PutBack { what } => places.extend(what.iter().map(|p| &p.0[..])),
             Job::NewFolder { .. } | Job::NewFile { .. } | Job::Rename { .. } | Job::RenameMany { .. } | Job::Replace { .. } | Job::ReadOnly { .. } | Job::Hide { .. } => {}
@@ -2914,7 +2964,9 @@ impl Files {
         }
         let what = match job {
             Job::Move { .. } | Job::Gather { .. } | Job::Sort { .. } => "moved",
-            Job::Copy { .. } | Job::Fetch { .. } | Job::Send { .. } | Job::Bring { .. } => "copied",
+            Job::Flow { way: Flow::Move, .. } => "moved",
+            Job::Flow { way: Flow::Bin, .. } => "deleted",
+            Job::Copy { .. } | Job::Fetch { .. } | Job::Send { .. } | Job::Bring { .. } | Job::Flow { .. } => "copied",
             Job::Delete { .. } | Job::DeleteForGood { .. } => "deleted",
             Job::Pack { .. } => "packed",
             Job::Lock { .. } => "locked",
@@ -2968,8 +3020,8 @@ impl Files {
         let copies = || done.steps.iter().filter_map(|s| if let Step::Copied { to } = s { Some(to.clone()) } else { None });
         let mut via = None;
         let (how, came) = match job {
-            Job::Copy { .. } | Job::Match { .. } | Job::Bring { .. } => (How::Copied, std::mem::take(&mut done.came)),
-            Job::Move { .. } | Job::Gather { .. } | Job::Sort { .. } => (How::Moved, done.steps.iter().filter_map(|s| if let Step::Moved { from, to } = s { Some((from.clone(), to.clone())) } else { None }).collect()),
+            Job::Copy { .. } | Job::Match { .. } | Job::Bring { .. } | Job::Flow { way: Flow::Copy, .. } => (How::Copied, std::mem::take(&mut done.came)),
+            Job::Move { .. } | Job::Gather { .. } | Job::Sort { .. } | Job::Flow { way: Flow::Move, .. } => (How::Moved, done.steps.iter().filter_map(|s| if let Step::Moved { from, to } = s { Some((from.clone(), to.clone())) } else { None }).collect()),
             Job::Unpack { zip, .. } => (How::Unpacked, copies().map(|to| (zip.clone(), to)).collect()),
             Job::Fetch { what, .. } => {
                 // The first folder on the way there is the phone itself.
@@ -2984,9 +3036,12 @@ impl Files {
 
     fn finished(&mut self, job: &Job, mut done: Done, stuck: Vec<(Path, Path)>) {
         self.stale = true;
-        let by_itself = matches!(job, Job::Sort { by_itself: true, .. });
-        if by_itself && done.steps.is_empty() {
+        let by_itself = matches!(job, Job::Sort { by_itself: true, .. } | Job::Flow { by_itself: true, .. });
+        if !self.flowed(job, &done) || by_itself && done.steps.is_empty() && done.replaced.is_empty() && !done.stopped {
             return; // nobody asked, and nothing happened
+        }
+        if matches!(job, Job::Flow { by_itself: true, .. }) {
+            done.troubles.clear(); // they stand by the automation
         }
         self.mind_the_rules(job, &done);
         // Tabs that were somewhere in what moved go along with it.
@@ -3066,7 +3121,12 @@ impl Files {
             Job::Redo { .. } if done.steps.is_empty() => (!done.left.is_empty()).then_some(Do::Redo),
             _ => (!done.steps.is_empty() || !done.left.is_empty()).then_some(Do::Undo),
         };
-        self.hands.history.keep(job, &done);
+        // A copy that is made again and again is not what somebody wants to take back.
+        if matches!(job, Job::Flow { way: Flow::Copy, by_itself: true, .. }) {
+            self.hands.offer = None;
+        } else {
+            self.hands.history.keep(job, &done);
+        }
         self.after_locking(job, &done);
         if matches!(job, Job::Copy { .. } | Job::Unpack { .. } | Job::Fetch { .. } | Job::Send { .. } | Job::Match { .. }) {
             self.me().let_go();

@@ -145,7 +145,11 @@ impl Title {
         // On the left how it is sorted, on the right how it is shown. If they do not fit side by side, they go on below.
         let [sorts, shapes, more] = ways(pane, i);
         let (left, right) = (EDGE, w - EDGE);
-        let room = |b: &(String, Act, bool)| s.width(&b.0).max(24.0) + if can_turn(b.1, b.2) { ARROW } else { 0.0 };
+        let room = |b: &(String, Act, bool)| match b.1 {
+            // What does something is a button. What only sorts or sifts stays a word.
+            Act::For(..) => s.plate_width(&b.0, s.sign_on(b.1)),
+            _ => s.width(&b.0).max(24.0) + if can_turn(b.1, b.2) { ARROW } else { 0.0 },
+        };
         let wide_as = |all: &Buttons| all.iter().map(|b| room(b) + WAYS).sum::<f32>() - WAYS;
         let mut y = above + tall + 4.0;
         let mut ways = Vec::new();
@@ -193,6 +197,10 @@ impl Title {
         }
         s.pen = s.c.ink;
         for (x, at, (text, act, on)) in &self.ways {
+            if let Act::For(..) = act {
+                s.plate(area.x + x, y + at, TALL, text, s.sign_on(*act), *act, *on, area.w - EDGE * 2.0, s.c.panel);
+                continue;
+            }
             let w = s.button(area.x + x, y + at, TALL, &wide(text), *act, *on, area.w - EDGE * 2.0);
             if can_turn(*act, *on) {
                 // A small arrow in the air behind the word: down is as always, up is the other way round.

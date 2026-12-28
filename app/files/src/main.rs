@@ -4,6 +4,8 @@
 #![windows_subsystem = "windows"]
 
 mod about;
+mod auto;
+mod automate;
 mod big;
 mod card;
 mod clean;
@@ -41,6 +43,8 @@ mod read;
 mod rules;
 mod say;
 mod secret;
+mod sentence;
+mod signs;
 mod shape;
 mod squares;
 mod stick;
@@ -584,6 +588,7 @@ struct Files {
     /// What it does by itself, because the person said so once.
     tidying: tidy::Tidying,
     sticks: stick::Sticks,
+    autos: auto::Autos,
     secrets: secret::Secrets,
     shown: Option<talk::Shown>,
 }
@@ -646,6 +651,7 @@ impl Files {
             book: None,
             tidying: tidy::Tidying::new(),
             sticks: stick::Sticks::default(),
+            autos: auto::Autos::default(),
             secrets: secret::Secrets::default(),
             shown: None,
         };
@@ -1250,6 +1256,10 @@ impl Files {
                 if spot == Some(Act::Rail) {
                     self.grip = self.talk_grip(y);
                     self.talk_drag(y);
+                }
+                if let Some(act @ Act::Secret(_)) = spot {
+                    (self.focus, self.grip) = (act, if twice { f32::NAN } else { x });
+                    self.talk_mark(x, y, held.shift, twice);
                 }
                 self.window.redraw();
             }
@@ -2104,6 +2114,11 @@ impl App for Files {
                 self.mouse = (x, y);
                 if self.pressed == Some(Act::Rail) {
                     self.talk_drag(y);
+                } else if let Some(Act::Secret(_)) = self.pressed {
+                    if (x - self.grip).abs() > 3.0 {
+                        self.grip = f32::INFINITY;
+                        self.talk_mark(x, y, true, false);
+                    }
                 } else if self.is_talking() {
                     self.by_keys = false;
                     self.hover();
@@ -2259,6 +2274,7 @@ impl App for Files {
                 self.name_the_app();
                 self.tidy_up();
                 self.meet_sticks();
+                self.run_autos();
                 self.stale = true;
                 self.window.redraw();
             }

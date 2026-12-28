@@ -172,6 +172,13 @@ fn file(name: &str) -> Option<PathBuf> {
     Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("speed.exe").join(name))
 }
 
+/// Where one of our files is, in a folder that is there.
+pub fn place(name: &str) -> Option<PathBuf> {
+    let at = file(name)?;
+    fs::create_dir_all(at.parent()?).ok()?;
+    Some(at)
+}
+
 pub fn read(name: &str) -> Option<Vec<u8>> {
     fs::read(file(name)?).ok()
 }

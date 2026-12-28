@@ -142,6 +142,8 @@ pub fn ease(since: Instant, takes: f32, motion: bool) -> f32 {
 
 /// Everything one frame needs while it is drawn.
 pub struct Scene<'a, 'p> {
+    /// Whether one thing is shown as big as the window.
+    pub big: bool,
     pub p: &'a mut Paint<'p>,
     pub c: Colours,
     /// What words and lines are drawn with right now.
@@ -173,6 +175,8 @@ pub struct Scene<'a, 'p> {
     pub target: Option<Act>,
     /// Presses only count inside this.
     pub room: Rect,
+    /// The sentence that is typed in a dialog, and where it stands.
+    pub typed: Option<(Words, f32, f32)>,
 }
 
 impl Scene<'_, '_> {
@@ -247,6 +251,56 @@ impl Scene<'_, '_> {
         words.w
     }
 
+    /// The sign of what this does, if it has one.
+    pub fn sign_on(&self, act: Act) -> Option<Drawing> {
+        // A job that is held goes on with the same button.
+        if act == Act::Do(Do::Pause) && self.hands.busy.as_ref().is_some_and(|b| b.is_paused()) {
+            return Some(crate::drawings::sign::START);
+        }
+        // What is as big as the window goes back with the same button that made it so.
+        if self.big && matches!(act, Act::Big(_)) {
+            return Some(crate::drawings::sign::LEFT);
+        }
+        crate::signs::on(act)
+    }
+
+    /// How wide a button with this on it is.
+    pub fn plate_width(&self, text: &str, sign: Option<Drawing>) -> f32 {
+        self.width(text) + if sign.is_some() { SIGNED } else { UNSIGNED }
+    }
+
+    /// A button that looks like one: words and a sign on a ground of their own, so nobody takes it for a name. It
+    /// stands in the middle of a row of height `h`. Gives how wide it is.
+    #[expect(clippy::too_many_arguments)]
+    pub fn plate(&mut self, x: f32, y: f32, h: f32, text: &str, sign: Option<Drawing>, act: Act, on: bool, most: f32, ground: Colour) -> f32 {
+        let around = if sign.is_some() { SIGNED } else { UNSIGNED };
+        let words = self.p.words(&wide(text), PLAIN, Some((most - around, 1)));
+        let r = rect(x, y + (h - PLATE) / 2.0, words.w + around, PLATE);
+        let over = self.over == Some(act);
+        self.p.fill(r, if on { self.c.hand } else { ground });
+        if over || self.c.edges {
+            self.p.frame(r, if over { 3.0 } else { 2.0 }, if over && !on { self.c.hand } else { self.c.ink });
+        }
+        // It gives a little under the finger.
+        let down = if self.pressed == Some(act) && over { 1.5 } else { 0.0 };
+        let mut left = r.x + 14.0;
+        if let Some(sign) = sign {
+            let at = rect(r.x + 11.0, r.y + (PLATE - 20.0) / 2.0 + down, 20.0, 20.0);
+            if on {
+                self.p.fill(rect(at.x - 4.0, at.y - 4.0, 28.0, 28.0), self.c.ground);
+            }
+            self.sign(sign, at.x, at.y, 20.0, false);
+            left = at.right() + 9.0;
+        }
+        self.p.write(&words, left, r.y + (PLATE - words.h) / 2.0 + down, if on { self.c.on } else { self.c.ink });
+        if self.focus == Some(act) {
+            self.p.frame(rect(r.x - 4.0, r.y - 4.0, r.w + 8.0, r.h + 8.0), 3.0, self.pen);
+        }
+        self.spot(rect(r.x, y, r.w, h), act);
+        self.hear_button(r, act, text.into(), on);
+        r.w
+    }
+
     /// Shows that the keys are on something.
     pub fn show_focus(&mut self, r: Rect, act: Act, ink: Colour) {
         if self.focus == Some(act) {
@@ -269,15 +323,18 @@ impl Scene<'_, '_> {
     pub fn flow(&mut self, buttons: &[(String, Act, bool)], from: (f32, f32), at: (f32, f32), right: f32) -> (f32, f32) {
         let (mut x, mut y) = at;
         for (text, act, on) in buttons {
-            let text = wide(text);
-            let most = right - from.0;
-            let w = self.p.words(&text, PLAIN, Some((most, 1))).w;
-            if x > from.0 && x + w > right {
+            let sign = self.sign_on(*act);
+            if x > from.0 && x + self.plate_width(text, sign) > right {
                 (x, y) = (from.0, y + TALL);
             }
-            x += self.button(x, y, TALL, &text, *act, *on, most).max(24.0) + GAP;
+            x += self.plate(x, y, TALL, text, sign, *act, *on, right - from.0, self.c.panel) + GAP;
         }
         (x, y)
+    }
+
+    /// How wide all of these are beside each other.
+    pub fn flow_width(&self, buttons: &[(String, Act, bool)]) -> f32 {
+        buttons.iter().map(|b| self.plate_width(&b.0, self.sign_on(b.1)) + GAP).sum::<f32>() - GAP
     }
 
     /// A colour behind some of these words, or a line under them.
@@ -336,8 +393,22 @@ impl Scene<'_, '_> {
 
     /// The small sign beside something that can be done. Paler if it cannot be done now.
     pub fn sign(&mut self, sign: Drawing, x: f32, y: f32, size: f32, pale: bool) {
-        for (colour, path) in sign {
-            let colour = if self.c.edges { self.c.ink } else if pale { mix(*colour, self.c.panel, 0.4) } else { *colour };
+        // On a dark ground the deeper colours are too close to it.
+        let light = |colour| match colour {
+            0x1466F0 => 0x3F8BFF,
+            0x53688F => 0x7F97C4,
+            other => other,
+        };
+        for (n, (colour, path)) in sign.iter().enumerate() {
+            // Where everything has the same colour, a gap around each part keeps it apart from the one below.
+            if self.c.edges && n > 0 && *colour != 0xFFFFFF {
+                for (a, b) in [(-1.0, -1.0), (0.0, -1.4), (1.0, -1.0), (1.4, 0.0), (1.0, 1.0), (0.0, 1.4), (-1.0, 1.0), (-1.4, 0.0)] {
+                    self.p.shape(path, rect(0.0, 0.0, 24.0, 24.0), rect(x + a, y + b, size, size), true, self.c.ground);
+                }
+            }
+            let colour = &if self.c.ground == NIGHT.ground { light(*colour) } else { *colour };
+            // In a contrast theme what is drawn in white stays open, or it could not be told apart.
+            let colour = if self.c.edges { if *colour == 0xFFFFFF { self.c.ground } else { self.c.ink } } else if pale { mix(*colour, self.c.panel, 0.4) } else { *colour };
             self.p.shape(path, rect(0.0, 0.0, 24.0, 24.0), rect(x, y, size, size), true, colour);
         }
     }
@@ -359,8 +430,11 @@ impl Scene<'_, '_> {
     }
 }
 
-/// What is between two buttons.
-const GAP: f32 = 20.0;
+/// What is between two buttons, how tall one is, and what is around its words with and without a sign.
+pub const GAP: f32 = 8.0;
+const PLATE: f32 = 36.0;
+const SIGNED: f32 = 54.0;
+const UNSIGNED: f32 = 28.0;
 
 /// How much of a drive is in use, from 0 to 1.
 pub fn used(d: &Drive) -> f32 {
@@ -437,6 +511,7 @@ impl Files {
         let c = self.contrast.map_or(Colours::look(self.look, self.dark), Colours::of);
         let caret_time = self.caret_since.elapsed().as_millis();
         let mut s = Scene {
+            big: false,
             beside: false,
             c,
             pen: c.ink,
@@ -458,6 +533,7 @@ impl Files {
             target: hands.drag.as_ref().and_then(|d| d.to.as_ref()).map(|t| t.1),
             hands: &mut hands,
             room: rect(0.0, 0.0, w, h),
+            typed: None,
             p,
         };
         s.p.fill(rect(0.0, 0.0, w, h), c.ground);
@@ -527,7 +603,9 @@ impl Files {
         } else if self.big.is_some() {
             s.room = all;
             s.p.clip(all);
+            s.big = true;
             big::draw(&mut s, &mut tab.panes[active], active, all, &self.pictures, &self.glance, step);
+            s.big = false;
             s.p.unclip();
         } else {
             let pane_w = (all.w - right) / if split { 2.0 } else { 1.0 };
@@ -685,7 +763,7 @@ fn status(s: &mut Scene, pane: &Pane, i: usize, y: f32, w: f32, narrow: bool, re
     s.hear_words(rect(20.0, y, words.w, STATUS), &says);
     s.pen = s.c.ink;
     if pane.picking {
-        s.button(20.0 + words.w + EDGE, y, STATUS, &wide("Stop picking"), Act::For(i, Do::PickMore), false, 200.0);
+        s.plate(20.0 + words.w + EDGE, y, STATUS, "Stop picking", Some(crate::drawings::sign::STOP), Act::For(i, Do::PickMore), false, 240.0, s.c.ground);
     }
 }
 
@@ -709,10 +787,13 @@ struct Said {
     tall: f32,
 }
 
+/// So wide a button in that line can be.
+const LONGEST: f32 = 320.0;
+
 fn strip_plan(s: &mut Scene, says: Option<Strip>, w: f32) -> Option<Said> {
     let says = says?;
-    let widths: Vec<f32> = says.buttons.iter().map(|b| s.p.words(&wide(&b.0), PLAIN, Some((260.0, 1))).w.max(24.0)).collect();
-    let all: f32 = widths.iter().map(|w| w + EDGE).sum();
+    let widths: Vec<f32> = says.buttons.iter().map(|b| s.plate_width(&b.0, s.sign_on(b.1)).min(LONGEST)).collect();
+    let all: f32 = EDGE + widths.iter().map(|w| w + GAP).sum::<f32>();
     let most = w - 40.0;
     // Next to the words if there is room, or else under them.
     let mut one = s.p.words(&wide(&says.words), PLAIN, None).w;
@@ -730,7 +811,7 @@ fn strip_plan(s: &mut Scene, says: Option<Strip>, w: f32) -> Option<Said> {
             (x, y) = (20.0, y + TALL);
         }
         places.push((x, y));
-        x += wide + EDGE;
+        x += wide + GAP;
     }
     let tall = if beside { STATUS } else if places.is_empty() { words.h + 20.0 } else { y + TALL };
     Some(Said { says, words, places, tall })
@@ -745,12 +826,7 @@ fn draw_strip(s: &mut Scene, said: Said, top: f32, w: f32) {
     let y = if said.tall > STATUS { 10.0 } else { (said.tall - said.words.h) / 2.0 };
     s.p.write(&said.words, 20.0, top + y, s.pen);
     for ((text, act), (x, y)) in said.says.buttons.into_iter().zip(said.places) {
-        let text = wide(&text);
-        s.button(x, top + y, TALL, &text, act, false, 260.0);
-        if s.over != Some(act) {
-            let one = s.p.words(&text, PLAIN, Some((260.0, 1)));
-            s.underline(x, top + y + (TALL - one.h) / 2.0 + one.baseline, one.w, 2.0);
-        }
+        s.plate(x, top + y, TALL, &text, s.sign_on(act), act, false, LONGEST, s.c.ground);
     }
     s.pen = s.c.ink;
     if let Some(part) = said.says.part {
@@ -776,8 +852,9 @@ fn draw_menu(s: &mut Scene, menu: &Menu, w: f32, h: f32) {
     let texts: Vec<(Words, Words)> = menu.items.iter().map(|i| (s.p.words(&wide(&i.0), PLAIN, Some((320.0, 1))), s.p.words(&wide(if i.1 == "✓" { "" } else { i.1 }), SMALL, None))).collect();
     let (one, two) = texts.iter().fold((0f32, 0f32), |m, t| (m.0.max(t.0.w), m.1.max(t.1.w)));
     let checks = menu.items.iter().any(|i| i.1 == "✓");
-    // A colour of the window stands in front of its name.
-    let dab = if menu.items.iter().any(|i| matches!(i.2, Do::Look(_) | Do::Label(Some(_)))) { 34.0 } else { 0.0 };
+    // The sign of what it does stands in front of it, or the colour it is about.
+    let signs: Vec<Option<Drawing>> = menu.items.iter().map(|i| crate::signs::of(i.2)).collect();
+    let dab = if signs.iter().any(Option::is_some) || menu.items.iter().any(|i| matches!(i.2, Do::Look(_) | Do::Label(Some(_)))) { 34.0 } else { 0.0 };
     let (mw, mh) = ((one + two + dab + 40.0 + if two > 0.0 || checks { 40.0 } else { 0.0 }).max(220.0), tall * texts.len() as f32 + 8.0);
     let up = menu.at.1 + mh > h - 6.0 && menu.at.1 > h / 2.0;
     let y = if up { menu.at.1 - mh } else { menu.at.1 }.min(h - mh - 6.0).max(6.0);
@@ -808,6 +885,15 @@ fn draw_menu(s: &mut Scene, menu: &Menu, w: f32, h: f32) {
         }
         if let Do::Label(Some(n)) = act {
             label(s, *n, r.x + 14.0, line.y + (tall - 26.0) / 2.0, 26.0, if on { s.c.on } else { s.c.ground });
+        }
+        if let Some(drawing) = signs[i] {
+            let size = (tall - 10.0).min(22.0);
+            let at = rect(r.x + 16.0 + (22.0 - size) / 2.0, line.y + (tall - size) / 2.0, size, size);
+            if on {
+                // Its colours need the ground of the menu behind them.
+                s.p.fill(rect(at.x - 4.0, at.y - 4.0, size + 8.0, size + 8.0), s.c.ground);
+            }
+            s.sign(drawing, at.x, at.y, size, false);
         }
         s.p.write(text, r.x + 20.0 + dab, line.y + (tall - text.h) / 2.0, ink);
         s.p.write(keys, r.right() - 20.0 - keys.w, line.y + (tall - keys.h) / 2.0, if on { ink } else { s.c.soft });

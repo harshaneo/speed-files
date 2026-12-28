@@ -25,8 +25,8 @@ const DAY: Duration = Duration::from_secs(24 * 3600);
 const OVER: u32 = 7;
 const LONG_OVER: u32 = 90;
 const MOST_FOLDERS: usize = 8;
-const GO: usize = 1000;
-const STOP: usize = 1001;
+pub const GO: usize = 1000;
+pub const STOP: usize = 1001;
 
 /// The folders this is about.
 #[derive(Clone)]

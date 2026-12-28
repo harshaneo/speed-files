@@ -804,7 +804,7 @@ struct Joiner {
     files: Vec<(Path, Found)>,
 }
 
-const JOIN: usize = 1_000_000;
+pub const JOIN: usize = 1_000_000;
 
 impl Dialog for Joiner {
     fn sheet(&self, _: &Files) -> Option<Sheet> {

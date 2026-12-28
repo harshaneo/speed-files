@@ -53,13 +53,16 @@ pub struct Tidying {
     due: Option<Instant>,
     seen: HashMap<Path, (u64, u64, Instant)>,
     tried: HashMap<Path, Instant>,
+    /// When it was looked last whether what stays by itself is still there.
+    pruned: Option<Instant>,
+    looked: Option<Instant>,
     /// Somebody already sleeps until it is time to look again.
     waking: Arc<AtomicBool>,
 }
 
 impl Tidying {
     pub fn new() -> Tidying {
-        Tidying { rules: Rules::load(), read: Rules::kept_at(), age: None, due: None, seen: HashMap::new(), tried: HashMap::new(), waking: Arc::default() }
+        Tidying { rules: Rules::load(), read: Rules::kept_at(), age: None, due: None, seen: HashMap::new(), tried: HashMap::new(), pruned: None, looked: None, waking: Arc::default() }
     }
 
     pub fn keep(&mut self) {
@@ -116,9 +119,9 @@ struct Tidier {
     groups: u8,
 }
 
-const NOW: usize = 100;
-const KEEP: usize = 101;
-const STOP: usize = 102;
+pub const NOW: usize = 100;
+pub const KEEP: usize = 101;
+pub const STOP: usize = 102;
 
 impl Tidier {
     fn rule(&self, files: &Files) -> Option<u8> {
@@ -221,11 +224,22 @@ impl Files {
 
     /// Looks for new files in the folders that keep themselves tidy. This is asked very often, so mostly it does nothing.
     pub fn tidy_up(&mut self) {
-        let age = self.shelf.age();
-        if self.guest || self.tidying.age == Some(age) && self.tidying.due.is_none_or(|due| Instant::now() < due) {
+        // The age of the list only says whether things have other numbers now. A new file does not change that.
+        let age = self.shelf.index.read().unwrap().changes();
+        let is_due = self.tidying.due.is_some_and(|due| Instant::now() >= due);
+        if self.guest || self.tidying.age == Some(age) && !is_due {
             return;
         }
+        // Something on the drives changes all the time, and mostly it is nothing for a tidy folder.
+        if self.tidying.age.is_some() && !is_due && self.tidying.looked.is_some_and(|l| l.elapsed() < Duration::from_secs(2)) {
+            return self.wake_after(Duration::from_secs(2));
+        }
+        self.tidying.looked = Some(Instant::now());
         self.tidying.fresh();
+        if !self.tidying.rules.alone.is_empty() && self.tidying.pruned.is_none_or(|t| t.elapsed() >= AGAIN) && !self.shelf.is_checking() && !self.shelf.is_opening() && !self.shelf.is_counting() && crate::auto::prune(&mut self.tidying.rules, &self.shelf.index.read().unwrap()) {
+            self.tidying.keep();
+        }
+        self.tidying.pruned = self.tidying.pruned.filter(|t| t.elapsed() < AGAIN).or_else(|| Some(Instant::now()));
         if self.tidying.rules.tidy.is_empty() {
             (self.tidying.age, self.tidying.due) = (Some(age), None);
             return;
@@ -273,6 +287,9 @@ impl Files {
         if self.tidying.rules == Rules::default() {
             return;
         }
+        if matches!(job, Job::Undo { .. }) {
+            self.leave_what_came_back(done);
+        }
         let rules = &mut self.tidying.rules;
         let mut any = false;
         for step in &done.steps {
@@ -280,7 +297,7 @@ impl Files {
                 any |= rules.follow(from, to);
             }
             if let Step::Moved { to, .. } | Step::Copied { to } = step
-                && !matches!(job, Job::Sort { .. })
+                && !matches!(job, Job::Sort { .. } | Job::Flow { .. })
                 && parent(to).is_some_and(|up| rules.tidy.iter().any(|t| same_name(&t.at, up)))
                 && !rules.alone.contains(to)
             {

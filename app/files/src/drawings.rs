@@ -50,9 +50,9 @@ pub const FOUND: Drawing = &[(PALE, "M6 26a20 20 0 1 1 40 0a20 20 0 1 1-40 0z"),
 pub const BIGGEST: Drawing = &[(LEAF, "M6 38h14v20H6z"), (GREEN, "M25 24h14v34H25z"), (BLUE, "M44 6h14v52H44z")];
 /// A folder one can look through, and two that are held next to each other.
 pub const HOLLOW: Drawing = &[(AMBER, "M4 9h20l6 7h30v41H4z"), (WHITE, "M10 27h44v24H10z")];
-pub const COMPARE: Drawing = &[(AMBER, "M2 6h13l4 5h21v20H2z"), (YELLOW, "M0 17h42l-2.500 18H2.500z"), (GREEN, "M26 31h13l4 5h21v20H26z"), (LEAF, "M22 42h42l-2.500 18H24.500z")];
+pub const COMPARE: Drawing = &[(AMBER, "M2 6h13l4 5h21v20H2z"), (YELLOW, "M0 17h42l-2.5 18H2.5z"), (GREEN, "M26 31h13l4 5h21v20H26z"), (LEAF, "M22 42h42l-2.5 18H24.5z")];
 /// A sheet that only a question is left of.
-pub const GONE: Drawing = &[(0xD3E2FB, "M12 4h28l14 14v42H12z"), (0x93B2E4, "M40 4l14 14H40z"), (BLUE, "M22 31a10 10 0 1 1 12.500 9.700V46h-5V36.500h2.500a5 5 0 1 0-5-5.500zM29.500 49h5v5h-5z")];
+pub const GONE: Drawing = &[(0xD3E2FB, "M12 4h28l14 14v42H12z"), (0x93B2E4, "M40 4l14 14H40z"), (BLUE, "M22 31a10 10 0 1 1 12.5 9.7V46h-5V36.5h2.5a5 5 0 1 0-5-5.5zM29.5 49h5v5h-5z")];
 /// A paper label with a hole for the string, in every colour there is.
 pub const LABELS: [Drawing; 6] = [
     &[(RED, TAG), (ROSE, TAG_LIGHT), (WHITE, HOLE)],
@@ -63,7 +63,7 @@ pub const LABELS: [Drawing; 6] = [
     &[(VIOLET, TAG), (0xA48BFF, TAG_LIGHT), (WHITE, HOLE)],
 ];
 pub const TAG: &str = "M3 13h38l20 19-20 19H3z";
-const TAG_LIGHT: &str = "M3 13h38l7 6.500H3z";
+const TAG_LIGHT: &str = "M3 13h38l7 6.5H3z";
 const HOLE: &str = "M37 32a5 5 0 1 1 10 0a5 5 0 1 1-10 0z";
 pub const TWICE: Drawing = &[(0x93B2E4, "M8 4h32v42H8z"), (BLUE, "M14 11h20v5H14z"), (0xD3E2FB, "M24 18h32v42H24z"), (BLUE, "M30 25h20v5H30zM30 35h20v4H30zM30 43h20v4H30z")];
 
@@ -90,9 +90,9 @@ pub mod sign {
     pub const COPY: Drawing = &[(PALE, "M2 1h13v16H2z"), (BLUE, "M9 7h13v16H9z")];
     pub const ZIP: Drawing = &[(0xF0C07A, "M5 3h14l3 6H2z"), (0xCC8C3E, "M2 9h20v13H2z"), (0x8A5216, "M10 3h4v11h-4z")];
     pub const UNZIP: Drawing = &[(0xCC8C3E, "M2 12h20v11H2z"), (GREEN, "M9.5 10V7H6l6-7 6 7h-3.5v3z")];
-    pub const BACK: Drawing = &[(STEEL, "M3 11h18l-2 12H5z"), (GREEN, "M9.500 17V8H6l6-7 6 7h-3.500v9z")];
+    pub const BACK: Drawing = &[(STEEL, "M3 11h18l-2 12H5z"), (GREEN, "M9.5 17V8H6l6-7 6 7h-3.5v9z")];
     pub const ADDRESS: Drawing = &[(BLUE, "M2 4h20v4H2zM2 10.5h20v4H2zM2 17h12v4H2z")];
-    pub const LOCK: Drawing = &[(SLATE, "M6 11V7.5a6 6 0 0 1 12 0V11h-3.5V7.5a2.5 2.5 0 0 0-5 0V11z"), (DEEP, "M3 10h18v13H3z"), (YELLOW, "M10.5 14h3v5h-3z")];
+    pub const LOCK: Drawing = &[(STEEL, "M6 11V7.5a6 6 0 0 1 12 0V11h-3.5V7.5a2.5 2.5 0 0 0-5 0V11z"), (BLUE, "M3 10h18v13H3z"), (YELLOW, "M10.5 14h3v5h-3z")];
     pub const DELETE: Drawing = &[(RED, "M4 8h16l-2 15H6z"), (0xA31510, "M2 3h7V1h6v2h7v4H2z")];
     pub const FIND: Drawing = &[(BLUE, "M1 9.5a8.5 8.5 0 1 1 17 0a8.5 8.5 0 1 1-17 0zM5 9.5a4.5 4.5 0 1 1 9 0a4.5 4.5 0 1 1-9 0z"), (AMBER, "M13.5 16.5l3-3 7 7-3 3z")];
     pub const PICK: Drawing = &[(GREEN, "M1 13l4-4 5 5L20 4l4 4-14 14z")];
@@ -103,5 +103,86 @@ pub mod sign {
     pub const TAB: Drawing = &[(BLUE, "M1 9h7V4h9v5h6v12H1z")];
     pub const SIDE: Drawing = &[(PALE, "M1 4h10v17H1z"), (BLUE, "M13 4h10v17H13z")];
     pub const USED: Drawing = &[(BLUE, "M1 12a11 11 0 1 1 22 0a11 11 0 1 1-22 0z"), (WHITE, "M10.5 5h3v6l4.5 3-1.7 2.5-5.8-3.8z")];
+    /// What happens by itself, as fast as lightning.
+    pub const AUTOMATE: Drawing = &[(0x7C4DFF, "M13 0L3 13.5h7L7.5 24 21 9.5h-7.5L18 0z"), (0xBCA4FF, "M13 0L3 13.5h4L17 0z")];
     pub const EJECT: Drawing = &[(GREEN, "M12 2l10 11H2zM2 16h20v5H2z")];
+
+    // ---------- To begin and to end ----------
+    pub const START: Drawing = &[(GREEN, "M4 1l18 11L4 23z")];
+    pub const STOP: Drawing = &[(RED, "M3 3h18v18H3z")];
+    pub const PAUSE: Drawing = &[(ORANGE, "M3 2h7v20H3zM14 2h7v20h-7z")];
+    pub const ONCE: Drawing = &[(BLUE, "M2 2l13 10L2 22zM17 2h4.5v20H17z")];
+    pub const CLOSE: Drawing = &[(0x7088B5, "M4 1l8 8 8-8 3 3-8 8 8 8-3 3-8-8-8 8-3-3 8-8-8-8z")];
+    pub const LEFT: Drawing = &[(0x7088B5, "M22 8H12V2L1 12l11 10v-6h10z")];
+    pub const PREVIOUS: Drawing = &[(BLUE, "M16 1l4 4-7 7 7 7-4 4L5 12z")];
+    pub const NEXT: Drawing = &[(BLUE, "M8 1l11 11L8 23l-4-4 7-7-7-7z")];
+    pub const REPEAT: Drawing = &[(BLUE, "M12 4a9.5 9.5 0 1 0 9.5 9.5h-4A5.5 5.5 0 1 1 12 8v4l7-6-7-6z")];
+    pub const REDO: Drawing = &[(GREEN, "M14 1v6H9a7.5 7.5 0 0 0 0 15h9v-4.5H9a3 3 0 0 1 0-6h5v6L23 9z")];
+    pub const SAVE: Drawing = &[(BLUE, "M1 15h4v4h14v-4h4v8H1z"), (GREEN, "M9 1h6v8h4.5L12 17 4.5 9H9z")];
+    pub const PLUS: Drawing = &[(GREEN, "M9.5 2h5v7.5H22v5h-7.5V22h-5v-7.5H2v-5h7.5z")];
+    pub const MINUS: Drawing = &[(ORANGE, "M2 9.5h20v5H2z")];
+
+    // ---------- To look at something, and to know more ----------
+    pub const SHOW: Drawing = &[(PALE, "M1 2h22v20H1z"), (BLUE, "M13 4h8v8l-2.7-2.7-3.8 3.8-2.6-2.6L15.7 6.7zM11 20H3v-8l2.7 2.7 3.8-3.8 2.6 2.6L8.3 17.3z")];
+    pub const INFO: Drawing = &[(BLUE, "M1 12a11 11 0 1 1 22 0a11 11 0 1 1-22 0z"), (WHITE, "M10.2 5h3.6v3.6h-3.6zM10.2 10.5h3.6V19h-3.6z")];
+    pub const ASK: Drawing = &[(ORANGE, "M1 12a11 11 0 1 1 22 0a11 11 0 1 1-22 0z"), (WHITE, "M7.5 5h9v8h-3v2.5h-3v-5h3V8h-6zM10.5 17h3v3h-3z")];
+    pub const MORE: Drawing = &[(BLUE, "M1 9.5h5v5H1zM9.5 9.5h5v5h-5zM18 9.5h5v5h-5z")];
+    pub const EYE: Drawing = &[(BLUE, "M0 12L6 5h12l6 7-6 7H6z"), (WHITE, "M7.5 12a4.5 4.5 0 1 1 9 0a4.5 4.5 0 1 1-9 0z"), (DEEP, "M9.7 12a2.3 2.3 0 1 1 4.6 0a2.3 2.3 0 1 1-4.6 0z")];
+    pub const EYE_SHUT: Drawing = &[(STEEL, "M0 12L6 5h12l6 7-6 7H6z"), (WHITE, "M7.5 12a4.5 4.5 0 1 1 9 0a4.5 4.5 0 1 1-9 0z"), (RED, "M3 20.5L18.5 1l3 2.5L6 23z")];
+    pub const GLOBE: Drawing = &[(SKY, "M1 12a11 11 0 1 1 22 0a11 11 0 1 1-22 0z"), (GREEN, "M4.5 4.5L11 2.5l2.5 5-3.5 3-1 5-4.5-2-2.5-5zM14 12l7-1 .5 3-4.5 7-3.5-3z")];
+    pub const SHIELD: Drawing = &[(GREEN, "M12 0l10 3.5V12l-3 7-7 5-7-5-3-7V3.5z"), (WHITE, "M5.5 11.5l2.5-2.5 2.8 2.8L16 6.5 18.5 9l-7.7 7.7z")];
+    pub const ADMIN: Drawing = &[(BLUE, "M12 0l10 3.5V12l-3 7-7 5-7-5-3-7V3.5z"), (YELLOW, "M12 0l10 3.5V12H12zM12 12v12l-7-5-3-7z")];
+    pub const NUMBER: Drawing = &[(0x7C4DFF, "M6 2h3.5v20H6zM14.5 2H18v20h-3.5z"), (0x7C4DFF, "M1 6.5h22V10H1zM1 14h22v3.5H1z")];
+
+    // ---------- Windows, addresses and other apps ----------
+    pub const WINDOW: Drawing = &[(BLUE, "M1 2h22v5H1z"), (PALE, "M1 7h22v13H1z"), (GREEN, "M15 11h4v4h4v4h-4v4h-4v-4h-4v-4h4z")];
+    pub const WITH: Drawing = &[(BLUE, "M1 2h22v5H1z"), (PALE, "M1 7h22v15H1z"), (ORANGE, "M5 12.5h6V9l8 5.5-8 5.5v-3.5H5z")];
+    pub const APPS: Drawing = &[(BLUE, "M1 1h10v10H1z"), (GREEN, "M13 1h10v10H13z"), (YELLOW, "M1 13h10v10H1z"), (RED, "M13 13h10v10H13z")];
+    pub const TERMINAL: Drawing = &[(SLATE, "M1 3h22v18H1z"), (WHITE, "M4 8l2-2 5.5 5.5L6 17l-2-2 3.5-3.5zM12.5 14.5H19V17h-6.5z")];
+    pub const TYPE: Drawing = &[(PALE, "M0 5h24v14H0z"), (BLUE, "M3 10.5h10v3H3z"), (RED, "M15.5 7.5h2.5v9h-2.5z")];
+    pub const GO_TO: Drawing = &[(PALE, "M1 1h22v7H1z"), (GREEN, "M2 13.5h10V9.5l11 7-11 7v-4H2z")];
+    pub const SHORTCUT: Drawing = &[(PALE, "M3 1h18v22H3z"), (BLUE, "M6.5 19.5V10H12V5.5l7 6-7 6V13H9.5v6.5z")];
+
+    // ---------- Words that are typed ----------
+    pub const CUT: Drawing = &[(STEEL, "M4.5 1h3.5l9 14-2.5 1.8z"), (SLATE, "M19.5 1H16L7 15l2.5 1.8z"), (RED, "M1.5 18.5a4.5 4.5 0 1 1 9 0a4.5 4.5 0 1 1-9 0zM4 18.5a2 2 0 1 0 4 0a2 2 0 1 0-4 0z"), (RED, "M13.5 18.5a4.5 4.5 0 1 1 9 0a4.5 4.5 0 1 1-9 0zM16 18.5a2 2 0 1 0 4 0a2 2 0 1 0-4 0z")];
+    pub const PASTE: Drawing = &[(AMBER, "M2 3h20v20H2z"), (WHITE, "M5 7h14v13H5z"), (SLATE, "M7 0h10v6H7z"), (BLUE, "M7.5 9.5h9v2.5h-9zM7.5 14.5h9V17h-9z")];
+    pub const MARK: Drawing = &[(BLUE, "M0 4h24v16H0z"), (WHITE, "M4 8h13v2.5H4zM4 13.5h9V16H4z")];
+
+    // ---------- On the side, hidden, or with a colour ----------
+    pub const PIN: Drawing = &[(STEEL, "M10.6 15h2.8v9h-2.8z"), (RED, "M6 0h12v3.5l-2.5 1.5v5.5L20 14v3.5H4V14l4.5-3.5V5L6 3.5z")];
+    pub const UNPIN: Drawing = &[(STEEL, "M6 0h12v3.5l-2.5 1.5v5.5L20 14v3.5h-6.6V24h-2.8v-6.5H4V14l4.5-3.5V5L6 3.5z"), (RED, "M2 20.5L19.5 3l2.5 2.5L4.5 23z")];
+    pub const LABEL: Drawing = &[(PINK, "M1 4h13l9 8-9 8H1z"), (WHITE, "M4 10.3h3.4v3.4H4z")];
+    pub const OTHERS: Drawing = &[(GREEN, "M1 1h10v10H1zM13 13h10v10H13z"), (PALE, "M13 1h10v10H13zM1 13h10v10H1z")];
+
+    // ---------- Photos, films and papers ----------
+    pub const TURN: Drawing = &[(PALE, "M1 11h13v12H1z"), (BLUE, "M5 9V6.5a5.5 5.5 0 0 1 5.5-5.5h4A5.5 5.5 0 0 1 20 6.5V10h4l-6 7-6-7h4V6.5A1.5 1.5 0 0 0 14.5 5h-4A1.5 1.5 0 0 0 9 6.5V9z")];
+    pub const TURN_LEFT: Drawing = &[(PALE, "M10 11h13v12H10z"), (BLUE, "M19 9V6.5a5.5 5.5 0 0 0-5.5-5.5h-4A5.5 5.5 0 0 0 4 6.5V10H0l6 7 6-7H8V6.5A1.5 1.5 0 0 1 9.5 5h4A1.5 1.5 0 0 1 15 6.5V9z")];
+    pub const FLIP: Drawing = &[(STEEL, "M11 0h2v24h-2z"), (PALE, "M9 3v18H0z"), (BLUE, "M15 3v18h9z")];
+    pub const FLIP_OVER: Drawing = &[(STEEL, "M0 11h24v2H0z"), (PALE, "M3 9h18V0z"), (BLUE, "M3 15h18v9z")];
+    pub const CROP: Drawing = &[(GREEN, "M4.5 0H8v16h16v3.5H4.5z"), (SLATE, "M0 4.5h19.5V24H16V8H0z")];
+    pub const PRINT: Drawing = &[(PALE, "M5 0h14v8H5z"), (SLATE, "M0 7h24v11H0z"), (PALE, "M5 13h14v11H5z"), (BLUE, "M7.5 15.5h9v2h-9zM7.5 19.5h9v2h-9z")];
+    pub const DESKTOP: Drawing = &[(SLATE, "M0 1h24v17H0zM5 20.5h14V23H5z"), (SKY, "M2.5 3.5h19v12h-19z"), (GREEN, "M2.5 15.5V13L8 7.5l5 5 3-3 5.5 4.5v1.5z")];
+    pub const CHANGE: Drawing = &[(BLUE, "M2 4h11V0l10 6-10 6V8H2z"), (GREEN, "M22 16H11v-4L1 18l10 6v-4h11z")];
+    pub const FIT: Drawing = &[(ORANGE, "M10.5 1h3v22h-3z"), (BLUE, "M0 10h3.5V6l6 6-6 6v-4H0zM24 10h-3.5V6l-6 6 6 6v-4H24z")];
+    pub const PAGES: Drawing = &[(RED, "M3 0h13l5 5v19H3z"), (ROSE, "M16 0l5 5h-5z"), (WHITE, "M6.5 9h11v2.5h-11zM6.5 14h11v2.5h-11zM6.5 19h7v2.5h-7z")];
+    pub const JOIN: Drawing = &[(RED, "M1 0h9v12H1z"), (ORANGE, "M14 0h9v12h-9z"), (GREEN, "M9.5 11h5v5H20l-8 8-8-8h5.5z")];
+    pub const OUT: Drawing = &[(PALE, "M3 1h15v22H3z"), (RED, "M10 12h13v5H10z")];
+
+    // ---------- Folders and drives ----------
+    pub const PLAIN: Drawing = &[(AMBER, "M2 4h7l2 3h11v3H2z"), (YELLOW, "M2 9h20v12H2z")];
+    pub const EMPTY: Drawing = &[(AMBER, "M1 3h8.5l2 3H23v16H1zM4 9v10h16V9z")];
+    pub const TIDY: Drawing = &[(STEEL, "M2 0h20v24H2z"), (GREEN, "M4.5 2.5h15v5h-15z"), (YELLOW, "M4.5 9.5h15v5h-15z"), (BLUE, "M4.5 16.5h15v5h-15z"), (WHITE, "M10 4h4v2h-4zM10 11h4v2h-4zM10 18h4v2h-4z")];
+    pub const CLEAN: Drawing = &[(ORANGE, "M20 0l4 3-9.5 10.5-4-3.5z"), (SLATE, "M8.5 9L17 16l-2 2.7-9-7.2z"), (YELLOW, "M5 12.5l9 7.2L12 24H0z")];
+    pub const FULL: Drawing = &[(PALE, "M1 12a11 11 0 1 1 22 0a11 11 0 1 1-22 0z"), (RED, "M12 12V1a11 11 0 1 1-11 11z")];
+    pub const TWICE: Drawing = &[(ORANGE, "M0 4h11v16H0zM13 4h11v16H13z"), (WHITE, "M2.5 7.5h6V10h-6zM2.5 12h6v2.5h-6zM15.5 7.5h6V10h-6zM15.5 12h6v2.5h-6z")];
+    pub const WHERE_TO: Drawing = &[(AMBER, "M1 3h8.5l2 3H23v16H1z"), (WHITE, "M8 8h8.5v6.5h-3v1.5h-3v-4h3V10.5H8zM10.5 17.5h3v2.5h-3z")];
+    pub const NET: Drawing = &[(RED, "M1 12a11 11 0 1 1 22 0a11 11 0 1 1-22 0zM7 12a5 5 0 1 0 10 0a5 5 0 1 0-10 0z"), (SILVER, "M10 1.2h4v6.3h-4zM10 16.5h4v6.3h-4zM1.2 10h6.3v4H1.2zM16.5 10h6.3v4h-6.3z")];
+    pub const STICK: Drawing = &[(STEEL, "M7 0h10v8H7z"), (SLATE, "M9 3h2v2.5H9zM13 3h2v2.5h-2z"), (BLUE, "M4 8h16v16H4z"), (WHITE, "M8.5 12h7v3h-7z")];
+    pub const PHONE: Drawing = &[(SLATE, "M5 0h14v24H5z"), (SKY, "M7.5 3h9v16h-9z"), (WHITE, "M10.5 20.5h3v2h-3z")];
+    pub const VAULT: Drawing = &[(SLATE, "M0 1h24v20H0zM3 21h5v3H3zM16 21h5v3h-5z"), (STEEL, "M3 4h18v14H3z"), (YELLOW, "M7.5 11a4.5 4.5 0 1 1 9 0a4.5 4.5 0 1 1-9 0z"), (SLATE, "M10.5 11a1.5 1.5 0 1 1 3 0a1.5 1.5 0 1 1-3 0z")];
+    pub const UNLOCK: Drawing = &[(STEEL, "M6 10V6.5a6 6 0 0 1 12 0h-3.5a2.5 2.5 0 0 0-5 0V10z"), (BLUE, "M3 10h18v13H3z"), (YELLOW, "M10.5 14h3v5h-3z")];
+
+    // ---------- With a pen ----------
+    pub const PEN: Drawing = &[(GREEN, "M3 16.5L14.5 5l4.5 4.5L7.5 21H3z"), (SLATE, "M16 3.5L18.5 1 23 5.5 20.5 8z")];
+    pub const NO_PEN: Drawing = &[(STEEL, "M3 16.5L14.5 5l4.5 4.5L7.5 21H3zM16 3.5L18.5 1 23 5.5 20.5 8z"), (RED, "M1 4l3-3 19 19-3 3z")];
 }

@@ -32,7 +32,7 @@ const TOO_LONG: usize = 256;
 /// The folder names of the copies that other apps get end with this, so that the next start knows them.
 const PLAIN: &str = " locked";
 
-const GO: usize = 1000;
+pub const GO: usize = 1000;
 const SHOW: usize = 1001;
 const OLD: usize = 1010;
 

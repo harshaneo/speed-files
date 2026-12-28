@@ -1,6 +1,8 @@
-//! What there is to know about the thing in your hand, or about the page itself if nothing is, and the seven things that
+//! What there is to know about the thing in your hand, or about the page itself if nothing is, and the eight things that
 //! can be done then. It is worked out only when something about it changed.
 
+use crate::auto::can_start_from;
+use crate::automate::{AUTOMATE, AUTOMATIONS};
 use crate::diary::{Gone, Now};
 use crate::draw::{number, plain};
 use crate::drawings::{Drawing, sign};
@@ -358,7 +360,7 @@ impl Files {
         card
     }
 
-    /// Always seven, so what stands below them never moves.
+    /// Always eight, so what stands below them never moves.
     fn jobs(&self, index: &Index, i: usize, what: &[Path]) -> Vec<Job> {
         let pane = &self.tabs[self.tab].panes[i];
         let page = &pane.page;
@@ -367,6 +369,9 @@ impl Files {
         let (here, to) = (|act: Do| Act::For(i, act), |act: Do| Act::To(i, act));
         let find = job(sign::FIND, "Find a file", Act::Find(i));
         let undo = only(self.hands.history.can_undo(), job(sign::UNDO, "Take the last thing back", here(Do::Undo)));
+        // Where nothing can begin, this shows all there are.
+        let own_folder = pane.folder().filter(can_start_from);
+        let automate = job(sign::AUTOMATE, match &own_folder { Some(at) if at.len() < 3 => "Automate this drive", Some(_) => AUTOMATE, None => AUTOMATIONS }, here(Do::Automate));
         let own = page.from();
         if let Some(gone) = pane.gone(&[]) {
             return vec![
@@ -381,6 +386,7 @@ impl Files {
                 find,
                 only(pane.place != Place::Gone(Vec::new()), job(sign::USED, "See all that is gone", here(Do::AllGone))),
                 job(sign::TAB, "Open another tab", Act::NewTab),
+                automate,
                 undo,
             ];
         }
@@ -394,6 +400,7 @@ impl Files {
                     only(some, job(sign::PICK, "Pick everything", here(Do::PickAll))),
                     only(some && own.is_none(), job(sign::BIG, "See the biggest in here", here(Do::Biggest))),
                     job(sign::ADDRESS, "Copy this address", here(Do::CopyPath)),
+                    automate,
                     undo,
                 ];
             }
@@ -410,6 +417,7 @@ impl Files {
                 job(sign::ADDRESS, "Go to an address", Act::Address(i)),
                 job(sign::TAB, "Open another tab", Act::NewTab),
                 job(sign::SIDE, if two { "See one place only" } else { "See two places at once" }, Act::Sides),
+                automate,
                 undo,
             ];
         }
@@ -427,6 +435,7 @@ impl Files {
                 job(sign::ADDRESS, "Copy its address", to(Do::CopyPath)),
                 find,
                 if leaves { job(sign::EJECT, "Take it out safely", to(Do::TakeOut)) } else { job(sign::USED, "See what you just used", Act::JustUsed) },
+                only(e.is_some() && own.is_none() && can_start_from(one), job(sign::AUTOMATE, "Automate this drive", to(Do::Automate))),
                 undo,
             ];
         }
@@ -441,11 +450,15 @@ impl Files {
             job(sign::COPY, &format!("Copy {it}"), to(Do::Copy)),
             if zip { job(sign::UNZIP, "Unpack it", to(Do::Unpack)) } else { only(may, job(sign::ZIP, &format!("Make a zip of {it}"), to(Do::Pack))) },
             match one {
-                None => undo,
+                None => job(sign::ADDRESS, "Copy their addresses", to(Do::CopyPath)),
                 Some(_) if page.spread => job(sign::FOLDER, "Show its folder", to(Do::Show)),
                 Some(_) => job(sign::ADDRESS, "Copy its address", to(Do::CopyPath)),
             },
             only(may || page.own.as_ref().is_some_and(|o| o.vault), job(sign::DELETE, &format!("Delete {it}"), to(Do::Delete))),
+            match one {
+                Some(one) if folder && e.is_some() && ours && can_start_from(one) => job(sign::AUTOMATE, AUTOMATE, to(Do::Automate)),
+                _ => undo,
+            },
         ]
     }
 }

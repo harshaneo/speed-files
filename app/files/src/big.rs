@@ -24,7 +24,7 @@ pub fn draw(s: &mut Scene, pane: &mut Pane, i: usize, area: Rect, pictures: &Pic
         }
     }
     let buttons: Vec<(String, Act, bool)> = buttons.into_iter().map(|(text, act)| (text.into(), act, act == Act::To(i, Do::Details) && pane.card.about)).collect();
-    let all: f32 = buttons.iter().map(|b| s.width(&b.0).max(24.0) + 20.0).sum::<f32>() - 20.0;
+    let all = s.flow_width(&buttons);
     // In a small window the name has a line of its own.
     let beside = area.w - EDGE * 2.0 - all >= 260.0;
     let right = area.right() - EDGE;
