@@ -64,6 +64,8 @@ pub struct Colours {
     /// The signposts and the frame around every preview.
     pub sign: Colour,
     pub sign_ink: Colour,
+    /// A thin line at the top that has to be seen, such as below the field for finding.
+    pub glow: Colour,
     /// What lies behind marked words.
     pub mark: Colour,
     /// A drive with hardly any room left.
@@ -78,12 +80,18 @@ pub struct Colours {
 
 const SKY: Colours = Colours {
     ground: 0xFFFFFF, ink: 0x0B1F44, soft: 0x44587F, band: 0x1466F0, on_band: 0xFFFFFF, dim: 0x0D4FC4, panel: 0xD3E6FF, hover: 0xE8F1FF, rest: 0xC3D6F2,
-    hand: 0x1466F0, on: 0xFFFFFF, sign: 0xFFC61A, sign_ink: 0x0B1F44, mark: 0xFFC61A, full: 0xE5261F, paper: 0xFFFFFF, paper_ink: 0x0B1F44, paper_soft: 0x44587F, edges: false,
+    hand: 0x1466F0, on: 0xFFFFFF, sign: 0xFFC61A, sign_ink: 0x0B1F44, glow: 0xFFC61A, mark: 0xFFC61A, full: 0xE5261F, paper: 0xFFFFFF, paper_ink: 0x0B1F44, paper_soft: 0x44587F, edges: false,
 };
 const FIELD: Colours = Colours { ink: 0x08301A, soft: 0x37604A, band: 0x0B7A3B, dim: 0x075C2B, panel: 0xD2F3D3, hover: 0xE6F8E6, rest: 0xB7DDBC, hand: 0x0B7A3B, sign_ink: 0x08301A, ..SKY };
 const EVENING: Colours = Colours { ink: 0x33070E, soft: 0x744048, band: 0xC8102E, dim: 0x9C0A21, panel: 0xFFDDD3, hover: 0xFFF0EB, rest: 0xEDC3B8, hand: 0xC8102E, sign_ink: 0x33070E, ..SKY };
 /// For the dark, also when Windows is dark.
 const NIGHT: Colours = Colours { ground: 0x000000, ink: 0xFFFFFF, soft: 0xB4C7EC, panel: 0x0A2560, hover: 0x14264A, rest: 0x33507F, mark: 0x0D4FC4, ..SKY };
+/// The lighter ones: pale at the top with dark words on it. What is in your hand stays strong, so it is still seen at once.
+const LIGHT_SKY: Colours = Colours { band: 0xC2DDFF, on_band: 0x0B1F44, dim: 0xA4CBFF, panel: 0xECF4FF, hover: 0xF2F7FF, rest: 0xD3E4FB, glow: 0x0D4FC4, ..SKY };
+const LIGHT_FIELD: Colours = Colours { band: 0xC2EDC5, on_band: 0x08301A, dim: 0xA0DEA8, panel: 0xEEFAEE, hover: 0xF3FCF3, rest: 0xCFECD2, glow: 0x0B7A3B, ..FIELD };
+const LIGHT_EVENING: Colours = Colours { band: 0xFFD2CA, on_band: 0x33070E, dim: 0xFFB5AA, panel: 0xFFF2EE, hover: 0xFFF7F5, rest: 0xF8DAD2, glow: 0xC8102E, ..EVENING };
+/// Dark, but not black.
+const DUSK: Colours = Colours { ground: 0x17335F, soft: 0xC6D6F5, band: 0x2F6FD0, dim: 0x245AB0, panel: 0x23488A, hover: 0x234577, rest: 0x5478B4, ..NIGHT };
 
 impl Colours {
     pub fn look(look: Look, dark: bool) -> Colours {
@@ -91,6 +99,10 @@ impl Colours {
             Look::Field => FIELD,
             Look::Evening => EVENING,
             Look::Night => NIGHT,
+            Look::LightSky => LIGHT_SKY,
+            Look::LightField => LIGHT_FIELD,
+            Look::LightEvening => LIGHT_EVENING,
+            Look::Dusk => DUSK,
             Look::Windows if dark => NIGHT,
             Look::Windows | Look::Sky => SKY,
         }
@@ -101,7 +113,7 @@ impl Colours {
         let Contrast { ground, ink, chosen, chosen_ink } = theme;
         Colours {
             ground, ink, soft: ink, band: ground, on_band: ink, dim: ground, panel: ground, hover: ground, rest: ground, hand: chosen, on: chosen_ink,
-            sign: chosen, sign_ink: chosen_ink, mark: ground, full: chosen, paper: ground, paper_ink: ink, paper_soft: ink, edges: true,
+            sign: chosen, sign_ink: chosen_ink, glow: chosen, mark: ground, full: chosen, paper: ground, paper_ink: ink, paper_soft: ink, edges: true,
         }
     }
 
@@ -394,8 +406,12 @@ impl Scene<'_, '_> {
     /// The small sign beside something that can be done. Paler if it cannot be done now.
     pub fn sign(&mut self, sign: Drawing, x: f32, y: f32, size: f32, pale: bool) {
         // On a dark ground the deeper colours are too close to it.
+        let dusk = self.c.ground == DUSK.ground;
         let light = |colour| match colour {
+            0x1466F0 if dusk => 0x7DB2FF,
+            0x8DB9FF if dusk => 0xE3EEFF,
             0x1466F0 => 0x3F8BFF,
+            0x53688F if dusk => 0xA9BDE2,
             0x53688F => 0x7F97C4,
             other => other,
         };
@@ -406,7 +422,7 @@ impl Scene<'_, '_> {
                     self.p.shape(path, rect(0.0, 0.0, 24.0, 24.0), rect(x + a, y + b, size, size), true, self.c.ground);
                 }
             }
-            let colour = &if self.c.ground == NIGHT.ground { light(*colour) } else { *colour };
+            let colour = &if dusk || self.c.ground == NIGHT.ground { light(*colour) } else { *colour };
             // In a contrast theme what is drawn in white stays open, or it could not be told apart.
             let colour = if self.c.edges { if *colour == 0xFFFFFF { self.c.ground } else { self.c.ink } } else if pale { mix(*colour, self.c.panel, 0.4) } else { *colour };
             self.p.shape(path, rect(0.0, 0.0, 24.0, 24.0), rect(x, y, size, size), true, colour);
@@ -862,7 +878,7 @@ fn draw_strip(s: &mut Scene, said: Said, top: f32, w: f32) {
     }
     s.pen = s.c.ink;
     if let Some(part) = said.says.part {
-        s.p.line(0.0, top + 4.0, w * part, 4.0, if s.c.edges { s.c.ground } else { s.c.sign });
+        s.p.line(0.0, top + 4.0, w * part, 4.0, if s.c.edges { s.c.ground } else { s.c.glow });
     }
 }
 
@@ -911,17 +927,18 @@ fn draw_menu(s: &mut Scene, menu: &Menu, w: f32, h: f32) {
             let dab = rect(r.x + 16.0, line.y + (tall - 22.0) / 2.0, 22.0, 22.0);
             s.p.fill(rect(dab.x - 2.0, dab.y - 2.0, 26.0, 26.0), s.c.paper);
             s.p.fill(dab, match look {
-                Look::Night => NIGHT.ground,
+                Look::Night | Look::Dusk => Colours::look(*look, false).ground,
+                Look::LightSky | Look::LightField | Look::LightEvening => mix(Colours::look(*look, false).hand, 0xFFFFFF, 0.55),
                 look => Colours::look(*look, false).band,
             });
             // On its own colour stands what it is called after.
             use crate::drawings::sign::*;
             let what = match look {
                 Look::Windows => AS_WINDOWS,
-                Look::Sky => SKY_LOOK,
-                Look::Field => FIELD_LOOK,
-                Look::Evening => EVENING_LOOK,
-                Look::Night => NIGHT_LOOK,
+                Look::Sky | Look::LightSky => SKY_LOOK,
+                Look::Field | Look::LightField => FIELD_LOOK,
+                Look::Evening | Look::LightEvening => EVENING_LOOK,
+                Look::Night | Look::Dusk => NIGHT_LOOK,
             };
             s.sign(what, dab.x + 1.0, dab.y + 1.0, 20.0, false);
         }
@@ -987,7 +1004,11 @@ mod tests {
 
     #[test]
     fn all_words_can_be_read() {
-        for (name, c) in [("sky", SKY), ("field", FIELD), ("evening", EVENING), ("night", NIGHT)] {
+        for (name, _, look) in crate::LOOKS {
+            let c = Colours::look(look, false);
+            // Lines and frames are not words, so 3 is enough.
+            assert!(reads(c.glow, c.dim) >= 3.0, "{name}, line at the top: {}", reads(c.glow, c.dim));
+            assert!(reads(c.hand, c.on) >= 4.5 && c.hand != c.ground, "{name}, hand");
             let paper = c.on_paper();
             let all = [
                 ("page", c.ink, c.ground), ("soft", c.soft, c.ground), ("mouse on it", c.ink, c.hover), ("soft, mouse on it", c.soft, c.hover), ("panel", c.ink, c.panel), ("not now", c.soft, c.panel),

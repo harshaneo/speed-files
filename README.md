@@ -211,9 +211,9 @@ Right-click an empty spot in a folder to find **Files you have twice** and **Emp
 
 **Colour labels** mark what belongs together. All things with the same colour are one click away, on the left.
 
-### Four colours
+### Strong or light, blue, green, red or dark
 
-Blue sky is the one in most pictures here. The others are Green field, Red evening and Night. Choose one under **Look**, or let it follow Windows: blue when Windows is light, night when it is dark. Contrast themes work as well.
+Blue sky is the one in most pictures here. The others are Green field, Red evening and Night, and each of the four also comes lighter: Light sky, Light field, Light evening and Dusk. Choose one under **Look**, or let it follow Windows: blue when Windows is light, night when it is dark. Contrast themes work as well.
 
 **Night**
 
@@ -222,6 +222,10 @@ Blue sky is the one in most pictures here. The others are Green field, Red eveni
 **Red evening**, here as a list
 
 ![A folder as a list in red and white, with kind, date and size beside each name](pictures/evening.png)
+
+**The lighter ones:** Light sky, Light field, Light evening and Dusk
+
+![The same folder four times: with a pale blue, a pale green and a pale red top, and all in dark blue](pictures/lighter.png)
 
 ### And the rest
 

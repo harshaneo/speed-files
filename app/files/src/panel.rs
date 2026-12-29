@@ -62,9 +62,11 @@ pub fn draw(s: &mut Scene, pane: &Pane, i: usize, r: Rect, folded: [bool; 2], (s
 
 fn head(s: &mut Scene, r: Rect, n: usize, folded: bool) {
     let act = Act::Fold(n);
-    let ink = if n == 0 { s.c.on } else { s.c.ink };
+    // The first one belongs to the top of the window.
+    let (ground, on) = if s.c.edges { (s.c.hand, s.c.on) } else { (s.c.band, s.c.on_band) };
+    let ink = if n == 0 { on } else { s.c.ink };
     if n == 0 {
-        s.p.fill(r, s.c.hand);
+        s.p.fill(r, ground);
     }
     let words = s.p.words(&wide(NAMES[n]), Font { size: 19.0, ..PLAIN }, Some((r.w - 54.0, 1)));
     s.p.write(&words, r.x + 20.0, r.y + (r.h - words.h) / 2.0, ink);

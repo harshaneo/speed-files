@@ -299,7 +299,7 @@ fn heading(s: &mut Scene, pane: &Pane, i: usize, g: usize, count: usize, area: R
     s.p.write(&words, x, top, s.c.ink);
     let many = s.p.words(&wide(&say::count(count)), SMALL, None);
     s.p.write(&many, x + words.w + 10.0, top + words.baseline - many.baseline, s.c.soft);
-    s.p.line(x, y + 40.0, w, 3.0, if s.c.edges { s.c.ink } else { s.c.band });
+    s.p.line(x, y + 40.0, w, 3.0, if s.c.edges { s.c.ink } else { s.c.hand });
     if pane.page.groups.len() > 1 {
         let r = rect(x - 4.0, y, words.w + many.w + 18.0, 37.0);
         if s.over == Some(act) {

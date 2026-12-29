@@ -161,6 +161,11 @@ pub enum Look {
     Field,
     Evening,
     Night,
+    /// The same four again, only lighter.
+    LightSky,
+    LightField,
+    LightEvening,
+    Dusk,
 }
 
 /// A place you were at, as you left it.
@@ -2357,13 +2362,24 @@ fn kept_look() -> Look {
     look_of(&look_file().and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_default())
 }
 
-const LOOKS: [(&str, Look); 5] = [("windows", Look::Windows), ("sky", Look::Sky), ("field", Look::Field), ("evening", Look::Evening), ("night", Look::Night)];
+/// The word a look is kept by, and what it is called in the menu.
+pub const LOOKS: [(&str, &str, Look); 9] = [
+    ("windows", "Same as Windows", Look::Windows),
+    ("sky", "Blue sky", Look::Sky),
+    ("sky-light", "Light sky", Look::LightSky),
+    ("field", "Green field", Look::Field),
+    ("field-light", "Light field", Look::LightField),
+    ("evening", "Red evening", Look::Evening),
+    ("evening-light", "Light evening", Look::LightEvening),
+    ("night", "Night", Look::Night),
+    ("dusk", "Dusk", Look::Dusk),
+];
 
 fn look_of(text: &str) -> Look {
     if text.starts_with("light") {
         return Look::Sky; // what it was called before 0.1.7. The other looks from then are gone.
     }
-    LOOKS.iter().find(|l| Some(l.0) == text.split_whitespace().next()).map_or(Look::Windows, |l| l.1)
+    LOOKS.iter().find(|l| Some(l.0) == text.split_whitespace().next()).map_or(Look::Windows, |l| l.2)
 }
 
 fn keep_look(look: Look) {
@@ -2374,7 +2390,7 @@ fn keep_look(look: Look) {
 }
 
 fn word_of(look: Look) -> &'static str {
-    LOOKS.iter().find(|l| l.1 == look).map_or("windows", |l| l.0)
+    LOOKS.iter().find(|l| l.2 == look).map_or("windows", |l| l.0)
 }
 
 #[cfg(test)]
@@ -2383,7 +2399,7 @@ mod look_tests {
 
     #[test]
     fn a_look_is_kept() {
-        for (_, look) in LOOKS {
+        for (_, _, look) in LOOKS {
             assert_eq!(look_of(word_of(look)), look);
         }
         assert_eq!(look_of(""), Look::Windows);

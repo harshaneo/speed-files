@@ -67,7 +67,7 @@ pub fn draw(s: &mut Scene, tabs: &[Tab], now: usize, w: f32, hides_one: bool) ->
 fn band(s: &mut Scene, tabs: &[Tab], now: usize, w: f32, narrow: bool, hides_one: bool) {
     let (key, view) = (rect(SIDE, (BAND - 26.0) / 2.0, 26.0, 26.0), rect(0.0, 0.0, 512.0, 512.0));
     s.p.shape(KEY, view, key, false, if s.c.edges { s.c.ink } else { s.c.sign });
-    s.p.shape(KEY_ARROW, view, key, false, s.c.band);
+    s.p.shape(KEY_ARROW, view, key, false, if s.c.edges { s.c.band } else { s.c.hand });
 
     for (i, act) in [Act::Close, Act::Maximise, Act::Minimise].into_iter().enumerate() {
         let spot = rect(w - 6.0 - 44.0 * (i + 1) as f32, 0.0, 44.0, BAND);
@@ -236,7 +236,7 @@ let page = std::mem::replace(&mut s.c, paper);
         for (k, n) in shown.into_iter().enumerate() {
             if k > 0 {
                 let y = r.y + (r.h - 14.0) / 2.0;
-                s.p.patch(&[[x, y], [x + 9.0, y + 7.0], [x, y + 14.0]], if s.c.edges { s.c.ink } else { s.c.band });
+                s.p.patch(&[[x, y], [x + 9.0, y + 7.0], [x, y + 14.0]], if s.c.edges { s.c.ink } else { s.c.hand });
                 x += 9.0;
             }
             if k == 1 && from > 1 {
@@ -244,7 +244,7 @@ let page = std::mem::replace(&mut s.c, paper);
                 s.p.write(&dots, x + 8.0, r.y + (r.h - dots.h) / 2.0, s.c.ink);
                 x += 31.0;
                 let y = r.y + (r.h - 14.0) / 2.0;
-                s.p.patch(&[[x, y], [x + 9.0, y + 7.0], [x, y + 14.0]], if s.c.edges { s.c.ink } else { s.c.band });
+                s.p.patch(&[[x, y], [x + 9.0, y + 7.0], [x, y + 14.0]], if s.c.edges { s.c.ink } else { s.c.hand });
                 x += 9.0;
             }
             let words = s.p.words(steps[n], PLAIN, Some((widths[n].min(most) - 24.0, 1)));
@@ -281,7 +281,7 @@ let page = std::mem::replace(&mut s.c, paper);
     if s.c.edges {
         s.p.frame(r, 2.0, s.c.ink);
     }
-    s.p.shape(GLASS, rect(0.0, 0.0, 24.0, 24.0), rect(r.x + 12.0, r.y + 11.0, 22.0, 22.0), false, if s.c.edges { s.c.ink } else { s.c.band });
+    s.p.shape(GLASS, rect(0.0, 0.0, 24.0, 24.0), rect(r.x + 12.0, r.y + 11.0, 22.0, 22.0), false, if s.c.edges { s.c.ink } else { s.c.hand });
     let inner = rect(r.x + 40.0, r.y, r.w - 40.0, r.h);
     if pane.addressing || pane.field.is_empty() {
         hint(s, inner.x + 4.0, inner, "Just type to find");
@@ -318,7 +318,7 @@ fn typed(s: &mut Scene, pane: &Pane, i: usize, r: Rect, whole: Rect, name: &str)
     s.typing(&words, &field, r.x - past, y, PLAIN.size, ground, own, r.x - 2.0);
     s.p.unclip();
     if own {
-        s.p.line(whole.x, whole.bottom(), whole.w, 4.0, if s.c.edges { s.c.hand } else { s.c.sign });
+        s.p.line(whole.x, whole.bottom(), whole.w, 4.0, s.c.glow);
     }
     s.hear(whole, Some(act), number("find"), Thing { role: Role::Field, name: name.into(), value: plain(field.text()), more: pane.page.about.clone(), ..Thing::default() });
     if !field.is_empty() {
