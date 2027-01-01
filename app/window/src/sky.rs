@@ -50,6 +50,13 @@ impl Outline {
         self
     }
 
+    /// A curve to here, which leaves towards `a` and arrives from `b`.
+    pub fn curve(mut self, a: [f32; 2], b: [f32; 2], to: [f32; 2]) -> Outline {
+        self.0.push(Step::Curve(a, b, to));
+        self.1 = to;
+        self
+    }
+
     pub fn steps(&self) -> &[Step] {
         &self.0
     }
