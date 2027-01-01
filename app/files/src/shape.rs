@@ -30,9 +30,9 @@ impl Shape {
     /// The least width, the height, and the air between two.
     fn sizes(self) -> (f32, f32, f32) {
         match self {
-            Shape::List => (0.0, 44.0, 0.0),
-            Shape::Big => (184.0, 190.0, 14.0),
-            _ => (205.0, 92.0, 4.0),
+            Shape::List => (0.0, 38.0, 0.0),
+            Shape::Big => (184.0, 194.0, 14.0),
+            _ => (222.0, 78.0, 8.0),
         }
     }
 }
@@ -202,10 +202,10 @@ mod tests {
     #[test]
     fn standing_and_stepping() {
         let groups = [("Folders", 0), ("Files", 5)].map(|(name, from)| Group { name: name.into(), from });
-        let lay = Lay::new(Shape::Tiles, &groups, 12, 720.0, 200.0);
-        // 672 wide: three of them, with 4 between.
-        assert_eq!((lay.cols, lay.gap, lay.blocks.len()), (3, 96.0, 2));
-        assert_eq!((lay.spot(0), lay.spot(4).1, lay.spot(5).1), ((INSET, 250.0), 346.0, 250.0 + 192.0 + 18.0 + 50.0));
+        let lay = Lay::new(Shape::Tiles, &groups, 12, 740.0, 200.0);
+        // 692 wide: three of them, with 8 between.
+        assert_eq!((lay.cols, lay.gap, lay.blocks.len()), (3, 86.0, 2));
+        assert_eq!((lay.spot(0), lay.spot(4).1, lay.spot(5).1), ((INSET, 250.0), 336.0, 250.0 + 172.0 + 18.0 + 50.0));
         // Down goes on in the same column, also in the next group, and to the last one if a line is shorter.
         assert_eq!([(2, 1), (4, 1), (3, 1), (9, 1), (11, 1), (6, -1), (7, -1), (0, 3)].map(|(row, by)| lay.line_step(row, by)), [Some(4), Some(6), Some(5), Some(11), Some(11), Some(4), Some(4), Some(8)]);
         assert_eq!((lay.line_step(1, -1), lay.line_step(8, -9)), (None, None));

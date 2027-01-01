@@ -3,19 +3,26 @@
 
 use crate::card::icon_of_place;
 use crate::drawings::sign;
-use crate::draw::{CROSS, NARROW, PLAIN, Scene, TALL, number, plain};
+use crate::draw::{AIR, CROSS, NARROW, PLAIN, Scene, number, plain};
 use crate::{Act, Pane, Tab};
-use speed_window::{Rect, Role, Thing, rect, wide};
+use speed_window::{Outline, Rect, Role, Thing, rect, wide};
 
 const KEY: &str = "M84 32L428 32A52 52 0 0 1 480 84L480 428A52 52 0 0 1 428 480L180 480A52 52 0 0 1 128 428L128 288A32 32 0 0 0 96 256L84 256A52 52 0 0 1 32 204L32 84A52 52 0 0 1 84 32Z";
 const KEY_ARROW: &str = "M352 128L416 128L416 352L256 352L256 408L168 320L256 232L256 288L352 288Z";
 const PLUS: &str = "M8.7 3H11.3V8.7H17V11.3H11.3V17H8.7V11.3H3V8.7H8.7z";
 const GLASS: &str = "M1 9.5a8.5 8.5 0 1 1 17 0a8.5 8.5 0 1 1-17 0zM4.6 9.5a4.9 4.9 0 1 0 9.8 0a4.9 4.9 0 1 0-9.8 0zM14 16.6L16.6 14L23.2 20.6L20.6 23.2z";
 
-pub const BAND: f32 = 48.0;
-/// Around the tools.
-const AIR: f32 = 10.0;
+pub const BAND: f32 = 42.0;
 const SIDE: f32 = 16.0;
+/// How tall an open tab is, and how round it and its feet are.
+const TAB: f32 = 34.0;
+const ROUND: f32 = 16.0;
+const FOOT: f32 = 14.0;
+/// The bar below the tabs, how round it is, and how tall everything on it.
+const BAR: f32 = 55.0;
+const BAR_ROUND: f32 = 20.0;
+const TALL: f32 = 36.0;
+const LOW: f32 = 10.0;
 
 /// How wide each may be at most, so that all of them fit. Nothing when they fit as they are.
 fn most_each(widths: &[f32], mut free: f32) -> Option<f32> {
@@ -34,16 +41,15 @@ fn most_each(widths: &[f32], mut free: f32) -> Option<f32> {
 /// Draws all of it, and gives how tall it is.
 pub fn draw(s: &mut Scene, tabs: &[Tab], now: usize, w: f32, hides_one: bool) -> f32 {
     let narrow = w <= NARROW;
-    let tall = BAND + AIR * 2.0 + TALL + if narrow { TALL + 8.0 } else { 0.0 };
-    s.p.fill(rect(0.0, 0.0, w, BAND), s.c.band);
-    s.p.fill(rect(0.0, BAND, w, tall - BAND), s.c.dim);
+    let bar = BAR + if narrow { TALL + 8.0 } else { 0.0 };
     s.pen = s.c.on_band;
-    band(s, tabs, now, w, narrow, hides_one);
+    s.on_sky = true;
+    band(s, tabs, now, w, narrow, hides_one, bar);
 
-    let (tab, y) = (&tabs[now], BAND + AIR);
+    let (tab, y) = (&tabs[now], BAND + (BAR - TALL) / 2.0);
     let (i, pane) = (tab.active, &tab.panes[tab.active]);
-    let ways = [(Act::Back, "Back", if narrow { 78.0 } else { 100.0 }, !pane.back.is_empty()), (Act::Forward, "Forward", 112.0, !pane.ahead.is_empty()), (Act::Up, "Up", if narrow { 50.0 } else { 64.0 }, !pane.page.way.is_empty())];
-    let mut x = SIDE;
+    let ways = [(Act::Back, "Back", if narrow { 66.0 } else { 74.0 }, !pane.back.is_empty()), (Act::Forward, "Forward", 94.0, !pane.ahead.is_empty()), (Act::Up, "Up", if narrow { 50.0 } else { 58.0 }, !pane.page.way.is_empty())];
+    let mut x = AIR + LOW;
     for (act, name, wide, on) in ways {
         if narrow && act == Act::Forward {
             continue;
@@ -51,44 +57,44 @@ pub fn draw(s: &mut Scene, tabs: &[Tab], now: usize, w: f32, hides_one: bool) ->
         signpost(s, rect(x, y, wide, TALL), act, name, on);
         x += wide + 8.0;
     }
-    let right = w - SIDE;
+    let right = w - AIR - LOW;
     if narrow {
         find(s, pane, i, rect(x, y, (right - x).max(80.0), TALL));
-        address(s, pane, i, rect(SIDE, y + TALL + 8.0, right - SIDE, TALL));
+        address(s, pane, i, rect(AIR + LOW, y + TALL + 8.0, right - AIR - LOW, TALL));
     } else {
-        x += 12.0;
-        let wide = 280f32.min((right - x) * 0.4);
-        address(s, pane, i, rect(x, y, right - wide - 12.0 - x, TALL));
+        let wide = 250f32.min((right - x) * 0.4);
+        address(s, pane, i, rect(x, y, right - wide - 8.0 - x, TALL));
         find(s, pane, i, rect(right - wide, y, wide, TALL));
     }
-    tall
+    s.on_sky = false;
+    BAND + bar + AIR
 }
 
-fn band(s: &mut Scene, tabs: &[Tab], now: usize, w: f32, narrow: bool, hides_one: bool) {
+fn band(s: &mut Scene, tabs: &[Tab], now: usize, w: f32, narrow: bool, hides_one: bool, bar: f32) {
     let (key, view) = (rect(SIDE, (BAND - 26.0) / 2.0, 26.0, 26.0), rect(0.0, 0.0, 512.0, 512.0));
     s.p.shape(KEY, view, key, false, if s.c.edges { s.c.ink } else { s.c.sign });
     s.p.shape(KEY_ARROW, view, key, false, if s.c.edges { s.c.band } else { s.c.hand });
 
     for (i, act) in [Act::Close, Act::Maximise, Act::Minimise].into_iter().enumerate() {
-        let spot = rect(w - 6.0 - 44.0 * (i + 1) as f32, 0.0, 44.0, BAND);
-        let (x, y) = (spot.x + 13.0, (BAND - 18.0) / 2.0);
+        let spot = rect(w - 6.0 - 40.0 * (i + 1) as f32, 0.0, 40.0, BAND);
+        let (x, y) = (spot.x + 11.0, (BAND - 18.0) / 2.0);
         let ink = if s.over == Some(act) {
             // The one pointed at turns around: the ground becomes the ink.
-            s.p.fill(rect(spot.x, 0.0, 44.0, BAND), s.c.on_band);
-            s.c.band
+            s.p.round(rect(spot.x + 2.0, (BAND - 32.0) / 2.0, 36.0, 32.0), 16.0, s.c.on_band);
+            if s.c.edges { s.c.ground } else { s.c.sky[1] }
         } else {
             s.c.on_band
         };
         match act {
             Act::Close => s.p.shape(CROSS, rect(0.0, 0.0, 20.0, 20.0), rect(x, y, 18.0, 18.0), false, ink),
-            Act::Maximise => s.p.frame(rect(x + 3.0, y + 3.0, 12.0, 12.0), 2.0, ink),
-            _ => s.p.line(x + 3.0, y + 10.0, 12.0, 2.0, ink),
+            Act::Maximise => s.p.ring(rect(x + 2.5, y + 2.5, 13.0, 13.0), 4.0, 2.0, ink),
+            _ => s.stripe(rect(x + 2.5, y + 8.0, 13.0, 2.0), ink),
         }
-        let r = if act == Act::Close { Rect { w: 50.0, ..spot } } else { spot };
+        let r = if act == Act::Close { Rect { w: 46.0, ..spot } } else { spot };
         s.spot(r, act);
         s.hear_button(r, act, match act { Act::Close => "Close", Act::Maximise => "Maximise", _ => "Minimise" }.into(), false);
     }
-    let mut right = w - 6.0 - 44.0 * 3.0 - 12.0;
+    let mut right = w - 6.0 - 40.0 * 3.0 - 12.0;
     let mut words = Vec::new();
     if !s.c.edges {
         words.push(("Look", sign::LOOKS, Act::Looks, false)); // a contrast theme leaves no choice of colours
@@ -109,44 +115,61 @@ fn band(s: &mut Scene, tabs: &[Tab], now: usize, w: f32, narrow: bool, hides_one
         right -= 20.0;
     }
 
-    // The tabs stand on the row below, and the one that is open has its colour.
-    let from = SIDE + 26.0 + 20.0;
+    // The tabs stand on the bar, and the one that is open is one piece with it.
+    let from = SIDE + 26.0 + 24.0;
     let several = tabs.len() > 1;
     let names: Vec<Vec<u16>> = tabs.iter().map(|tab| tab.panes.iter().map(|p| if p.page.title.is_empty() { wide("New") } else { p.page.title.clone() }).collect::<Vec<_>>().join(&wide(" + ")[..])).collect();
     // Picture, air and the cross.
     let around = 12.0 + 24.0 + 9.0 + 14.0 + if several { 34.0 } else { 0.0 };
     let widths: Vec<f32> = names.iter().map(|n| (s.p.words(n, PLAIN, None).w + 1.0 + around).min(250.0)).collect();
-    let room = (right - from - TALL).max(60.0) - 4.0 * tabs.len() as f32;
+    let room = (right - from - TAB).max(60.0) - 4.0 * tabs.len() as f32;
     let most = most_each(&widths, room).unwrap_or(250.0).max(48.0);
     // If even the smallest do not fit, the open one is still there.
     let fit = ((room / (most + 4.0)) as usize).max(1);
     let skip = if most > 48.0 { 0 } else { (now + 1).saturating_sub(fit) };
+    // Where the open one is, before anything stands on it.
+    let (mut x, mut open) = (from, None);
+    for (i, wide) in widths.iter().enumerate().skip(skip) {
+        let r = rect(x, BAND - TAB, wide.min(most), TAB);
+        if r.right() > right - TAB + 4.0 && x > from {
+            break;
+        }
+        if i == now {
+            open = Some(r);
+        }
+        x = r.right() + 4.0;
+    }
+    let tab = open.map(|r| s.glide("tab", 0, r));
+    if s.c.edges {
+        s.slab(rect(AIR, BAND, w - AIR * 2.0, bar), BAR_ROUND, s.c.ground);
+        if let Some(r) = tab {
+            s.slab(r, ROUND, s.c.ground);
+        }
+    } else {
+        let was = s.fade(s.c.thin.1);
+        s.p.outline(&piece(rect(AIR, BAND, w - AIR * 2.0, bar), tab), s.c.thin.0);
+        s.p.faint(was);
+    }
     let mut x = from;
     let r = rect(from, 0.0, right - from, BAND);
     s.inside = s.hear(r, None, number("tabs"), Thing { role: Role::Tabs, name: "Tabs".into(), ..Thing::default() });
     for (i, (tab, name)) in tabs.iter().zip(&names).enumerate().skip(skip) {
-        let r = rect(x, BAND - TALL, widths[i].min(most), TALL);
-        if r.right() > right - TALL + 4.0 && x > from {
+        let r = rect(x, BAND - TAB, widths[i].min(most), TAB);
+        if r.right() > right - TAB + 4.0 && x > from {
             break;
         }
         let act = Act::Tab(i);
         let on = i == now;
-        if on {
-            s.p.fill(r, s.c.dim);
-            if s.c.edges {
-                s.p.frame(r, 2.0, s.c.ink);
-            }
-        }
         let icon = icon_of_place(&tab.panes[tab.active], s.index);
-        s.icon(icon, x + 12.0, r.y + 10.0, 24.0);
+        s.icon(icon, x + 14.0, r.y + (TAB - 20.0) / 2.0, 20.0);
         let shuts = several && (on || r.w >= 110.0) && r.w >= 82.0;
         let room = r.w - 45.0 - if shuts { 36.0 } else { 10.0 };
         if room >= 12.0 {
             let words = s.p.words(name, PLAIN, Some((room, 1)));
-            let top = r.y + (TALL - words.h) / 2.0;
-            s.p.write(&words, x + 45.0, top, s.c.on_band);
+            let top = r.y + (TAB - words.h) / 2.0;
+            s.p.write(&words, x + 42.0, top, s.c.on_band);
             if s.over == Some(act) {
-                s.underline(x + 45.0, top + words.baseline, words.w, 2.0);
+                s.underline(x + 42.0, top + words.baseline, words.w, 2.0);
             }
         }
         s.show_focus(r, act, s.c.on_band);
@@ -154,64 +177,77 @@ fn band(s: &mut Scene, tabs: &[Tab], now: usize, w: f32, narrow: bool, hides_one
         s.spot(r, act);
         s.hear_button(r, act, plain(name), on);
         if shuts {
-            cross(s, rect(r.right() - 36.0, r.y, 36.0, TALL), CROSS, Act::Shut(i), format!("Close tab {}", plain(name)));
+            cross(s, rect(r.right() - 36.0, r.y, 36.0, TAB), CROSS, Act::Shut(i), format!("Close tab {}", plain(name)));
         }
         x = r.right() + 4.0;
     }
     s.inside = 0;
-    cross(s, rect(x, BAND - TALL, TALL, TALL), PLUS, Act::NewTab, "New tab".into());
+    cross(s, rect(x + 6.0, BAND - TAB, TAB, TAB), PLUS, Act::NewTab, "New tab".into());
 }
 
 /// A small sign that can be pressed.
 fn cross(s: &mut Scene, r: Rect, shape: &'static str, act: Act, name: String) {
-    let to = rect(r.x + (r.w - 15.0) / 2.0, r.y + (r.h - 15.0) / 2.0, 15.0, 15.0);
-    s.p.shape(shape, rect(0.0, 0.0, 20.0, 20.0), to, false, s.pen);
+    let to = rect(r.x + (r.w - 13.0) / 2.0, r.y + (r.h - 13.0) / 2.0, 13.0, 13.0);
+    let round = rect(r.x + (r.w - 26.0) / 2.0, r.y + (r.h - 26.0) / 2.0, 26.0, 26.0);
     if s.over == Some(act) {
-        s.p.line(to.x, to.bottom() + 6.0, to.w, 2.0, s.pen);
+        let was = s.fade(0.2);
+        s.p.round(round, 13.0, s.pen);
+        s.p.faint(was);
     }
-    s.show_focus(rect(r.x + 2.0, r.y + 4.0, r.w - 4.0, r.h - 8.0), act, s.pen);
+    s.p.shape(shape, rect(0.0, 0.0, 20.0, 20.0), to, false, s.pen);
+    s.show_focus(round, act, s.pen);
     s.spot(r, act);
     s.hear_button(r, act, name, false);
 }
 
-/// Its shape already says which way it goes. Yellow if it leads anywhere.
-fn signpost(s: &mut Scene, r: Rect, act: Act, name: &str, on: bool) {
-    const POINT: f32 = 20.0;
-    const ROOF: f32 = 14.0;
-    let over = on && s.over == Some(act);
-    let by = if !over { 0.0 } else if s.is_pressed(act) { 1.0 } else { 3.0 };
-    let (x, y) = match act {
-        Act::Back => (r.x - by, r.y),
-        Act::Forward => (r.x + by, r.y),
-        _ => (r.x, r.y - by),
-    };
-    let (right, bottom, middle) = (x + r.w, y + r.h, y + r.h / 2.0);
-    let (points, left, top) = match act {
-        Act::Back => (vec![[x, middle], [x + POINT, y], [right, y], [right, bottom], [x + POINT, bottom]], SIDE, 0.0),
-        Act::Forward => (vec![[x, y], [right - POINT, y], [right, middle], [right - POINT, bottom], [x, bottom]], -SIDE, 0.0),
-        _ => (vec![[x, y + ROOF], [x + r.w / 2.0, y], [right, y + ROOF], [right, bottom], [x, bottom]], 0.0, 10.0),
-    };
-    let ink = if on { s.c.sign_ink } else { s.c.on_band };
-    s.p.patch(&points, if on { s.c.sign } else { s.c.band });
-    let words = s.p.words(&wide(name), PLAIN, None);
-    let at = (x + (r.w + left - words.w) / 2.0, y + (r.h + top - words.h) / 2.0);
-    s.p.write(&words, at.0, at.1, ink);
-    if s.focus == Some(act) {
-        s.p.line(at.0, at.1 + words.baseline + 7.0, words.w, 3.0, ink);
+/// The bar and the open tab on it, as one outline: the tab goes over into the bar with round feet.
+fn piece(bar: Rect, tab: Option<Rect>) -> Outline {
+    let (right, bottom, r) = (bar.right(), bar.bottom(), BAR_ROUND);
+    let mut line = Outline::at(bar.x + r, bar.y);
+    if let Some(tab) = tab {
+        let round = ROUND.min(tab.w / 2.0);
+        line = line.line(tab.x - FOOT, bar.y).round(tab.x, bar.y - FOOT, true).line(tab.x, tab.y + round).round(tab.x + round, tab.y, false);
+        line = line.line(tab.right() - round, tab.y).round(tab.right(), tab.y + round, true).line(tab.right(), bar.y - FOOT).round(tab.right() + FOOT, bar.y, false);
     }
-    s.spot(r, act);
+    line = line.line(right - r, bar.y).round(right, bar.y + r, true).line(right, bottom - r).round(right - r, bottom, false);
+    line.line(bar.x + r, bottom).round(bar.x, bottom - r, true).line(bar.x, bar.y + r).round(bar.x + r, bar.y, false)
+}
+
+/// The ways to go. The one up is yellow, because it is the one that is always looked for.
+fn signpost(s: &mut Scene, r: Rect, act: Act, name: &str, on: bool) {
+    let (over, yellow) = (on && s.over == Some(act), act == Act::Up);
+    let (ground, part) = match () {
+        _ if yellow => (s.c.sign, if on { 1.0 } else { 0.5 }),
+        _ if over => (s.c.cap.0, 0.92),
+        _ => (s.c.cap.0, if on { s.c.cap.1 } else { s.c.cap.1 * 0.5 }),
+    };
+    let shown = if over && s.is_pressed(act) { rect(r.x + 2.0, r.y + 1.5, r.w - 4.0, r.h - 3.0) } else { r };
+    if s.c.edges {
+        s.slab(shown, TALL / 2.0, if on { s.c.sign } else { s.c.ground });
+    } else {
+        let was = s.fade(part);
+        s.p.round(shown, TALL / 2.0, ground);
+        s.p.faint(was);
+    }
+    let words = s.p.words(&wide(name), PLAIN, None);
+    let at = (r.x + (r.w - words.w) / 2.0, r.y + (r.h - words.h) / 2.0);
+    let ink = if (yellow || s.c.edges) && on { s.c.sign_ink } else if yellow && !s.c.edges { s.c.sign_ink } else { s.c.on_band };
+    let was = s.fade(if on || s.c.edges { 1.0 } else { 0.66 });
+    s.p.write(&words, at.0, at.1, ink);
+    s.p.faint(was);
+    if s.focus == Some(act) {
+        s.p.ring(rect(r.x - 3.0, r.y - 3.0, r.w + 6.0, r.h + 6.0), TALL / 2.0 + 3.0, 3.0, s.c.on_band);
+    }
+    s.spot(rect(r.x, r.y - 6.0, r.w, r.h + 12.0), act);
     s.hear_button(r, act, if on { name.into() } else { format!("{name}, nothing there") }, false);
 }
 
 /// The way to this place. Every step of it can be pressed, and beside them an address can be typed.
 fn address(s: &mut Scene, pane: &Pane, i: usize, r: Rect) {
-    s.p.fill(r, s.c.paper);
+    s.slab(r, TALL / 2.0, s.c.paper);
     let paper = s.c.on_paper();
-let page = std::mem::replace(&mut s.c, paper);
-    if s.c.edges {
-        s.p.frame(r, 2.0, s.c.ink);
-    }
-    s.p.clip(r);
+    let page = std::mem::replace(&mut s.c, paper);
+    s.p.clip(rect(r.x + 6.0, r.y, r.w - 12.0, r.h));
     if pane.addressing {
         if pane.field.is_empty() {
             hint(s, r.x + SIDE + 4.0, r, "Type or paste an address");
@@ -223,7 +259,7 @@ let page = std::mem::replace(&mut s.c, paper);
         let steps: Vec<&[u16]> = pane.page.way.iter().map(|w| &w.0[..]).chain([&pane.page.title[..]]).collect();
         let last = steps.len() - 1;
         let widths: Vec<f32> = steps.iter().map(|t| s.p.words(t, PLAIN, None).w + 25.0).collect();
-        let room = r.w - 4.0 - TALL;
+        let room = r.w - 10.0 - TALL;
         // Only when they do not all fit, those in the middle leave, and then the long ones get shorter.
         let mut from = 1;
         while from < last && widths[0] + 40.0 + widths[from..].iter().map(|w| w + 9.0).sum::<f32>() > room {
@@ -232,7 +268,7 @@ let page = std::mem::replace(&mut s.c, paper);
         let shown: Vec<usize> = (0..steps.len()).filter(|&n| n == 0 || n >= from).collect();
         let free = room - 9.0 * shown.len() as f32 - if from > 1 { 40.0 } else { 0.0 };
         let most = most_each(&shown.iter().map(|&n| widths[n]).collect::<Vec<_>>(), free).unwrap_or(r.w).max(60.0);
-        let mut x = r.x + 4.0;
+        let mut x = r.x + 5.0;
         for (k, n) in shown.into_iter().enumerate() {
             if k > 0 {
                 let y = r.y + (r.h - 14.0) / 2.0;
@@ -254,7 +290,7 @@ let page = std::mem::replace(&mut s.c, paper);
             if n < last {
                 let act = Act::Way(i, n);
                 if s.over == Some(act) {
-                    s.p.line(x + 12.0, top + words.baseline + 7.0, words.w, 2.0, s.c.ink);
+                    s.stripe(rect(x + 12.0, top + words.baseline + 5.0, words.w, 2.0), s.c.ink);
                 }
                 s.show_focus(spot, act, s.c.ink);
                 s.show_target(spot, act);
@@ -275,14 +311,11 @@ let page = std::mem::replace(&mut s.c, paper);
 
 /// Where you type to find anything on the whole PC. Whatever has the keys, typing lands here.
 fn find(s: &mut Scene, pane: &Pane, i: usize, r: Rect) {
-    s.p.fill(r, s.c.paper);
+    s.slab(r, TALL / 2.0, s.c.paper);
     let paper = s.c.on_paper();
-let page = std::mem::replace(&mut s.c, paper);
-    if s.c.edges {
-        s.p.frame(r, 2.0, s.c.ink);
-    }
-    s.p.shape(GLASS, rect(0.0, 0.0, 24.0, 24.0), rect(r.x + 12.0, r.y + 11.0, 22.0, 22.0), false, if s.c.edges { s.c.ink } else { s.c.hand });
-    let inner = rect(r.x + 40.0, r.y, r.w - 40.0, r.h);
+    let page = std::mem::replace(&mut s.c, paper);
+    s.p.shape(GLASS, rect(0.0, 0.0, 24.0, 24.0), rect(r.x + 14.0, r.y + 9.0, 18.0, 18.0), false, if s.c.edges { s.c.ink } else { s.c.hand });
+    let inner = rect(r.x + 38.0, r.y, r.w - 44.0, r.h);
     if pane.addressing || pane.field.is_empty() {
         hint(s, inner.x + 4.0, inner, "Just type to find");
     }
@@ -318,7 +351,7 @@ fn typed(s: &mut Scene, pane: &Pane, i: usize, r: Rect, whole: Rect, name: &str)
     s.typing(&words, &field, r.x - past, y, PLAIN.size, ground, own, r.x - 2.0);
     s.p.unclip();
     if own {
-        s.p.line(whole.x, whole.bottom(), whole.w, 4.0, s.c.glow);
+        s.p.ring(rect(whole.x - 2.0, whole.y - 2.0, whole.w + 4.0, whole.h + 4.0), TALL / 2.0 + 2.0, 3.5, s.c.glow);
     }
     s.hear(whole, Some(act), number("find"), Thing { role: Role::Field, name: name.into(), value: plain(field.text()), more: pane.page.about.clone(), ..Thing::default() });
     if !field.is_empty() {

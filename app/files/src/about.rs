@@ -10,62 +10,90 @@ use crate::shape::Shape;
 use crate::{Act, Pane, say};
 use speed_window::{Font, Pictures, Rect, Want, rect, wide};
 
-pub const WIDE: f32 = 276.0;
-const SIDE: f32 = 20.0;
+/// How wide the reel is, and the air between it and the page.
+pub const WIDE: f32 = 250.0;
+pub const BESIDE: f32 = 22.0;
+/// The air inside the plate with what is known, and how round that is.
+const SIDE: f32 = 16.0;
+const ROUND: f32 = 20.0;
 
-pub fn draw(s: &mut Scene, pane: &mut Pane, i: usize, area: Rect, pictures: &Pictures, glance: &Glance, step: f32) {
-    s.p.fill(area, s.c.ground);
-    if s.c.edges {
-        s.p.fill(rect(area.x, area.y, 2.0, area.h), s.c.ink);
-    }
-    let (x, w) = (area.x + SIDE, area.w - SIDE * 2.0);
-    let frame = rect(x, area.y + 18.0, w, (area.h * 0.46).clamp(120.0, 300.0));
-    let mut read = std::mem::take(&mut pane.read);
-    look_inside(s, pane, i, frame, (pictures, glance), &mut read, step, false);
-    pane.read = read;
-
+/// What is known of it, on a plate of thin glass: how tall that is, or drawn with its top at `y`.
+fn plate(s: &mut Scene, pane: &Pane, i: usize, (x, y, w): (f32, f32, f32), most: f32, draw: bool) -> f32 {
     let card = &pane.card;
-    let mut y = frame.bottom() + 16.0;
-    let title = s.p.words(&wide(&card.title), Font { size: 24.0, spacing: -0.01, line: 1.15 }, Some((w, 3)));
-    s.p.write(&title, x, y, s.c.ink);
-    s.hear_words(rect(x, y, w, title.h), &card.title);
-    y += title.h + 12.0;
-    let first = card.facts.iter().map(|f| s.p.words(&wide(f.0), PLAIN, None).w).fold(0.0, f32::max) + 16.0;
+    let (left, inner) = (x + SIDE, w - SIDE * 2.0);
+    let mut at = y + 14.0;
+    let title = s.p.words(&wide(&card.title), Font { size: 20.0, spacing: -0.01, line: 1.18 }, Some((inner, 3)));
+    if draw {
+        s.p.write(&title, left, at, s.c.ink);
+        s.hear_words(rect(left, at, inner, title.h), &card.title);
+    }
+    at += title.h + 8.0;
     for (what, fact) in &card.facts {
-        let (a, b) = (s.p.words(&wide(what), PLAIN, None), s.p.words(&wide(fact), PLAIN, Some((w - first, 3))));
-        if y + b.h > area.bottom() - 6.0 {
-            return;
+        let a = s.p.words(&wide(what), PLAIN, None);
+        let b = s.p.words(&wide(fact), PLAIN, Some((inner - a.w - 14.0, 3)));
+        if at + b.h > y + most - 8.0 {
+            break;
         }
-        s.p.write(&a, x, y, s.c.soft);
-        s.p.write(&b, x + first, y, s.c.ink);
-        s.hear_words(rect(x, y, w, b.h), &format!("{what}: {fact}"));
-        y += b.h + 7.0;
-    }
-    if !card.held {
-        return;
-    }
-    // Everything else that can be done with it.
-    y += 4.0;
-    s.pen = s.c.ink;
-    let mut buttons: Vec<(&str, Act, bool)> = Vec::new();
-    if card.path.is_some() {
-        buttons.push(("Show it big", Act::Big(i), false));
-    }
-    if card.can_tell {
-        buttons.push(("Details", Act::To(i, Do::Details), card.about));
-    }
-    buttons.push(("More", Act::To(i, Do::More), false));
-    let mut at = x;
-    for (text, act, on) in buttons {
-        let sign = s.sign_on(act);
-        if at > x && at + s.plate_width(text, sign) > x + w {
-            (at, y) = (x, y + TALL);
+        if draw {
+            s.p.write(&a, left, at, s.c.soft);
+            // What it is stands at the other side. More than one line starts where the first one does.
+            let to = if b.lines > 1 { left + a.w + 14.0 } else { left + inner - b.w };
+            s.p.write(&b, to, at, s.c.ink);
+            s.hear_words(rect(left, at, inner, b.h), &format!("{what}: {fact}"));
         }
-        if y + TALL > area.bottom() {
-            return;
-        }
-        at += s.plate(at, y, TALL, text, sign, act, on, w, s.c.panel) + GAP;
+        at += b.h + 5.0;
     }
+    if card.held {
+        // Everything else that can be done with it.
+        let mut buttons: Vec<(&str, Act, bool)> = Vec::new();
+        if card.path.is_some() {
+            buttons.push(("See it big", Act::Big(i), false));
+        }
+        if card.can_tell {
+            buttons.push(("Details", Act::To(i, Do::Details), card.about));
+        }
+        buttons.push(("More", Act::To(i, Do::More), false));
+        let (mut to, mut line) = (left, at + 4.0);
+        s.pen = s.c.ink;
+        for (text, act, on) in buttons {
+            let sign = s.sign_on(act);
+            let wide_as = s.plate_width(text, sign);
+            if to > left && to + wide_as > left + inner {
+                (to, line) = (left, line + TALL);
+            }
+            if line + TALL > y + most {
+                break;
+            }
+            if draw {
+                s.plate(to, line, TALL, text, sign, act, on, inner, s.c.panel);
+            }
+            to += wide_as + GAP;
+            at = line + TALL;
+        }
+    }
+    (at + 10.0 - y).min(most)
+}
+
+/// How tall the reel is, and what stands below it, in this much room.
+pub fn split(s: &mut Scene, pane: &Pane, i: usize, area: Rect) -> (Rect, Rect) {
+    let facts = plate(s, pane, i, (area.x, 0.0, area.w), (area.h - 15.0 - 240.0).max(80.0), false);
+    let reel = (area.h - facts - 15.0).clamp(160.0, 460.0);
+    (rect(area.x, area.y, area.w, reel), rect(area.x, area.y + reel + 15.0, area.w, facts))
+}
+
+/// `turn` is how far the reel still has to go: the words come from where the thing comes from.
+pub fn draw(s: &mut Scene, pane: &Pane, i: usize, r: Rect, turn: f32) {
+    let page = s.c;
+    s.pane(r, ROUND, page.thin);
+    s.c = page.on_sky();
+    s.on_sky = true;
+    let turn = turn.clamp(-1.0, 1.0);
+    s.p.clip(r);
+    let was = s.fade(1.0 - turn.abs() * 0.85);
+    plate(s, pane, i, (r.x, r.y + turn * 22.0, r.w), r.h + 1.0, true);
+    s.p.faint(was);
+    s.p.unclip();
+    (s.c, s.on_sky) = (page, false);
 }
 
 /// So big a picture is asked for, and shown as soon as it is there.
@@ -78,16 +106,36 @@ pub fn fetch(s: &mut Scene, pane: &Pane, n: usize, w: f32, pictures: &Pictures) 
     }
 }
 
+/// What is to be seen, and how.
+pub struct Look<'a> {
+    pub card: &'a Card,
+    /// How the list beside it looks.
+    pub shape: Shape,
+    /// The side it is on.
+    pub i: usize,
+    pub big: bool,
+    /// How much of a photo has to be there: 0 fills the frame with it, 1 shows all of it.
+    pub whole: f32,
+}
+
 /// A photo as it is, or its text, or the names of what is in it, always in the same frame.
-#[expect(clippy::too_many_arguments)]
-pub fn look_inside(s: &mut Scene, pane: &Pane, i: usize, r: Rect, (pictures, glance): (&Pictures, &Glance), read: &mut Reader, step: f32, big: bool) {
-    if r.h < 60.0 || r.w < 60.0 {
+pub fn look_inside(s: &mut Scene, look: &Look, r: Rect, (pictures, glance): (&Pictures, &Glance), read: &mut Reader, step: f32) {
+    if r.h < 24.0 || r.w < 24.0 {
         return;
     }
+    if !s.framed {
+        // The frame lies over what it holds, so that its corners are round inside as well.
+        s.framed = true;
+        let thick = if r.w < 200.0 { 8.0 } else { 11.0 };
+        look_inside(s, look, rect(r.x + thick, r.y + thick, r.w - thick * 2.0, r.h - thick * 2.0), (pictures, glance), read, step);
+        s.framed = false;
+        return read::edge(s, r, thick);
+    }
+    let Look { card, shape, i, big, whole } = look;
+    let (i, big) = (*i, *big);
     read.has_frame();
-    let card = &pane.card;
     // One by one shows it in the middle and at the side. The words are only in one of them, and a photo stays the big one.
-    let twice = s.beside && pane.lay.shape == Shape::One;
+    let twice = s.beside && *shape == Shape::One;
     if let Some(path) = card.path.as_ref().filter(|_| card.about && (!twice || big != card.photo.is_some())) {
         match glance.details(path, card.time) {
             None => _ = read::frame(s, r, false),
@@ -100,7 +148,7 @@ pub fn look_inside(s: &mut Scene, pane: &Pane, i: usize, r: Rect, (pictures, gla
         s.spot(r, Act::Big(i));
     }
     if let Some(want) = card.photo.and_then(|id| s.photo(id, r.w)).or_else(|| card.picture.clone().map(|(path, time)| s.picture(path, time, r.w))) {
-        photo(s, r, want, pictures);
+        show(s, r, want, pictures, if card.full { 1.0 } else { *whole });
         return;
     }
     if let Some(icon) = card.icon.filter(|_| twice && !big) {
@@ -145,6 +193,14 @@ pub fn look_inside(s: &mut Scene, pane: &Pane, i: usize, r: Rect, (pictures, gla
 
 /// Gives where the photo itself is, if there is one already.
 pub fn photo(s: &mut Scene, r: Rect, want: Want, pictures: &Pictures) -> Option<Rect> {
+    s.framed = true;
+    let to = show(s, rect(r.x + 11.0, r.y + 11.0, r.w - 22.0, r.h - 22.0), want, pictures, 1.0);
+    s.framed = false;
+    read::edge(s, r, 11.0);
+    to
+}
+
+fn show(s: &mut Scene, r: Rect, want: Want, pictures: &Pictures, whole: f32) -> Option<Rect> {
     let mut got = pictures.get(&want);
     let mut stretch = 1.5;
     if got.is_none() {
@@ -165,10 +221,15 @@ pub fn photo(s: &mut Scene, r: Rect, want: Want, pictures: &Pictures) -> Option<
             // As wide as there is room, always whole, and never blown up beyond what it has.
             let inner = read::frame(s, r, false);
             let w = inner.w.min(inner.h * pw / ph).min(pw / s.p.scale() * stretch);
+            // In the small frame it fills all of it, and a little of it stays outside. On the way both are mixed.
+            let full = inner.w.max(inner.h * pw / ph);
+            let w = if full < pw / s.p.scale() * 2.0 { full + (w - full) * whole } else { w };
             let h = w * ph / pw;
             let to = rect(inner.x + (inner.w - w) / 2.0, inner.y + (inner.h - h) / 2.0, w, h);
             s.p.fill(inner, s.c.panel);
+            s.p.clip(inner);
             s.p.picture(&picture, to);
+            s.p.unclip();
             s.hear_words(to, "A look at it");
             return Some(to);
         }
@@ -182,7 +243,7 @@ fn tank(s: &mut Scene, r: Rect, part: f32, free: &str) {
     let level = rect(inner.x, inner.bottom() - inner.h * part, inner.w, inner.h * part);
     let fill = crate::draw::fills(&s.c, part);
     s.p.fill(level, fill);
-    let figure = s.p.words(&wide(free), Font { size: 40.0, spacing: -0.02, line: 1.05 }, Some((inner.w - 12.0, 1)));
+    let figure = s.p.words(&wide(free), Font { size: if inner.w > 400.0 { 64.0 } else { 36.0 }, spacing: -0.02, line: 1.05 }, Some((inner.w - 12.0, 1)));
     let word = s.p.words(&wide("free"), NAMED, None);
     let top = inner.y + 14.0;
     // The words change colour exactly where the tank begins.
@@ -219,14 +280,15 @@ fn few(s: &mut Scene, r: Rect, card: &Card) {
 
 /// Four photos say more than their names.
 fn four(s: &mut Scene, r: Rect, card: &Card, pictures: &Pictures) {
-    const GAP: f32 = 6.0;
+    const GAP: f32 = 8.0;
     let inner = read::frame(s, r, false);
+    let inner = rect(inner.x + GAP * 1.5, inner.y + GAP * 1.5, inner.w - GAP * 3.0, inner.h - GAP * 3.0);
     let (w, h) = ((inner.w - GAP) / 2.0, (inner.h - GAP) / 2.0);
     for (n, &id) in card.four.iter().enumerate() {
         let to = rect(inner.x + (n % 2) as f32 * (w + GAP), inner.y + (n / 2) as f32 * (h + GAP), w, h);
         let Some(want) = s.photo(id, w) else { continue };
         match pictures.get(&want) {
-            Some(Some(picture)) => s.p.picture(&picture, to),
+            Some(Some(picture)) => s.p.picture_round(&picture, to, 12.0),
             Some(None) => s.icon(crate::kinds::file(crate::kinds::Kind::Photo), to.x + (w - 48.0) / 2.0, to.y + (h - 48.0) / 2.0, 48.0),
             None => s.wants.push(want),
         }

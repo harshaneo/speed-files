@@ -44,6 +44,7 @@ mod panel;
 mod phone;
 mod pasted;
 mod read;
+mod reel;
 mod rules;
 mod say;
 mod secret;
@@ -556,6 +557,9 @@ struct Files {
     details: bool,
     /// What is in the hand fills the window. The wheel has gone so far towards the next one.
     big: Option<f32>,
+    /// What turns beside the page, and what flows on it.
+    reel: reel::Reel,
+    flows: speed_window::Flows,
     /// The space bar was pressed with Ctrl, so the space that comes after it is none.
     spaced: bool,
     /// The drives or the pages changed, so the pages have to be worked out again.
@@ -640,6 +644,8 @@ impl Files {
             motion: motion_wanted(),
             details: false,
             big: None,
+            reel: reel::Reel::default(),
+            flows: speed_window::Flows::default(),
             spaced: false,
             stale: true,
             drawn: false,
@@ -1660,6 +1666,8 @@ impl Files {
     /// The next thing while one fills the window. At both ends it stays.
     fn big_step(&mut self, by: isize) {
         let me = self.me();
+        // With nothing in the hand, the first step takes the first thing.
+        let by = if me.holds() { by } else { 0 };
         let to = me.held.saturating_add_signed(by).min(me.page.rows.len().saturating_sub(1));
         me.let_go();
         self.hold(self.at(), to);
@@ -2160,6 +2168,9 @@ impl App for Files {
                     return; // a mouse that rests on the page never takes the light from the keys
                 }
                 self.mouse = (x, y);
+                if self.reel_move(x, y) {
+                    return;
+                }
                 if self.pressed == Some(Act::Rail) {
                     self.talk_drag(y);
                 } else if let Some(Act::Secret(_)) = self.pressed {
@@ -2197,10 +2208,16 @@ impl App for Files {
                 }
                 self.window.redraw();
             }
-            Event::Down { x, y, button, twice, held } => self.down(x, y, button, twice, held),
+            Event::Down { x, y, button, twice, held } => {
+                self.down(x, y, button, twice, held);
+                self.reel_down(x, y);
+            }
             Event::Up { x, y, held } => {
                 let pressed = self.pressed.take();
                 self.window.redraw();
+                if self.reel_up() {
+                    return self.hover();
+                }
                 if let Some(trim) = &mut self.trim {
                     trim.up();
                 }
@@ -2227,6 +2244,7 @@ impl App for Files {
             }
             Event::Lost => {
                 self.pressed = None;
+                self.reel_up();
                 if let Some(trim) = &mut self.trim {
                     trim.up();
                 }
@@ -2247,6 +2265,9 @@ impl App for Files {
                     return;
                 }
                 if self.crop.is_some() || self.trim.is_some() {
+                    return;
+                }
+                if self.book.is_none() && self.hands.menu.is_none() && self.reel_wheel(x, y, by) {
                     return;
                 }
                 if let Some(book) = &mut self.book {
@@ -2460,7 +2481,7 @@ fn main() {
         Place::At(at)
     });
     let mut ours = None;
-    open_window("Speed Files", [1240.0, 860.0], [480.0, 420.0], |window| {
+    open_window("Speed Files", [1600.0, 1000.0], [480.0, 420.0], |window| {
         let files = Files::new(window, place, guest);
         ours = Some((files.shelf.clone(), files.keeper.clone(), files.view.diary.clone(), files.view.origins.clone(), files.view.growth.clone()));
         Box::new(files)

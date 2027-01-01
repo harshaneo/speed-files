@@ -29,18 +29,34 @@ const KEPT: usize = 12;
 /// The frame around every preview, so nobody takes what is in it for the page itself. It is always there and always the
 /// same, whatever it holds. Gives the room inside, which is like paper.
 pub fn frame(s: &mut Scene, r: Rect, keys: bool) -> Rect {
-    let thick = if r.w < 200.0 { 8.0 } else { 14.0 };
+    if s.framed {
+        s.p.fill(r, s.c.paper);
+        if keys {
+            s.p.ring(rect(r.x + 3.0, r.y + 3.0, r.w - 6.0, r.h - 6.0), 14.0, 3.0, s.c.paper_ink);
+        }
+        return r;
+    }
+    let thick = if r.w < 200.0 { 8.0 } else { 11.0 };
     let inner = rect(r.x + thick, r.y + thick, r.w - thick * 2.0, r.h - thick * 2.0);
     s.p.fill(inner, s.c.paper);
-    if s.c.edges {
-        s.p.frame(r, 4.0, s.c.ink);
-    } else {
-        s.p.frame(r, thick, s.c.sign);
-    }
+    edge(s, r, thick);
     if keys {
-        s.p.frame(inner, 3.0, s.c.paper_ink);
+        s.p.ring(inner, FRAME - thick, 3.0, s.c.paper_ink);
     }
     inner
+}
+
+/// How round the frame is.
+pub const FRAME: f32 = 27.0;
+
+/// The frame alone, over what it holds.
+pub fn edge(s: &mut Scene, r: Rect, thick: f32) {
+    if s.c.edges {
+        s.p.ring(r, FRAME, thick, s.c.ink);
+        s.p.ring(rect(r.x + 4.0, r.y + 4.0, r.w - 8.0, r.h - 8.0), FRAME - 4.0, thick - 4.0, s.c.ground);
+    } else {
+        s.p.ring(r, FRAME, thick, s.c.sign);
+    }
 }
 
 /// The frame with a few words, for what cannot be shown.

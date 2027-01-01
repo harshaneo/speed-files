@@ -48,6 +48,9 @@ pub struct Card {
     pub icon: Option<Icon>,
     /// How full a drive is, and how much is free.
     pub tank: Option<(f32, String)>,
+    /// All of its picture has to be seen, also in a small frame.
+    pub full: bool,
+    pub zip: bool,
     /// Photos, films and PDFs have a picture.
     pub photo: Option<Id>,
     /// The same for a file that is in no list, by its place and its date.
@@ -169,6 +172,7 @@ impl Files {
     /// Brings what is said about every side up to date.
     pub fn prepare(&mut self, index: &Index) {
         self.others_left();
+        self.prepare_reel(index);
         for i in 0..self.tabs[self.tab].panes.len() {
             let pane = &self.tabs[self.tab].panes[i];
             let key = number((pane.stamp, pane.held, pane.picked.len(), pane.picked_size, pane.picking, pane.touched, self.tabs[self.tab].panes.len(), (now() / 600_000_000, self.view.pins.len(), self.shelf.is_counting(), self.details, self.glance.turn(), self.hands.history.can_undo())));
@@ -185,9 +189,7 @@ impl Files {
         let pane = &self.tabs[self.tab].panes[i];
         let page = &pane.page;
         let its = page.index(index);
-        let today = local(now());
-        let may = page.own.as_ref().map_or(Photos::All, |own| Photos::of(own));
-        let photos = may != Photos::None;
+        let photos = page.own.as_ref().is_none_or(|own| Photos::of(own) != Photos::None);
         let mut card = Card { none: "Nothing to look at yet.", ..Card::default() };
         if pane.picked.len() > 1 {
             let ids: Vec<Id> = pane.picked.iter().take(PICKED).filter_map(|p| its.lookup(p)).collect();
@@ -219,6 +221,27 @@ impl Files {
         let Some(n) = picked.or((!what.is_empty() || (pane.holds() && page.extra(pane.held).is_some())).then_some(pane.held)).filter(|&n| n < page.rows.len()) else {
             return self.card_of_page(index, i, card);
         };
+        self.card_of_row(index, i, n, card, true)
+    }
+
+    /// What is seen of the thing at this place on the reel. The one in the hand has more to tell.
+    pub fn face(&self, index: &Index, i: usize, n: isize) -> Card {
+        let pane = &self.tabs[self.tab].panes[i];
+        let card = Card { none: "Nothing to look at yet.", ..Card::default() };
+        match usize::try_from(n) {
+            Ok(n) if n < pane.page.rows.len() => self.card_of_row(index, i, n, card, false),
+            _ => self.card_of_page(index, i, card),
+        }
+    }
+
+    /// One thing. `full` counts all that is in it, which takes a moment.
+    fn card_of_row(&self, index: &Index, i: usize, n: usize, mut card: Card, full: bool) -> Card {
+        let pane = &self.tabs[self.tab].panes[i];
+        let page = &pane.page;
+        let its = page.index(index);
+        let today = local(now());
+        let may = page.own.as_ref().map_or(Photos::All, |own| Photos::of(own));
+        let photos = may != Photos::None;
         let row = page.rows[n];
         card.held = true;
         card.title = plain(&row_name(page, its, n));
@@ -247,7 +270,7 @@ impl Files {
             if folder {
                 let mut holds = upper(&page::inside(page, its, row));
                 // How much is in it all the way down, if that is more than what one sees first.
-                if !e.is(LINK) && page.from().is_none() {
+                if full && !e.is(LINK) && page.from().is_none() {
                     let (files, folders, cut) = its.deep(row.id, page.hidden, DEEP);
                     if folders > 0 && files > 0 {
                         holds += &if cut { ", very many files in all".into() } else { format!(", {} in all", say::many(files, "file")) };
@@ -302,7 +325,9 @@ impl Files {
         }
         // Only what is on a drive has more to tell.
         card.can_tell = !matches!(page.from(), Some(From::Zip | From::Phone));
-        card.about = self.details && card.can_tell;
+        card.about = full && self.details && card.can_tell;
+        let kind = kinds::kind(&names::text(its.name(row.id)));
+        (card.full, card.zip) = (kind == Kind::Pdf, kind == Kind::Zip);
         (card.path, card.time) = (Some(path), e.time);
         card
     }

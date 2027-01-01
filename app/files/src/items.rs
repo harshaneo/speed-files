@@ -11,7 +11,7 @@ use crate::shape::{INSET, Lay, Shape};
 use crate::{Act, Pane, one, say};
 use speed_base::index::{FOLDER, HIDDEN};
 use speed_change::Path;
-use speed_window::{Colour, Font, Pictures, Rect, Role, Thing, Words, rect, wide};
+use speed_window::{Cast, Colour, Font, Pictures, Rect, Role, Thing, Words, rect, wide};
 use std::ops::Range;
 
 type Buttons = Vec<(String, Act, bool)>;
@@ -127,6 +127,7 @@ struct Title {
     name: Words,
     about: Words,
     pic: f32,
+    above: f32,
     /// Where the name starts, from the top.
     at: f32,
     ways: Vec<(f32, f32, (String, Act, bool))>,
@@ -135,13 +136,13 @@ struct Title {
 
 impl Title {
     fn new(s: &Scene, pane: &Pane, i: usize, w: f32, small: bool) -> Title {
-        let (pic, above, big) = if small { (60.0, 12.0, 32.0) } else { (92.0, 18.0, 48.0) };
-        let most = (w - EDGE * 2.0 - pic - 20.0).max(80.0);
+        let (pic, above, big) = if small { (44.0, 8.0, 26.0) } else { (52.0, 12.0, 31.0) };
+        let most = (w - EDGE * 2.0 - pic - 16.0).max(80.0);
         let font = Font { size: big, spacing: -0.02, line: 1.0 };
         let text = &pane.page.title;
         // A long name gets smaller letters before it goes on in the next line.
         let mut name = s.p.words(text, font, Some((most, 1)));
-        for size in [big, big * 0.8, big * 0.65] {
+        for size in [big, big * 0.84, big * 0.7] {
             let one = s.p.words(text, Font { size, ..font }, None);
             if one.w <= most {
                 name = one;
@@ -149,8 +150,8 @@ impl Title {
             }
             name = s.p.words(text, Font { size, line: 1.1, ..font }, Some((most, 2)));
         }
-        let about = s.p.words(&wide(&pane.page.about), Font { size: if small { 16.0 } else { 18.0 }, ..PLAIN }, Some((most, 2)));
-        let words = name.h + if pane.page.about.is_empty() { 0.0 } else { 10.0 + about.h };
+        let about = s.p.words(&wide(&pane.page.about), PLAIN, Some((most, 2)));
+        let words = name.h + if pane.page.about.is_empty() { 0.0 } else { 3.0 + about.h };
         let tall = words.max(pic);
         let at = above + (tall - words) / 2.0;
 
@@ -192,18 +193,18 @@ impl Title {
             line(more, left, &mut y);
             y += TALL;
         }
-        Title { name, about, pic, at, ways, tall: y + 8.0 }
+        Title { name, about, pic, above, at, ways, tall: y + 8.0 }
     }
 
     fn draw(&self, s: &mut Scene, pane: &Pane, area: Rect, y: f32, aside: bool) {
         let icon = icon_of_place(pane, s.index);
         let left = area.x + EDGE;
-        s.icon(icon, left, y + if self.pic < 90.0 { 12.0 } else { 18.0 }, self.pic);
-        let (x, top) = (left + self.pic + 20.0, y + self.at);
+        s.icon(icon, left, y + self.above, self.pic);
+        let (x, top) = (left + self.pic + 16.0, y + self.at);
         s.p.write(&self.name, x - self.name.air().clamp(-4.0, 4.0), top, if aside { s.c.soft } else { s.c.ink });
         s.hear_words(rect(x, top, self.name.w, self.name.h), &plain(&pane.page.title));
         if !pane.page.about.is_empty() {
-            let top = top + self.name.h + 10.0;
+            let top = top + self.name.h + 3.0;
             s.p.write(&self.about, x, top, s.c.ink);
             s.hear_words(rect(x, top, self.about.w, self.about.h), &pane.page.about);
         }
@@ -273,13 +274,66 @@ pub fn draw_pane(s: &mut Scene, pane: &mut Pane, i: usize, area: Rect, step: f32
     let (from, to) = (pane.scroll, pane.scroll + area.h);
     let lay = &pane.lay;
     let first = lay.blocks.partition_point(|b| b.top <= from).saturating_sub(1);
+    // On this page, as it stands now. When it is sorted another way, the things go to their new places.
+    let place = number((pane.came, lay.shape, lay.cols, lay.w.to_bits(), i));
+    // A page that comes up moves in a little.
+    let t = pane.came.elapsed().as_secs_f32();
+    let come = if s.motion && t < 0.6 { 30.0 * (1.0 + t * 11.0) * (-t * 11.0).exp() } else { 0.0 };
+    s.more |= come > 0.0;
+    let base = base + come;
+    let held = if pane.holds() && !pane.picking && pane.picked.len() < 2 { Some(pane.held) } else { None };
+    let at_home = |n: usize| { let (x, y) = lay.spot(n); rect(x, y, lay.w, lay.h) };
+    // What is under the mouse, and under what is in the hand.
+    if let Some(Act::Row(p, n) | Act::Check(p, n)) = s.over
+        && p == i
+        && n < rows
+        && Some(n) != held
+    {
+        let to = s.glide(("over", i), place, at_home(n));
+        let r = rect(area.x + to.x, base + to.y, to.w, to.h);
+        s.p.round(r, round_of(r), s.c.hover);
+        if s.c.edges {
+            s.p.ring(r, round_of(r), 2.0, s.c.ink);
+        }
+    }
+    let mut seen: Vec<(usize, Rect)> = Vec::new();
     for (g, block) in lay.blocks.iter().enumerate().skip(first).take_while(|b| b.1.top < to) {
         if block.first > block.top && block.top + 40.0 > from {
             heading(s, pane, i, g, block.to - block.from, area, base + block.top);
         }
         for n in lay.seen(block, from, to) {
-            let (x, y) = lay.spot(n);
-            item(s, pane, i, n, rect(area.x + x, base + y, lay.w, lay.h), aside, pictures);
+            // By its name, so it is the same thing in every order.
+            let row = page.rows[n];
+            let to = at_home(n);
+            let now = s.glide(("row", i, row.id, row.extra), place, to);
+            seen.push((n, rect(area.x + now.x, base + now.y, to.w, to.h)));
+        }
+    }
+    for &(n, r) in &seen {
+        item(s, pane, i, n, r, aside, pictures, held == Some(n), false);
+    }
+    // The one shape for what is in the hand. It goes over to the next thing, and words are light exactly where it is.
+    if let Some(held) = held {
+        let goal = seen.iter().find(|r| r.0 == held).map_or_else(|| { let to = at_home(held); rect(area.x + to.x, base + to.y, to.w, to.h) }, |r| r.1);
+        let to = s.glide(("held", i), place, rect(goal.x - area.x, goal.y - base, goal.w, goal.h));
+        let r = rect(area.x + to.x, base + to.y, to.w, to.h);
+        if r.bottom() > area.y - 40.0 && r.y < area.bottom() + 40.0 {
+            let ground = if aside { s.c.rest } else { s.c.hand };
+            if !aside && !s.c.edges {
+                s.p.cast(r, round_of(r), Cast { blur: 20.0, down: 8.0, colour: s.c.hand, part: 0.42, inside: false });
+                s.p.cast(r, round_of(r), Cast { blur: 5.0, down: 2.5, colour: s.c.paper_ink, part: 0.25, inside: false });
+            }
+            s.p.round(r, round_of(r), ground);
+            if aside && s.c.edges {
+                s.p.ring(r, round_of(r), 2.0, s.c.ink);
+            }
+            s.p.clip(r);
+            let mute = std::mem::replace(&mut s.mute, true);
+            for &(n, at) in seen.iter().filter(|(_, at)| at.y < r.bottom() && at.bottom() > r.y && at.x < r.right() && at.right() > r.x) {
+                item(s, pane, i, n, at, aside, pictures, held == n, true);
+            }
+            s.mute = mute;
+            s.p.unclip();
         }
     }
     s.inside = 0;
@@ -294,16 +348,16 @@ fn heading(s: &mut Scene, pane: &Pane, i: usize, g: usize, count: usize, area: R
     let act = Act::Day(i, g);
     let group = &pane.page.groups[g];
     let (x, w) = (area.x + INSET, area.w - INSET * 2.0);
-    let words = s.p.words(&wide(&group.name), Font { size: 20.0, ..PLAIN }, Some((w - 80.0, 1)));
+    let words = s.p.words(&wide(&group.name), Font { size: 18.5, ..PLAIN }, Some((w - 80.0, 1)));
     let top = y + 5.0;
     s.p.write(&words, x, top, s.c.ink);
     let many = s.p.words(&wide(&say::count(count)), SMALL, None);
     s.p.write(&many, x + words.w + 10.0, top + words.baseline - many.baseline, s.c.soft);
-    s.p.line(x, y + 40.0, w, 3.0, if s.c.edges { s.c.ink } else { s.c.hand });
+    s.stripe(rect(x, y + 37.5, w, 2.5), if s.c.edges { s.c.ink } else { s.c.hand });
     if pane.page.groups.len() > 1 {
         let r = rect(x - 4.0, y, words.w + many.w + 18.0, 37.0);
         if s.over == Some(act) {
-            s.p.line(x, top + words.baseline + 6.0, words.w, 2.0, s.c.ink);
+            s.stripe(rect(x, top + words.baseline + 5.0, words.w, 2.0), s.c.ink);
         }
         s.show_focus(r, act, s.c.ink);
         s.spot(r, act);
@@ -311,6 +365,11 @@ fn heading(s: &mut Scene, pane: &Pane, i: usize, g: usize, count: usize, area: R
     } else {
         s.hear_words(rect(x, y, words.w, 37.0), &group.name);
     }
+}
+
+/// How round the shape behind a thing is.
+fn round_of(r: Rect) -> f32 {
+    17f32.min(r.h / 2.0).min(r.w / 2.0)
 }
 
 /// How one thing looks right now.
@@ -359,7 +418,11 @@ pub fn picture(s: &mut Scene, pane: &Pane, n: usize, place: Rect, art: f32, pict
             // As big as the place for it, cut at two sides. A small one is not blown up.
             let (pw, ph) = (picture.width as f32 / s.p.scale() * 1.5, picture.height as f32 / s.p.scale() * 1.5);
             let to = if pw < place.w && ph < place.h { rect(place.x + (place.w - pw) / 2.0, place.y + (place.h - ph) / 2.0, pw, ph) } else { place };
-            s.p.picture(&picture, to);
+            let round = if to.h < 30.0 { 7.0 } else { 14.0 };
+            if to.h > 40.0 && !s.c.edges {
+                s.p.cast(to, round, Cast { blur: 8.0, down: 3.5, colour: s.c.paper_ink, part: 0.34, inside: false });
+            }
+            s.p.picture_round(&picture, to, round);
             if place.h > 50.0 && kinds::kind(&speed_base::names::text(s.index.name(row.id))) == Kind::Video {
                 // The sign that it plays.
                 let (x, y) = (place.x + 17.0, place.bottom() - 17.0);
@@ -377,7 +440,9 @@ pub fn picture(s: &mut Scene, pane: &Pane, n: usize, place: Rect, art: f32, pict
     }
 }
 
-fn item(s: &mut Scene, pane: &Pane, i: usize, n: usize, r: Rect, aside: bool, pictures: &Pictures) {
+/// `held` is what is in the hand, and `lit` the same things once more where its shape lies over them.
+#[expect(clippy::too_many_arguments)]
+fn item(s: &mut Scene, pane: &Pane, i: usize, n: usize, r: Rect, aside: bool, pictures: &Pictures, held: bool, lit: bool) {
     let page = &pane.page;
     let row = page.rows[n];
     let act = Act::Row(i, n);
@@ -385,29 +450,26 @@ fn item(s: &mut Scene, pane: &Pane, i: usize, n: usize, r: Rect, aside: bool, pi
     let cares = s.hands.cares() || !pane.picked.is_empty();
     let path: Option<Path> = (cares && row.extra.is_none()).then(|| page::path(s.index, row.id));
     let picked = path.as_ref().is_some_and(|p| pane.picked.contains(p));
-    let held = n == pane.held && pane.holds() && !pane.picking && (pane.picked.is_empty() || (pane.picked.len() == 1 && picked));
     let over = s.over == Some(act) || s.over == Some(Act::Check(i, n));
 
     let (ground, ink, soft) = match () {
-        _ if held && !aside => (s.c.hand, s.c.on, s.c.on),
-        _ if held => (s.c.rest, s.c.ink, s.c.ink),
-        _ if over => (s.c.hover, s.c.ink, s.c.soft),
+        _ if lit && !aside => (s.c.hand, s.c.on, s.c.on),
+        _ if lit => (s.c.rest, s.c.ink, s.c.ink),
+        _ if over && !held => (s.c.hover, s.c.ink, s.c.soft),
         _ => (s.c.ground, s.c.ink, s.c.soft),
     };
-    if ground != s.c.ground {
-        s.p.fill(r, ground);
-    }
-    if s.c.edges && ((over && !held) || (held && aside)) {
-        s.p.frame(r, 2.0, s.c.ink);
+    if picked && !lit && !held && !over {
+        s.p.round(r, round_of(r), s.c.hover);
     }
     // On its way somewhere else, or hidden: paler.
     let hidden = row.extra.is_none() && e.is(HIDDEN);
     let away = path.as_ref().is_some_and(|p| s.hands.is_away(p));
     let pale = |c: Colour| if s.c.edges { c } else if away { mix(c, ground, 0.4) } else if hidden { mix(c, ground, 0.65) } else { c };
-    let look = Look { ink: pale(ink), soft: pale(soft), under: ground, held: held && !aside };
+    let look = Look { ink: pale(ink), soft: pale(soft), under: ground, held: lit && !aside };
 
     let name = row_name(page, s.index, n);
-    let naming = !aside && path.as_ref().is_some_and(|p| s.hands.naming.as_ref().is_some_and(|n| n.is_for(p)));
+    // It is typed on the shape of what is in the hand, and not below it.
+    let naming = !aside && (lit || !held) && path.as_ref().is_some_and(|p| s.hands.naming.as_ref().is_some_and(|n| n.is_for(p)));
     let words = match pane.lay.shape {
         Shape::List => as_line(s, pane, n, r, &name, look, naming, pictures),
         Shape::Big => as_big(s, pane, n, r, &name, look, naming, pictures),
@@ -419,25 +481,34 @@ fn item(s: &mut Scene, pane: &Pane, i: usize, n: usize, r: Rect, aside: bool, pi
         && path.as_ref().is_some_and(|p| s.hands.fresh.contains(p))
     {
         let part = if s.motion { 1.0 - (1.0 - (t / 0.5).min(1.0)).powi(3) } else { 1.0 };
-        s.p.line(x, under + 6.0, w * part, 3.0, if held { ink } else { s.c.hand });
+        s.stripe(rect(x, under + 4.0, w * part, 3.0), if lit { ink } else { s.c.hand });
     }
     // The best one of each has the cup on its picture.
     if row.extra.is_none() && page.why.get(&row.id).is_some_and(|w| w.best) {
         let (x, y, size) = match pane.lay.shape {
-            Shape::List => (r.x + 2.0, r.y + 2.0, 22.0),
+            Shape::List => (r.x + 3.0, r.y + 1.0, 18.0),
             Shape::Big => (r.x + 6.0, r.y + 6.0, 36.0),
-            _ => (r.x + 2.0, r.y + r.h / 2.0 - 34.0, 28.0),
+            _ => (r.x + 3.0, r.y + r.h / 2.0 - 34.0, 26.0),
         };
-        s.p.fill(rect(x, y, size, size), ground);
+        s.p.round(rect(x, y, size, size), size * 0.35, ground);
         s.sign(crate::drawings::sign::BEST, x + size / 8.0, y + size / 8.0, size * 0.75, false);
     }
     if let Some(&n) = page.labels.get(&row.id).filter(|_| row.extra.is_none()) {
         let (x, y, size) = match pane.lay.shape {
-            Shape::List => (r.x + 4.0, r.y + 21.0, 18.0),
+            Shape::List => (r.x + 4.0, r.y + 19.0, 16.0),
             Shape::Big => (r.x + 10.0, r.y + 108.0, 30.0),
-            _ => (r.x + 5.0, r.y + r.h / 2.0 + 8.0, 24.0),
+            _ => (r.x + 5.0, r.y + r.h / 2.0 + 8.0, 22.0),
         };
         label(s, n, x, y, size, ground);
+    }
+    if naming {
+        s.on_top(Act::Name);
+    }
+    if s.mute {
+        if (held || picked) && !naming && pane.can_pick(n) {
+            check(s, pane, i, n, r, path.as_ref(), ink, true);
+        }
+        return;
     }
     s.show_target(r, act);
     if !held {
@@ -458,24 +529,34 @@ fn item(s: &mut Scene, pane: &Pane, i: usize, n: usize, r: Rect, aside: bool, pi
     let on = if pane.picked.is_empty() && !pane.picking { Some(held) } else { pane.can_pick(n).then_some(picked) };
     s.hear(r, Some(act), number((i, "row", &page.title, &name)), Thing { role: Role::Row, name: facts, on, count: Some((n + 1, page.rows.len())), ..Thing::default() });
 
-    if (picked || held || over) && !naming && pane.can_pick(n) {
-        let act = Act::Check(i, n);
-        let spot = if pane.lay.shape == Shape::List { rect(r.right() - 38.0, r.y + 5.0, 34.0, 34.0) } else { rect(r.right() - 34.0, r.bottom() - 34.0, 34.0, 34.0) };
-        let tick = match &s.hands.ticked {
-            Some((p, since)) if path.as_ref() == Some(p) => ease(*since, 0.22, s.motion),
-            _ => 1.0,
-        };
-        let ink = if held { ink } else if picked || s.over == Some(act) || s.c.edges { if s.c.edges { s.c.ink } else { s.c.hand } } else { s.c.rest };
-        s.check(spot.x + 17.0, spot.y + 17.0, tick, ink);
-        s.spot(spot, act);
+    let renaming = held && path.as_ref().is_some_and(|p| s.hands.naming.as_ref().is_some_and(|n| n.is_for(p)));
+    if (picked || held || over) && !naming && !renaming && pane.can_pick(n) {
+        let c = &s.c;
+        let strong = picked || s.over == Some(Act::Check(i, n)) || c.edges;
+        let ink = if strong && c.edges { c.ink } else if strong { c.hand } else { c.rest };
+        check(s, pane, i, n, r, path.as_ref(), ink, !held);
     }
+}
+
+/// The sign that picks it, at its end.
+#[expect(clippy::too_many_arguments)]
+fn check(s: &mut Scene, pane: &Pane, i: usize, n: usize, r: Rect, path: Option<&Path>, ink: Colour, draw: bool) {
+    let spot = if pane.lay.shape == Shape::List { rect(r.right() - 38.0, r.y + (r.h - 34.0) / 2.0, 34.0, 34.0) } else { rect(r.right() - 34.0, r.bottom() - 32.0, 34.0, 32.0) };
+    let tick = match &s.hands.ticked {
+        Some((p, since)) if path == Some(p) => ease(*since, 0.22, s.motion),
+        _ => 1.0,
+    };
+    if draw {
+        s.check(spot.x + 17.0, spot.y + 16.0, tick, ink);
+    }
+    s.spot(spot, Act::Check(i, n));
 }
 
 /// How full the drive is that this row stands for.
 fn drive_bar(s: &mut Scene, pane: &Pane, n: usize, r: Rect, look: Look) {
     let Some(drive) = pane.page.rows[n].drive else { return };
     let part = used(&pane.page.drives[drive]);
-    let colours = if look.held && !s.c.edges { (s.c.dim, s.c.sign) } else { (if look.under == s.c.rest { s.c.ground } else { s.c.rest }, fills(&s.c, part)) };
+    let colours = if look.held && !s.c.edges { (mix(s.c.on, s.c.hand, 0.34), s.c.on) } else { (if look.under == s.c.rest { s.c.ground } else { s.c.rest }, fills(&s.c, part)) };
     s.bar(r, part, colours);
 }
 
@@ -487,9 +568,9 @@ type Under = Option<(f32, f32, f32)>;
 #[expect(clippy::too_many_arguments)]
 fn as_tile(s: &mut Scene, pane: &Pane, n: usize, r: Rect, name: &[u16], look: Look, naming: bool, pictures: &Pictures) -> Under {
     let row = pane.page.rows[n];
-    picture(s, pane, n, rect(r.x + 8.0, r.y + (r.h - 56.0) / 2.0, 56.0, 56.0), 56.0, pictures);
-    let x = r.x + 76.0;
-    let most = r.right() - 4.0 - x;
+    picture(s, pane, n, rect(r.x + 11.0, r.y + (r.h - 55.0) / 2.0, 55.0, 55.0), 52.0, pictures);
+    let x = r.x + 79.0;
+    let most = r.right() - 8.0 - x;
     let drive = row.drive.is_some();
     let small = Font { line: 1.35, ..SMALL };
     let what = page::what(&pane.page, s.index, row);
@@ -497,10 +578,12 @@ fn as_tile(s: &mut Scene, pane: &Pane, n: usize, r: Rect, name: &[u16], look: Lo
     let why = row.extra.is_none() && pane.page.why.contains_key(&row.id);
     let long = (why || pane.page.extra(n).is_some_and(|e| e.gone.is_some() || e.version.is_some())) && s.p.words(&wide(&what), small, Some((most - 28.0, 2))).lines > 1;
     let size = if drive || long { String::new() } else { page::size(&pane.page, s.index, row) };
-    let words = s.p.words(name, NAME, Some((most, 2)));
+    // What it is and how big it is stand on one line.
+    let (what, size) = if what.is_empty() || size.is_empty() || drive || long { (what, size) } else { (format!("{what}, {size}"), String::new()) };
+    let words = s.p.words(name, NAME, Some((most, if long { 1 } else { 2 })));
     // What is not known yet keeps its room, so that nothing moves when it comes.
     let later = pane.page.opening && row.extra.is_none() && s.index.get(row.id).is(FOLDER);
-    let below = if drive { 21.0 + 20.0 } else if later { 42.0 } else { (long as usize + [&what, &size].iter().filter(|t| !t.is_empty()).count()) as f32 * 21.0 };
+    let below = if drive { 21.0 + 20.0 } else if later { 21.0 } else { (long as usize + [&what, &size].iter().filter(|t| !t.is_empty()).count()) as f32 * 21.0 };
     let name_h = if naming { 30.0 } else { words.h };
     // Where the tile is too low for all of it, the size stands beside the kind.
     let mut y = r.y + ((r.h - name_h - below) / 2.0).max(3.0);
@@ -508,12 +591,12 @@ fn as_tile(s: &mut Scene, pane: &Pane, n: usize, r: Rect, name: &[u16], look: Lo
         name_field(s, PLAIN, rect(x, y, most, 30.0));
         None
     } else {
-        let (words, top) = write_name(s, pane, name, NAME, (x, y), (most, 2), look, None);
+        let (words, top) = write_name(s, pane, name, NAME, (x, y), (most, if long { 1 } else { 2 }), look, None);
         (words.lines == 1).then_some((x, top + words.baseline, words.w))
     };
     y += name_h + 1.0;
     if drive {
-        drive_bar(s, pane, n, rect(x, y + 4.0, most - 4.0, 14.0), look);
+        drive_bar(s, pane, n, rect(x, y + 6.0, most - 8.0, 8.0), look);
         y += 21.0;
     }
     for text in [what, size].iter().filter(|t| !t.is_empty()) {
@@ -529,8 +612,8 @@ fn as_tile(s: &mut Scene, pane: &Pane, n: usize, r: Rect, name: &[u16], look: Lo
 fn as_line(s: &mut Scene, pane: &Pane, n: usize, r: Rect, name: &[u16], look: Look, naming: bool, pictures: &Pictures) -> Under {
     const BETWEEN: f32 = 12.0;
     let row = pane.page.rows[n];
-    picture(s, pane, n, rect(r.x + 10.0, r.y + 6.0, 32.0, 32.0), 32.0, pictures);
-    let x = r.x + 54.0;
+    picture(s, pane, n, rect(r.x + 12.0, r.y + (r.h - 24.0) / 2.0, 24.0, 24.0), 24.0, pictures);
+    let x = r.x + 48.0;
     let right = r.right() - 44.0;
     let room = right - x;
     // The columns stand under each other, and leave when the names need the room.
@@ -556,7 +639,7 @@ fn as_line(s: &mut Scene, pane: &Pane, n: usize, r: Rect, name: &[u16], look: Lo
             end -= size + date + BETWEEN * 2.0;
         }
         if has_kind {
-            drive_bar(s, pane, n, rect(end - kind, middle - 7.0, kind, 14.0), look);
+            drive_bar(s, pane, n, rect(end - kind, middle - 4.0, kind, 8.0), look);
             end -= kind + BETWEEN;
         }
     } else {
@@ -578,7 +661,7 @@ fn as_line(s: &mut Scene, pane: &Pane, n: usize, r: Rect, name: &[u16], look: Lo
         }
     }
     if naming {
-        name_field(s, PLAIN, rect(x, r.y + 7.0, end - x, 30.0));
+        name_field(s, PLAIN, rect(x, r.y + 4.0, end - x, 30.0));
         return None;
     }
     let (words, top) = write_name(s, pane, name, PLAIN, (x, r.y), (end - x, 1), look, Some(r.h));
@@ -605,7 +688,7 @@ fn as_big(s: &mut Scene, pane: &Pane, n: usize, r: Rect, name: &[u16], look: Loo
         s.p.write(&what, x, y + words.h + 1.0, look.soft);
     }
     if drive {
-        drive_bar(s, pane, n, rect(x, y + 23.0, place.w, 11.0), look);
+        drive_bar(s, pane, n, rect(x, y + 24.0, place.w, 8.0), look);
     }
     (words.lines == 1 && !drive).then_some((x, top + words.baseline, words.w))
 }
@@ -616,8 +699,8 @@ pub fn name_field(s: &mut Scene, font: Font, r: Rect) {
     // A name that was refused shakes its head.
     let r = rect(r.x + crate::draw::refused(s), r.y, r.w, r.h);
     let place = rect(r.x - 6.0, r.y, r.w + 6.0, r.h);
-    s.p.fill(rect(place.x - 3.0, place.y - 3.0, place.w + 6.0, place.h + 6.0), if s.c.edges { s.c.ink } else { s.c.sign });
-    s.p.fill(place, s.c.paper);
+    s.p.round(rect(place.x - 3.0, place.y - 3.0, place.w + 6.0, place.h + 6.0), 15.0, if s.c.edges { s.c.ink } else { s.c.sign });
+    s.p.round(place, 12.0, s.c.paper);
     let words = s.p.words(field.text(), font, None);
     // A long name moves along, so the place where you type is always in view.
     let past = (words.caret(field.caret()).0 - (r.w - 10.0)).max(0.0);
@@ -628,9 +711,12 @@ pub fn name_field(s: &mut Scene, font: Font, r: Rect) {
     s.typing(&words, &field, r.x - past, y, font.size, ground, true, r.x - 2.0);
     s.pen = pen;
     s.p.unclip();
+    // Also where everything else is only to be looked at.
+    let mute = std::mem::replace(&mut s.mute, false);
     s.spot(place, Act::Name);
     let name = s.hands.naming.as_ref().map(|n| format!("New name for {}", plain(speed_change::name_of(&n.path)))).unwrap_or_default();
     s.hear(place, Some(Act::Name), number((Act::Name, &name)), Thing { role: Role::Field, name, value: plain(field.text()), ..Thing::default() });
+    s.mute = mute;
     if let Some(naming) = &mut s.hands.naming {
         naming.words = Some((words, r.x - past, y));
     }

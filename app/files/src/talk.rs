@@ -6,7 +6,7 @@
 use crate::cause::{Cause, Far, Through, Watching};
 use crate::diary::Now;
 use crate::field::Field;
-use crate::draw::{GAP, PLAIN, SMALL, Scene, TALL, ease, mix, number, scroll_bar};
+use crate::draw::{GAP, PLAIN, SMALL, Scene, TALL, ease, mix, number, scroll_bar, SHEET};
 use crate::hands::{Ask, Do, text};
 use crate::know::{self, Known, State};
 use crate::number::{Number, in_groups};
@@ -1020,21 +1020,18 @@ fn choice(s: &mut Scene, which: u8, part: &Part, x: f32, y: f32, w: f32, draw: b
     let r = rect(x - 8.0, y, w + 16.0, tall);
     let (ink, soft) = (s.c.ink, s.c.soft);
     if s.over == Some(*act) {
-        s.p.fill(r, s.c.hover);
+        s.p.round(r, 15f32.min(r.h / 2.0), s.c.hover);
     }
     let mut top = y + (tall - words.h - bars - under.as_ref().map_or(0.0, |u| u.h + 1.0)) / 2.0;
     if let Some(on) = on {
         let square = rect(x, (top + (words.h - BOX) / 2.0).round(), BOX, BOX);
         if *one {
-            s.p.frame(square, 2.0, if *on { s.c.hand } else { soft });
-            if *on {
-                s.p.fill(rect(square.x + 6.0, square.y + 6.0, BOX - 12.0, BOX - 12.0), s.c.hand);
-            }
+            s.p.ring(square, BOX / 2.0, if *on { 7.0 } else { 2.0 }, if *on { s.c.hand } else { soft });
         } else if *on {
-            s.p.fill(square, s.c.hand);
+            s.p.round(square, 7.0, s.c.hand);
             s.check(square.x + BOX / 2.0, square.y + BOX / 2.0, 1.0, s.c.on);
         } else {
-            s.p.frame(square, 2.0, soft);
+            s.p.ring(square, 7.0, 2.0, soft);
         }
     }
     s.p.write(&words, x + left, top, ink);
@@ -1072,8 +1069,8 @@ fn secret(s: &mut Scene, n: usize, called: &str, field: &Field, x: f32, y: f32, 
         let here = s.keys == act;
         s.p.write(&title, x, y + above, s.c.soft);
         let r = rect(x, (y + above + title.h + 4.0).round(), w, tall);
-        s.p.fill(r, s.c.paper);
-        s.p.frame(r, if here { 3.0 } else { 2.0 }, if here { s.c.hand } else { s.c.soft });
+        s.p.round(r, 16.0, s.c.paper);
+        s.p.ring(r, 16.0, if here { 3.0 } else { 2.0 }, if here { s.c.hand } else { s.c.soft });
         let words = s.p.words(field.text(), PLAIN, None);
         // A long one moves along, so the place where you type is always in view.
         let past = (words.caret(field.caret()).0 - (r.w - 28.0)).max(0.0);
@@ -1104,7 +1101,7 @@ fn said(s: &mut Scene, x: f32, y: f32, w: f32, draw: bool) -> f32 {
         }
         if draw {
             let square = rect(x + left, (y + top + (words.h - SQUARE) / 2.0).round(), SQUARE, SQUARE);
-            s.p.fill(square, colour);
+            s.p.round(square, 4.0, colour);
             s.p.write(&words, x + left + SQUARE + 7.0, y + top, s.c.soft);
         }
         left += all + 20.0;
@@ -1126,8 +1123,8 @@ fn typing(s: &mut Scene, n: usize, called: &str, field: &Field, ghost: &str, mar
         let here = s.keys == act;
         s.p.write(&title, x, y + above, s.c.soft);
         let r = rect(x, (y + above + title.h + 4.0).round(), w, tall);
-        s.p.fill(r, s.c.paper);
-        s.p.frame(r, if here { 3.0 } else { 2.0 }, if here { s.c.hand } else { s.c.soft });
+        s.p.round(r, 16.0, s.c.paper);
+        s.p.ring(r, 16.0, if here { 3.0 } else { 2.0 }, if here { s.c.hand } else { s.c.soft });
         let (left, top) = (r.x + 12.0, r.y + 10.0);
         let (pen, ground) = (std::mem::replace(&mut s.pen, s.c.paper_ink), s.c.paper);
         if field.is_empty() {
@@ -1202,8 +1199,9 @@ pub fn draw(s: &mut Scene, sheet: &Sheet, shown: &mut Shown, w: f32, h: f32) {
     s.more |= part < 1.0;
     let seen = rect(r.x, r.y, r.w, r.h * part);
     s.spot(r, Act::Sheet);
+    s.float(seen, SHEET);
     s.p.clip(seen);
-    s.p.fill(r, s.c.ground);
+    s.slab(seen, SHEET, s.c.ground);
     s.inside = s.hear(r, Some(Act::Sheet), number("dialog"), Thing { role: Role::Dialog, name: sheet.title.clone(), ..Thing::default() });
     let left = r.x + edge;
     s.p.write(&title, left - title.air().clamp(-4.0, 4.0), r.y + edge - 4.0, s.c.ink);
@@ -1239,23 +1237,19 @@ pub fn draw(s: &mut Scene, sheet: &Sheet, shown: &mut Shown, w: f32, h: f32) {
         scroll_bar(s, Act::Rail, r.right() - 16.0, top, handle, rect(r.right() - 26.0, view.y, 22.0, view.h));
     }
 
-    // What can be answered stands on the colour of the line at the bottom of the window.
+    // What can be answered stands below the rest, and never moves with it.
     let ground = rect(r.x, r.bottom() - foot, r.w, foot);
-    s.p.fill(ground, s.c.panel);
-    if s.c.edges {
-        s.p.line(r.x, ground.y + 2.0, r.w, 2.0, s.c.ink);
-    }
+    s.p.line(left, ground.y, inner, 2.0, if s.c.edges { s.c.ink } else { s.c.rest });
     let (mut x, mut y) = (left, ground.y + 6.0);
     for (button, one) in sheet.buttons.iter().zip(&widths) {
         if x > left && x + one > left + inner {
             (x, y) = (left, y + TALL);
         }
-        s.plate(x, y, TALL, &button.0, sign(s, button), button.1, false, inner, s.c.ground);
+        s.plate(x, y, TALL, &button.0, sign(s, button), button.1, false, inner, s.c.panel);
         x += one + GAP;
     }
     s.inside = 0;
     s.p.unclip();
-    s.p.frame(seen, 4.0, s.c.hand);
 }
 
 #[cfg(test)]

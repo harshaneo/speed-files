@@ -32,7 +32,7 @@ pub fn draw(s: &mut Scene, pane: &mut Pane, i: usize, r: Rect, step: f32, pictur
     let words_at = r.bottom() - strip - 46.0;
 
     let mut read = std::mem::take(&mut pane.read);
-    about::look_inside(s, pane, i, rect(x, r.y + 4.0, w, words_at - r.y - 8.0), (pictures, glance), &mut read, step, true);
+    about::look_inside(s, &about::Look { card: &pane.card, shape: pane.lay.shape, i, big: true, whole: 1.0 }, rect(x, r.y + 4.0, w, words_at - r.y - 8.0), (pictures, glance), &mut read, step);
     pane.read = read;
 
     let count = s.p.words(&wide(&format!("{} of {}", say::count(at + 1), say::count(films_of.len()))), NAMED, None);
@@ -65,11 +65,11 @@ pub fn draw(s: &mut Scene, pane: &mut Pane, i: usize, r: Rect, step: f32, pictur
         let act = Act::Row(i, n);
         let r = rect(x + k as f32 * STEP - pane.film_scroll, line.y, FRAME.0, FRAME.1);
         if k == at {
-            s.p.fill(r, s.c.hand);
+            s.p.round(r, 17.0, s.c.hand);
         } else if s.over == Some(act) {
-            s.p.fill(r, s.c.hover);
+            s.p.round(r, 17.0, s.c.hover);
             if s.c.edges {
-                s.p.frame(r, 2.0, s.c.ink);
+                s.p.ring(r, 17.0, 2.0, s.c.ink);
             }
         }
         picture(s, pane, n, rect(r.x + 5.0, r.y + 5.0, r.w - 10.0, r.h - 10.0), 60.0, pictures);
