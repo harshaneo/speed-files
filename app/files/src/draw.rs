@@ -92,7 +92,7 @@ const SKY: Colours = Colours {
     hand: 0x1466F0, on: 0xFFFFFF, sign: 0xFFC61A, sign_ink: 0x0B1F44, glow: 0xFFC61A, mark: 0xFFC61A, full: 0xE5261F, paper: 0xFFFFFF, paper_ink: 0x0B1F44, paper_soft: 0x44587F, edges: false,
     sky: [0x0A44C4, 0x0D50D4, 0x0B3AA8, 0x12A5F5, 0x082C86], glass: (0xEAF2FF, 0.84), thin: (0xFFFFFF, 0.18), cap: (0x051F6B, 0.62), shine: 0.55, cast: 0x04184A,
 };
-const FIELD: Colours = Colours { ink: 0x08301A, soft: 0x37604A, band: 0x0B7A3B, panel: 0xD2F3D3, hover: 0xE6F8E6, rest: 0xB7DDBC, hand: 0x0B7A3B, sign_ink: 0x08301A, sky: [0x0A6B34, 0x0A6F36, 0x085628, 0x3CC46A, 0x063F1D], glass: (0xEAF8EA, 0.84), cap: (0x04361A, 0.62), cast: 0x04260F, ..SKY };
+const FIELD: Colours = Colours { ink: 0x08301A, soft: 0x37604A, band: 0x0B7A3B, panel: 0xD2F3D3, hover: 0xE6F8E6, rest: 0xB7DDBC, hand: 0x0B7A3B, sign_ink: 0x08301A, sky: [0x096933, 0x076933, 0x085628, 0x3CC46A, 0x063F1D], glass: (0xEAF8EA, 0.84), cap: (0x04361A, 0.62), cast: 0x04260F, ..SKY };
 const EVENING: Colours = Colours { ink: 0x33070E, soft: 0x744048, band: 0xC8102E, panel: 0xFFDDD3, hover: 0xFFF0EB, rest: 0xEDC3B8, hand: 0xC8102E, sign_ink: 0x33070E, sky: [0xB00D28, 0xBC0F2B, 0x8E0A20, 0xFF7A3D, 0x6B0617], glass: (0xFFF0EB, 0.84), cap: (0x4F0511, 0.62), cast: 0x3A040C, ..SKY };
 /// For the dark, also when Windows is dark.
 const NIGHT: Colours = Colours { ground: 0x000000, ink: 0xFFFFFF, soft: 0xB4C7EC, panel: 0x0A2560, hover: 0x14264A, rest: 0x33507F, mark: 0x0D4FC4, sky: [0x071A4D, 0x0B2A78, 0x05123A, 0x1466F0, 0x030B24], glass: (0x0A1C47, 0.84), cap: (0x020B2A, 0.62), shine: 0.22, cast: 0x000000, ..SKY };

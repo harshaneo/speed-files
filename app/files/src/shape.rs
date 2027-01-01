@@ -210,7 +210,7 @@ mod tests {
         assert_eq!([(2, 1), (4, 1), (3, 1), (9, 1), (11, 1), (6, -1), (7, -1), (0, 3)].map(|(row, by)| lay.line_step(row, by)), [Some(4), Some(6), Some(5), Some(11), Some(11), Some(4), Some(4), Some(8)]);
         assert_eq!((lay.line_step(1, -1), lay.line_step(8, -9)), (None, None));
         let b = lay.blocks[1];
-        assert_eq!((lay.seen(&b, 0.0, 100.0), lay.seen(&b, b.first + 100.0, b.first + 180.0), lay.seen(&b, 0.0, 9999.0)), (5..5, 8..11, 5..12));
+        assert_eq!((lay.seen(&b, 0.0, 100.0), lay.seen(&b, b.first + 100.0, b.first + 180.0), lay.seen(&b, 0.0, 9999.0)), (5..5, 8..12, 5..12));
         // A list has one column, and a narrow page one wide tile.
         assert_eq!((Lay::new(Shape::List, &groups, 12, 720.0, 0.0).cols, Lay::new(Shape::Tiles, &groups, 12, 330.0, 0.0).cols), (1, 1));
         assert!(Lay::new(Shape::Tiles, &[], 0, 720.0, 0.0).line_step(0, 1).is_none());

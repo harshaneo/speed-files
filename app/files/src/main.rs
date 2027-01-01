@@ -1172,6 +1172,12 @@ impl Files {
             }
             Act::Check(pane, row) => self.click_row(pane, row, Held { ctrl: true, ..held }),
             Act::Look(_) if self.big.is_some() => {}
+            Act::Look(at) | Act::Big(at) if self.big.is_none() && self.can_be_big() && !self.me().holds() => {
+                // The place itself is in the frame. Its first thing comes in while it grows.
+                let held = self.me().held;
+                self.hold(at, held);
+                self.big = Some(0.0);
+            }
             Act::Look(_) | Act::Big(_) => self.big = if self.big.is_some() { None } else { self.can_be_big().then_some(0.0) },
             Act::Next(_, on) => self.big_step(if on { 1 } else { -1 }),
             Act::Sift(pane, which) => {

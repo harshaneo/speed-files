@@ -183,6 +183,7 @@ impl Reel {
             return;
         }
         let count = pane.page.rows.len();
+        s.spot(f, Act::Big(i));
         let drum = Drum { card: inner, lean: (self.lean.0.at, self.lean.1.at) };
         let (framed, beside, shape) = (std::mem::replace(&mut s.framed, true), s.beside, pane.lay.shape);
         s.beside &= m == 0.0;
